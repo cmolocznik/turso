@@ -553,7 +553,12 @@ frames were written over, so a crash that lands that frame before theirs cannot 
 (the auditor's A-511). The rewrite's checksum is kept for `commit_prepared_frames`, and the
 connection's chain is untouched until then, so a commit whose sync failed can be retried (A-512).
 The pages written over are submitted before the appended frames. Raw frames cannot follow a
-transaction that wrote frames over (A-514). An I/O call of the rewrite that returns an error at
+transaction that wrote frames over (A-514). A frame written over, and every frame appended after
+the first one was, is built without a checksum (zeroed until the rewrite gives it one): the
+checksum is computed over a page body that a thrashing cache often writes over again before the
+commit, and the rewrite recomputes it anyway. That is about 0.5 s of the 11 s of user time of the
+repro's 32,768-row fill at a 2,000-page cache (5.6%; WorkReef's profile put 1.81 s of its slower
+machine's 11.5 s extra in `recompute_wal_frame_checksum`). An I/O call of the rewrite that returns an error at
 once, as `UnixFile` does for ENOSPC, leaves no half-done rewrite to resume: a retried commit starts
 it over from the first frame written over (A-516), and a write transaction that ends leaves no
 rewrite owed (A-517). `Wal` gains

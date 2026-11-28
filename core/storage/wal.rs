@@ -3758,6 +3758,7 @@ impl WalFile {
         db_size: u32,
         page: &[u8],
         page_transform: &PageTransform,
+        checksummed: bool,
     ) -> Result<((u32, u32), Arc<Buffer>)> {
         turso_assert!(
             page_number > 0,
@@ -3805,6 +3806,14 @@ impl WalFile {
             PageTransform::None => frame_body.copy_from_slice(page),
         }
 
+        if !checksummed {
+            // The checksum rewrite at commit gives this frame its checksum: computing one
+            // here, over a page body that is often written over again before the commit,
+            // would be work thrown away. Zero, so what is on disk until then is plainly
+            // not a valid frame.
+            frame.as_mut_slice()[16..WAL_FRAME_HEADER_SIZE].fill(0);
+            return Ok(((0, 0), frame));
+        }
         let checksum =
             recompute_wal_frame_checksum(frame.as_mut_slice(), wal_header, previous_checksums);
         Ok((checksum, frame))
@@ -4137,7 +4146,7 @@ impl WalFile {
                 if let Some(frame_id) = self.own_frame(page_id as u64, committed)? {
                     let page_number =
                         u32::try_from(page_id).map_err(|_| LimboError::IntegerOverflow)?;
-                    // Its checksum is rewritten at commit, whatever it is here.
+                    // Its checksum is rewritten at commit.
                     let (_, frame_buf) = Self::prepare_transformed_frame(
                         &self.buffer_pool,
                         &header,
@@ -4146,6 +4155,7 @@ impl WalFile {
                         0,
                         plain,
                         &page_transform,
+                        false,
                     )?;
                     overwrites.push((self.frame_offset(frame_id), vec![frame_buf]));
                     overwritten.push((page.clone(), frame_id));
@@ -4169,6 +4179,8 @@ impl WalFile {
                 0
             };
             let page_number = u32::try_from(page_id).map_err(|_| LimboError::IntegerOverflow)?;
+            // Frames after one written over are rewritten at commit too: no checksum for them.
+            let checksummed = !(overwrite && self.rechecksum_from.load(Ordering::Acquire) != 0);
             let (checksum, frame_buf) = Self::prepare_transformed_frame(
                 &self.buffer_pool,
                 &header,
@@ -4177,6 +4189,7 @@ impl WalFile {
                 frame_db_size,
                 plain,
                 &page_transform,
+                checksummed,
             )?;
             bufs.push(frame_buf);
             metadata.push((page.clone(), next_frame_id, checksum));
@@ -5067,6 +5080,7 @@ impl Wal for WalFile {
             db_size,
             page,
             &page_transform,
+            true,
         )?;
         let c = Completion::new_write(|_| {});
         let c = file.pwrite(offset, frame_bytes, c)?;
@@ -5692,7 +5706,7 @@ impl Wal for WalFile {
             let frame_db_size = 0; // this method is not used for the commit path
             let page_number = u32::try_from(page_id).map_err(|_| LimboError::IntegerOverflow)?;
             if let Some(frame_id) = self.own_frame(page_id as u64, committed)? {
-                // Its checksum is rewritten at commit, whatever it is here.
+                // Its checksum is rewritten at commit.
                 let (_, frame_bytes) = Self::prepare_transformed_frame(
                     &self.buffer_pool,
                     &header,
@@ -5701,12 +5715,15 @@ impl Wal for WalFile {
                     frame_db_size,
                     plain,
                     &page_transform,
+                    false,
                 )?;
                 overwrites.push((self.frame_offset(frame_id), vec![frame_bytes]));
                 overwritten.push((page.clone(), frame_id));
                 self.note_checksum_rewrite_from(frame_id);
                 continue;
             }
+            // Frames after one written over are rewritten at commit too: no checksum for them.
+            let checksummed = self.rechecksum_from.load(Ordering::Acquire) == 0;
             let (new_checksum, frame_bytes) = Self::prepare_transformed_frame(
                 &self.buffer_pool,
                 &header,
@@ -5715,6 +5732,7 @@ impl Wal for WalFile {
                 frame_db_size,
                 plain,
                 &page_transform,
+                checksummed,
             )?;
             iovecs.push(frame_bytes);
 
@@ -8780,6 +8798,104 @@ pub mod test {
         assert!(wal.checksum_rewrite_needed());
         wal.end_write_tx();
         assert!(!wal.checksum_rewrite_needed());
+    }
+
+    fn frame_checksum_bytes(io: &Arc<dyn IO>, wal: &WalFile, frame_id: u64) -> [u8; 8] {
+        read_test_frame(io, wal, frame_id)[16..24]
+            .try_into()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_frame_written_over_is_given_no_checksum_until_the_rewrite() {
+        let page_size = 512;
+        let (io, buffer_pool, wal) = make_initialized_memory_wal(page_size);
+        spill_test_pages(
+            &io,
+            &wal,
+            page_size,
+            vec![page_with_pattern(7, 0x10, &buffer_pool)],
+        );
+        assert_ne!(
+            frame_checksum_bytes(&io, &wal, 1),
+            [0; 8],
+            "a frame no rewrite is owed for is checksummed as ever"
+        );
+        spill_test_pages(
+            &io,
+            &wal,
+            page_size,
+            vec![page_with_pattern(7, 0x20, &buffer_pool)],
+        );
+        assert_eq!(frame_checksum_bytes(&io, &wal, 1), [0; 8]);
+        commit_test_pages(
+            &io,
+            &wal,
+            page_size,
+            &[page_with_pattern(9, 0x90, &buffer_pool)],
+        );
+        assert_ne!(frame_checksum_bytes(&io, &wal, 1), [0; 8]);
+        assert_eq!(first_broken_frame(&io, &wal, 2), None);
+    }
+
+    #[test]
+    fn frames_appended_after_a_frame_was_written_over_are_given_no_checksum_either() {
+        let page_size = 512;
+        let (io, buffer_pool, wal) = make_initialized_memory_wal(page_size);
+        for seed in [0x10u8, 0x20] {
+            spill_test_pages(
+                &io,
+                &wal,
+                page_size,
+                vec![page_with_pattern(7, seed, &buffer_pool)],
+            );
+        }
+        spill_test_pages(
+            &io,
+            &wal,
+            page_size,
+            vec![page_with_pattern(8, 0x30, &buffer_pool)],
+        );
+        assert_eq!(wal.get_max_frame(), 2);
+        assert_eq!(frame_checksum_bytes(&io, &wal, 2), [0; 8]);
+        commit_test_pages(
+            &io,
+            &wal,
+            page_size,
+            &[page_with_pattern(9, 0x90, &buffer_pool)],
+        );
+        assert_eq!(wal.get_max_frame(), 3);
+        assert_eq!(first_broken_frame(&io, &wal, 3), None);
+        assert_eq!(last_valid_commit_frame(&io, &wal, 3), Some(3));
+    }
+
+    #[test]
+    fn a_commit_builds_the_frames_it_writes_over_and_those_after_them_without_checksums() {
+        let page_size = 512;
+        let (io, buffer_pool, wal) = make_initialized_memory_wal(page_size);
+        spill_test_pages(
+            &io,
+            &wal,
+            page_size,
+            vec![page_with_pattern(7, 0x10, &buffer_pool)],
+        );
+        let prepared = wal
+            .prepare_commit_frames(
+                &[
+                    page_with_pattern(7, 0x30, &buffer_pool),
+                    page_with_pattern(9, 0x90, &buffer_pool),
+                ],
+                PageSize::new(page_size).unwrap(),
+                Some(99),
+                None,
+            )
+            .unwrap();
+        let checksum_of =
+            |buf: &Arc<Buffer>| -> [u8; 8] { buf.as_slice()[16..24].try_into().unwrap() };
+        assert_eq!(prepared.overwrites.len(), 1);
+        assert_eq!(checksum_of(&prepared.overwrites[0].1[0]), [0; 8]);
+        assert_eq!(prepared.bufs.len(), 1);
+        assert_eq!(checksum_of(&prepared.bufs[0]), [0; 8]);
     }
 
     #[test]

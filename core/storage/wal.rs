@@ -3753,12 +3753,11 @@ impl WalFile {
     fn prepare_transformed_frame(
         buffer_pool: &Arc<BufferPool>,
         wal_header: &WalHeader,
-        previous_checksums: (u32, u32),
+        previous_checksums: Option<(u32, u32)>,
         page_number: u32,
         db_size: u32,
         page: &[u8],
         page_transform: &PageTransform,
-        checksummed: bool,
     ) -> Result<((u32, u32), Arc<Buffer>)> {
         turso_assert!(
             page_number > 0,
@@ -3806,14 +3805,14 @@ impl WalFile {
             PageTransform::None => frame_body.copy_from_slice(page),
         }
 
-        if !checksummed {
-            // The checksum rewrite at commit gives this frame its checksum: computing one
-            // here, over a page body that is often written over again before the commit,
-            // would be work thrown away. Zero, so what is on disk until then is plainly
-            // not a valid frame.
+        let Some(previous_checksums) = previous_checksums else {
+            // No previous checksum: the checksum rewrite at commit gives this frame its
+            // checksum. Computing one here, over a page body that is often written over
+            // again before the commit, would be work thrown away. Zero, so what is on disk
+            // until then is plainly not a valid frame.
             frame.as_mut_slice()[16..WAL_FRAME_HEADER_SIZE].fill(0);
             return Ok(((0, 0), frame));
-        }
+        };
         let checksum =
             recompute_wal_frame_checksum(frame.as_mut_slice(), wal_header, previous_checksums);
         Ok((checksum, frame))
@@ -4150,12 +4149,11 @@ impl WalFile {
                     let (_, frame_buf) = Self::prepare_transformed_frame(
                         &self.buffer_pool,
                         &header,
-                        (0, 0),
+                        None,
                         page_number,
                         0,
                         plain,
                         &page_transform,
-                        false,
                     )?;
                     overwrites.push((self.frame_offset(frame_id), vec![frame_buf]));
                     overwritten.push((page.clone(), frame_id));
@@ -4184,12 +4182,11 @@ impl WalFile {
             let (checksum, frame_buf) = Self::prepare_transformed_frame(
                 &self.buffer_pool,
                 &header,
-                rolling_checksum,
+                checksummed.then_some(rolling_checksum),
                 page_number,
                 frame_db_size,
                 plain,
                 &page_transform,
-                checksummed,
             )?;
             bufs.push(frame_buf);
             metadata.push((page.clone(), next_frame_id, checksum));
@@ -5075,12 +5072,11 @@ impl Wal for WalFile {
         let (checksums, frame_bytes) = Self::prepare_transformed_frame(
             &buffer_pool,
             &header,
-            previous_checksums,
+            Some(previous_checksums),
             page_number,
             db_size,
             page,
             &page_transform,
-            true,
         )?;
         let c = Completion::new_write(|_| {});
         let c = file.pwrite(offset, frame_bytes, c)?;
@@ -5710,12 +5706,11 @@ impl Wal for WalFile {
                 let (_, frame_bytes) = Self::prepare_transformed_frame(
                     &self.buffer_pool,
                     &header,
-                    (0, 0),
+                    None,
                     page_number,
                     frame_db_size,
                     plain,
                     &page_transform,
-                    false,
                 )?;
                 overwrites.push((self.frame_offset(frame_id), vec![frame_bytes]));
                 overwritten.push((page.clone(), frame_id));
@@ -5727,12 +5722,11 @@ impl Wal for WalFile {
             let (new_checksum, frame_bytes) = Self::prepare_transformed_frame(
                 &self.buffer_pool,
                 &header,
-                rolling_checksum,
+                checksummed.then_some(rolling_checksum),
                 page_number,
                 frame_db_size,
                 plain,
                 &page_transform,
-                checksummed,
             )?;
             iovecs.push(frame_bytes);
 

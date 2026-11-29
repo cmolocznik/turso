@@ -50,6 +50,7 @@ use super::btree::{
     btree_init_page, payload_overflow_threshold_max, payload_overflow_threshold_min, PayloadLimits,
 };
 use super::page_cache::{CacheError, CacheResizeResult, PageCache, PageCacheKey, SpillResult};
+use super::shared_page_cache::{SharedPageCache, Version};
 use super::sqlite3_ondisk::{
     begin_write_btree_page, read_btree_cell, read_u32, BTreeCell, FREELIST_LEAF_PTR_SIZE,
     FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR, FREELIST_TRUNK_OFFSET_LEAF_COUNT,
@@ -1683,6 +1684,42 @@ impl Savepoint {
     }
 }
 
+/// What a read through the shared page cache holds while it is set up (see
+/// `Pager::shared_cache_read`).
+struct SharedCacheRead<'a> {
+    shared: &'a Arc<SharedCache>,
+    wal: &'a Arc<dyn Wal>,
+    page_no: u32,
+    wal_gen: u64,
+}
+
+/// Publishes a page a reader just read to the database's shared cache, under the version the
+/// read was issued for, if what it came from is unchanged since: for a database-file version the
+/// file's epoch is still the one the read stamped (a checkpoint that failed after writing, a
+/// VACUUM or a truncation bumped it otherwise), for a frame the WAL is still the same
+/// generation. The bytes are copied: the reader keeps its own private page.
+fn publish_to_shared_cache(
+    shared: &SharedCache,
+    wal: &Arc<dyn Wal>,
+    page_no: u32,
+    version: Version,
+    wal_gen: u64,
+    page: &PageRef,
+) {
+    if !page.is_loaded() {
+        return;
+    }
+    let unchanged = match version.db_file_epoch() {
+        Some(epoch) => shared.db_file_epoch.load(Ordering::Acquire) == epoch,
+        None => wal.frame_index_generation() == Some(wal_gen),
+    };
+    if !unchanged {
+        return;
+    }
+    let bytes: Box<[u8]> = page.get_contents().as_slice().into();
+    shared.cache.insert(page_no, version, bytes);
+}
+
 pub struct SharedPagerState {
     init_lock: Mutex<()>,
     init_page_1: ArcSwapOption<Page>,
@@ -1696,6 +1733,19 @@ pub struct SharedPagerState {
     secure_delete: AtomicU8,
     /// Receives every connection's commits before they become visible.
     commit_replicator: crate::sync::OnceLock<Arc<dyn CommitReplicator>>,
+    /// The shared page cache of this database, if it was given a cache pool.
+    shared_cache: crate::sync::OnceLock<Arc<SharedCache>>,
+}
+
+/// A database's share of a cache pool: the cache its readers share (Tier 1) and the epoch that
+/// keys the versions of pages it holds as the database file has them.
+pub(crate) struct SharedCache {
+    pub(crate) cache: Arc<SharedPageCache>,
+    /// A process-local, monotonic epoch of the database file's contents: a page cached under an
+    /// older epoch is never found again. It is bumped when a write to the file could have left
+    /// a page of the old contents in the cache without the checkpoint's own update having reached
+    /// it (a checkpoint that failed after writing, a VACUUM, a truncation).
+    pub(crate) db_file_epoch: AtomicU64,
 }
 
 /// What a freed page keeps. The bytes a delete frees inside a page are zeroed whatever this says.
@@ -1771,6 +1821,7 @@ impl SharedPagerState {
             page_size: AtomicU32::new(page_size),
             secure_delete: AtomicU8::new(SecureDelete::Off.code() as u8),
             commit_replicator: crate::sync::OnceLock::new(),
+            shared_cache: crate::sync::OnceLock::new(),
         })
     }
 
@@ -1803,6 +1854,15 @@ impl SharedPagerState {
 
     fn commit_replicator(&self) -> Option<&Arc<dyn CommitReplicator>> {
         self.commit_replicator.get()
+    }
+
+    /// Gives the database its shared page cache. Returns false if it has one already.
+    pub(crate) fn install_shared_cache(&self, cache: Arc<SharedCache>) -> bool {
+        self.shared_cache.set(cache).is_ok()
+    }
+
+    pub(crate) fn shared_cache(&self) -> Option<&Arc<SharedCache>> {
+        self.shared_cache.get()
     }
 
     pub(crate) fn initialized(&self) -> bool {
@@ -3051,7 +3111,7 @@ impl Pager {
                     offset_in_ptrmap_page,
                 } => {
                     turso_assert!(ptrmap_page.is_loaded(), "ptrmap_page should be loaded");
-                    let page_content = ptrmap_page.get_contents_mut();
+                    let page_content = ptrmap_page.get_contents();
                     let ptrmap_pg_no = page_content.id();
 
                     let full_buffer_slice: &[u8] = page_content.as_slice();
@@ -3682,6 +3742,12 @@ impl Pager {
             return Ok(IOResult::Done(()));
         };
         wal.begin_write_tx(allowed_auto_actions)?;
+        if self.shared.shared_cache().is_some() {
+            // A deferred read-to-write upgrade: a cursor of this connection may hold pages of the
+            // shared page cache (read-only, from its read snapshot); the writer reads and
+            // changes its own pages, so the cursors take theirs again.
+            self.invalidate_all_cursors();
+        }
         self.before_images.write().clear();
         // Must run after the upgrade (and any log restart it performed) so
         // the positions belong to the current WAL generation.
@@ -4018,6 +4084,13 @@ impl Pager {
         if self.spill_yield.should_yield_for(page_idx) {
             io_yield_one!(crate::Completion::new_yield());
         }
+        // A read that is not part of a batch, in a read transaction of a database that has a
+        // shared page cache, goes through it.
+        if group.is_none() {
+            if let Some(read) = self.shared_cache_read(page_idx) {
+                return self.read_page_shared(read, page_idx);
+            }
+        }
         let pending = if self.has_pending_reads.load(Ordering::Acquire) {
             self.pending_reads.read().get(&page_idx).cloned()
         } else {
@@ -4082,6 +4155,67 @@ impl Pager {
                 io_yield_one!(spill_c);
             }
         }
+    }
+
+    /// What a read through the shared page cache needs, if this read may use it: the database
+    /// has one, this pager holds a read lock and no write lock (a writer keeps its own pages
+    /// and copies of clean ones, never a shared page: it mutates what it holds), the WAL has a
+    /// frame index whose generation keys the cached versions, and the page can be numbered.
+    fn shared_cache_read(&self, page_idx: i64) -> Option<SharedCacheRead<'_>> {
+        let shared = self.shared.shared_cache()?;
+        let wal = self.wal.as_ref()?;
+        if self.ephemeral.load(Ordering::Relaxed)
+            || !wal.holds_read_lock()
+            || wal.holds_write_lock()
+            || !self.db_initialized()
+        {
+            return None;
+        }
+        let page_no = u32::try_from(page_idx).ok().filter(|page| *page != 0)?;
+        let wal_gen = wal.frame_index_generation()?;
+        Some(SharedCacheRead {
+            shared,
+            wal,
+            page_no,
+            wal_gen,
+        })
+    }
+
+    /// Reads a page for a reader through the shared page cache: a hit is the cache's own
+    /// read-only `Page` (nothing is read or copied); a miss reads the page privately, as a
+    /// connection without the cache would, and publishes it to the cache once the read has
+    /// finished and only if the file or the WAL it came from has not changed since it was issued.
+    fn read_page_shared(
+        &self,
+        read: SharedCacheRead<'_>,
+        page_idx: i64,
+    ) -> IOResultOr<(PageRef, Option<Completion>)> {
+        // The version of the page this reader's snapshot sees. The epoch of a database-file
+        // version is read now, before the read is issued: it is what a publish must still find.
+        let version = match read.wal.find_frame(page_idx as u64, None)? {
+            Some(frame) => Version::frame(frame, read.wal_gen),
+            None => Version::db_file(read.shared.db_file_epoch.load(Ordering::Acquire)),
+        };
+        if let Some(entry) = read.shared.cache.get(read.page_no, version) {
+            return Ok(IOResult::Done((entry.page_ref().clone(), None)));
+        }
+        let wal = read.wal.clone();
+        let shared = read.shared.clone();
+        let (page_no, wal_gen) = (read.page_no, read.wal_gen);
+        // The page the read fills is made inside `read_page_no_cache`, after the group; the
+        // group's callback finds it here (it runs after `build`, so after `set`).
+        let filled: Arc<crate::sync::OnceLock<PageRef>> = Arc::new(crate::sync::OnceLock::new());
+        let for_callback = filled.clone();
+        let mut group = CompletionGroup::new(move |result| {
+            if result.is_ok() {
+                if let Some(page) = for_callback.get() {
+                    publish_to_shared_cache(&shared, &wal, page_no, version, wal_gen, page);
+                }
+            }
+        });
+        let (page, _read) = self.read_page_no_cache(page_idx, None, false, Some(&mut group))?;
+        let _ = filled.set(page.clone());
+        Ok(IOResult::Done((page, Some(group.build()))))
     }
 
     /// Records a page read that is still in flight so a re-entry finds it.
@@ -6422,7 +6556,7 @@ impl Pager {
                     // There are leaf pointers on this trunk page, so we can reuse one of the pages
                     // for the allocation.
                     if number_of_freelist_leaves != 0 {
-                        let page_contents = trunk_page.get_contents();
+                        let page_contents = trunk_page.get_contents_mut();
                         let next_leaf_page_id =
                             page_contents.read_u32_no_offset(FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR);
                         if next_leaf_page_id < 2 || next_leaf_page_id > header.database_size.get() {

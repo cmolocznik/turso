@@ -69,6 +69,11 @@ impl Version {
     pub fn is_db_file(&self) -> bool {
         self.frame == 0
     }
+
+    /// The file epoch of a database-file version, `None` for a frame.
+    pub fn db_file_epoch(&self) -> Option<u64> {
+        self.is_db_file().then_some(self.epoch)
+    }
 }
 
 /// A committed page, immutable once built: its bytes (shared with every `Page` made over them),

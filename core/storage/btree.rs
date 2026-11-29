@@ -3547,7 +3547,7 @@ impl BTreeCursor {
                                 .stack
                                 .get_page_at_level(self.stack.current() - 1)
                                 .expect("parent page should be on the stack");
-                            let parent_contents = parent.get_contents_mut();
+                            let parent_contents = parent.get_contents();
                             let parent_rightmost =
                                 parent_contents.rightmost_pointer()?.ok_or_else(|| {
                                     mark_unlikely();
@@ -6895,7 +6895,7 @@ impl CursorTrait for BTreeCursor {
                         self.skip_advance = false;
                         if self.stack.current_page >= 0 {
                             let mem_page = self.stack.top_ref();
-                            let contents = mem_page.get_contents_mut();
+                            let contents = mem_page.get_contents();
                             let cell_idx = self.stack.current_cell_index();
                             let cell_count = contents.cell_count();
                             let has_record = cell_idx >= 0 && cell_idx < cell_count as i32;
@@ -6997,7 +6997,7 @@ impl CursorTrait for BTreeCursor {
         }
         return if self.has_record() {
             let page = self.stack.top_ref();
-            let contents = page.get_contents_mut();
+            let contents = page.get_contents();
             if contents.is_table() {
                 let cell_idx = self.stack.current_cell_index();
                 let cell = contents.cell_table_leaf_read_header(cell_idx as usize)?;
@@ -7092,7 +7092,7 @@ impl CursorTrait for BTreeCursor {
         }
 
         let page = self.stack.top_ref();
-        let contents = page.get_contents_mut();
+        let contents = page.get_contents();
         let cell_idx = self.stack.current_cell_index();
         let (payload, payload_size, first_overflow_page) =
             contents.cell_read_payload_ptr(cell_idx as usize, self.payload_limits)?;
@@ -7240,7 +7240,7 @@ impl CursorTrait for BTreeCursor {
                 } => {
                     let page = self.stack.top_ref();
                     let cell_idx = self.stack.current_cell_index() as usize;
-                    let contents = page.get_contents_mut();
+                    let contents = page.get_contents();
                     if unlikely(cell_idx >= contents.cell_count()) {
                         return_corrupt!(
                             "Corrupted page: cell index {} is out of bounds for page with {} cells",
@@ -7340,7 +7340,7 @@ impl CursorTrait for BTreeCursor {
                         .cell_idx = cell_idx as i32;
                     let (cell_payload, leaf_cell_idx) = {
                         let leaf_page = self.stack.top_ref();
-                        let leaf_contents = leaf_page.get_contents_mut();
+                        let leaf_contents = leaf_page.get_contents();
                         turso_assert!(leaf_contents.is_leaf());
                         turso_assert_greater_than!(leaf_contents.cell_count(), 0);
                         let leaf_cell_idx = leaf_contents.cell_count() - 1;

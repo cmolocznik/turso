@@ -325,13 +325,59 @@ mod read_changes_tests {
             .unwrap_or(2u64);
         for mvcc in [false, true] {
             for seed in 0..seeds {
-                workload(mvcc, seed);
+                workload(mvcc, seed, None);
             }
         }
     }
 
-    fn workload(mvcc: bool, seed: u64) {
-        let db = database(&format!("read-changes-{mvcc}-{seed}.db"), mvcc);
+    /// The same workload with the database's readers on a shared page cache, in a pool small
+    /// enough to evict constantly and in one large enough to hold the whole database.
+    #[test]
+    fn reads_beside_writes_and_checkpoints_see_every_commit_through_the_shared_page_cache() {
+        let seeds = std::env::var("READ_CHANGES_SEEDS")
+            .ok()
+            .and_then(|seeds| seeds.parse().ok())
+            .unwrap_or(2u64);
+        for pages in [16u64, 8192] {
+            for seed in 0..seeds {
+                workload(false, seed, Some(pages));
+            }
+        }
+    }
+
+    fn workload(mvcc: bool, seed: u64, shared_pages: Option<u64>) {
+        let db = database(
+            &format!("read-changes-{mvcc}-{seed}-{shared_pages:?}.db"),
+            mvcc,
+        );
+        // The pool and the organization outlive every connection of the database.
+        let _pool = shared_pages.map(|pages| {
+            use turso_core::storage::cache_pool::{CachePool, DbConfig, OrgConfig, PoolConfig};
+            let bytes = pages * 4096;
+            let pool = CachePool::new(PoolConfig {
+                budget: bytes,
+                spill_high_water: bytes,
+                idle_epochs: 8,
+                writer_min_bytes: 0,
+            });
+            let org = pool
+                .register_org(OrgConfig {
+                    floor: 0,
+                    cap: bytes,
+                    weight: 1,
+                })
+                .unwrap();
+            db.use_cache_pool(
+                &org,
+                DbConfig {
+                    floor: 0,
+                    cap: bytes,
+                    readers_floor: 0,
+                },
+            )
+            .unwrap();
+            (pool, org)
+        });
         let conns: Vec<_> = (0..4)
             .map(|_| {
                 db.connect(ConnectOpts::new(turso_core::SessionRole::Superuser))

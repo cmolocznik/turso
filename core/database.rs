@@ -4447,6 +4447,48 @@ impl Database {
         Ok(())
     }
 
+    /// Gives this database a share of `org`'s part of a cache pool (see `storage::cache_pool`):
+    /// the pages its readers read are cached once, for all of them, in memory the pool shares
+    /// among its databases by floors and caps, instead of in a private cache per connection.
+    /// Off unless called. Refused if the database already has one, is in MVCC mode, or has a
+    /// WAL that other processes can change.
+    ///
+    /// Pages of an encrypted database are held decrypted, so the cache wipes what it frees.
+    pub fn use_cache_pool(
+        &self,
+        org: &crate::storage::cache_pool::OrgHandle,
+        config: crate::storage::cache_pool::DbConfig,
+    ) -> Result<()> {
+        if self.mvcc_enabled() {
+            return Err(LimboError::InvalidArgument(
+                "the shared page cache serves WAL reads, and this database is in MVCC mode"
+                    .to_string(),
+            ));
+        }
+        let wipe = self.pager_state.encryption_cipher() != CipherMode::None
+            || self.page_codec_id.is_some();
+        let page_size = self
+            .pager_state
+            .page_size()
+            .map_or(PageSize::DEFAULT as usize, |size| size.get() as usize);
+        let cache = crate::storage::shared_page_cache::SharedPageCache::open(
+            org, config, page_size, 16, wipe,
+        )
+        .map_err(|error| {
+            LimboError::InvalidArgument(format!("the cache pool refused this database: {error:?}"))
+        })?;
+        let shared = Arc::new(pager::SharedCache {
+            cache,
+            db_file_epoch: std::sync::atomic::AtomicU64::new(0),
+        });
+        if !self.pager_state.install_shared_cache(shared) {
+            return Err(LimboError::InvalidArgument(
+                "this database has a shared page cache already".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Installs `replicator` to receive each committed transaction's
     /// logical-log frame, to say whether the database takes commits, and to
     /// give the cut each checkpoint writes through (`mvcc::log_replicator`).

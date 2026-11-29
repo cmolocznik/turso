@@ -565,6 +565,13 @@ trait WalCoordination: Debug + Send + Sync {
     /// Load the current authoritative WAL snapshot.
     fn load_snapshot(&self) -> WalSnapshot;
 
+    /// The number of WAL generations the process-local frame index has been through (a restart
+    /// or a restore starts a new one), or `None` when this backend has no such index (its WAL can
+    /// change under the process). The shared page cache keys frame versions by it.
+    fn frame_index_generation(&self) -> Option<u64> {
+        None
+    }
+
     /// Whether a lookup must first make sure the process-local frame index covers the reader's
     /// snapshot (`ensure_local_frame_cache_covers`): only a backend whose local index can be
     /// partial. Asked on every first get, so it must not lock.
@@ -783,6 +790,11 @@ pub trait Wal: Debug + Send + Sync {
     /// optional frame_watermark parameter can be passed to force WAL to find frame not larger than watermark value
     /// frame_watermark must be in range [last checkpointed frame, max_frame], otherwise method returns an error
     fn find_frame(&self, page_id: u64, frame_watermark: Option<u64>) -> Result<Option<u64>>;
+
+    /// The WAL generation the frames `find_frame` returns belong to (a restart or a restore
+    /// starts a new one), or `None` when this WAL's frames cannot be tied to one (a WAL that
+    /// other processes can change): the shared page cache is not used then.
+    fn frame_index_generation(&self) -> Option<u64>;
 
     /// Read a frame from the WAL. The read is added to `group`, when
     /// given, before it is submitted.
@@ -1210,6 +1222,10 @@ impl WalCoordination for InProcessWalCoordination {
 
     fn iter_latest_frames(&self, min_frame: u64, max_frame: u64) -> Vec<(u64, u64)> {
         self.frame_index.iter_latest(min_frame, max_frame)
+    }
+
+    fn frame_index_generation(&self) -> Option<u64> {
+        Some(self.frame_index.wal_generation())
     }
 
     fn read_changes(&self, from: WalSnapshot, epoch: u64, to: WalSnapshot) -> (ReadChanges, u64) {
@@ -4526,6 +4542,10 @@ impl Wal for WalFile {
         verify = "full",
         parent = "wal_protocol_correctness"
     )]
+    fn frame_index_generation(&self) -> Option<u64> {
+        self.coordination.frame_index_generation()
+    }
+
     fn find_frame(&self, page_id: u64, frame_watermark: Option<u64>) -> Result<Option<u64>> {
         #[cfg(not(feature = "conn_raw_api"))]
         turso_assert!(

@@ -309,6 +309,10 @@ impl Writer {
 /// The frame index of one WAL.
 pub struct FrameIndex {
     generation: Atomic<Generation>,
+    /// Counts the generations this index has been through: bumped by `clear` and `replace_from`
+    /// (a WAL restart, a restore), not by a rebuild that drops garbage. Keys of cached pages carry
+    /// it, so a restart retires every frame version of the old WAL at once.
+    epoch: AtomicU64,
     shards: usize,
     writer: Mutex<Writer>,
     /// Test only: chain nodes examined by `latest` and `iter_latest`, so a test can assert that a
@@ -329,6 +333,7 @@ impl FrameIndex {
         let shards = shards.max(1).next_power_of_two();
         FrameIndex {
             generation: Atomic::new(Generation::new(shards)),
+            epoch: AtomicU64::new(0),
             shards,
             writer: Mutex::new(Writer::new(shards)),
             #[cfg(test)]
@@ -466,6 +471,7 @@ impl FrameIndex {
         unsafe { guard.defer_destroy(old) };
         guard.flush();
         *writer = Writer::new(self.shards);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Takes over everything `other` holds (a WAL restored from outside), in place: every user
@@ -502,6 +508,12 @@ impl FrameIndex {
         guard.flush();
         std::mem::swap(&mut *mine, &mut *theirs);
         *theirs = Writer::new(other.shards);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The number of WAL generations this index has been through (see the `epoch` field).
+    pub fn wal_generation(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
     }
 
     /// The newest frame inserted since the last truncation or clear (0 if none).

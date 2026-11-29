@@ -9164,7 +9164,7 @@ pub mod test {
             .unwrap();
         io.wait_for_completion(completion).unwrap();
         assert_eq!(
-            &target.get_contents().as_ptr()[..page_size as usize - 8],
+            &target.get_contents().as_slice()[..page_size as usize - 8],
             &source[..page_size as usize - 8]
         );
     }

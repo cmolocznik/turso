@@ -1090,6 +1090,7 @@ impl Page {
 
     #[inline]
     pub fn clear_locked(&self) {
+        turso_debug_assert!(!self.is_shared(), "a shared page is never locked for I/O");
         self.get().flags.fetch_and(!PAGE_LOCKED, Ordering::Release);
     }
 
@@ -1116,6 +1117,7 @@ impl Page {
     #[inline]
     /// caller must ensure that `Pager::dirty_pages` will be updated accordingly
     pub fn clear_dirty(&self) {
+        turso_debug_assert!(!self.is_shared(), "a shared page is never dirty");
         tracing::debug!("clear_dirty(page={})", self.get().id());
         self.get().flags.fetch_and(!PAGE_DIRTY, Ordering::Release);
         self.clear_wal_tag();
@@ -1125,6 +1127,7 @@ impl Page {
     /// Used when a WAL frame has been durably written and the tag already encodes it.
     #[inline]
     pub fn clear_dirty_keep_wal_tag(&self) {
+        turso_debug_assert!(!self.is_shared(), "a shared page is never dirty");
         tracing::debug!("clear_dirty_keep_wal_tag(page={})", self.get().id());
         self.get().flags.fetch_and(!PAGE_DIRTY, Ordering::Release);
     }
@@ -1138,6 +1141,7 @@ impl Page {
     /// Mark the page as spilled to WAL. Spilled pages remain dirty but may be evicted from cache.
     #[inline]
     pub fn set_spilled(&self) {
+        turso_debug_assert!(!self.is_shared(), "a shared page is never spilled");
         tracing::debug!("set_spilled(page={})", self.get().id());
         self.get().flags.fetch_or(PAGE_SPILLED, Ordering::Release);
     }
@@ -1145,6 +1149,7 @@ impl Page {
     /// Clear the spilled flag. This is also done implicitly on set_dirty().
     #[inline]
     pub fn clear_spilled(&self) {
+        turso_debug_assert!(!self.is_shared(), "a shared page is never spilled");
         self.get().flags.fetch_and(!PAGE_SPILLED, Ordering::Release);
     }
 
@@ -1155,6 +1160,7 @@ impl Page {
 
     #[inline]
     pub fn set_loaded(&self) {
+        turso_debug_assert!(!self.is_shared(), "a shared page is loaded when it is made");
         self.get().flags.fetch_or(PAGE_LOADED, Ordering::Release);
     }
 
@@ -1246,6 +1252,7 @@ impl Page {
 
     #[inline]
     pub fn clear_wal_tag(&self) {
+        turso_debug_assert!(!self.is_shared(), "a shared page carries no WAL tag");
         self.get().wal_tag.store(TAG_UNSET, Ordering::Release)
     }
 
@@ -1280,6 +1287,7 @@ impl Page {
     /// Try to set the WAL tag, but only if the page wasn't modified during the write.
     /// Returns true if the tag was set, false if the page was modified (wal_tag became TAG_UNSET).
     pub fn try_set_wal_tag(&self, frame: u64, epoch: u32) -> bool {
+        turso_debug_assert!(!self.is_shared(), "a shared page carries no WAL tag");
         let new_tag = pack_tag_pair(frame, epoch);
         let page_id = self.get().id();
         let current = self.get().wal_tag.load(Ordering::Acquire);

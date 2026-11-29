@@ -1473,7 +1473,7 @@ fn pager_contains(
                 if let Some(completion) = completion {
                     io.wait_for_completion(completion)?;
                 }
-                let bytes = page.get_contents().as_ptr();
+                let bytes = page.get_contents().as_slice();
                 return Ok(bytes
                     .windows(expected.len())
                     .any(|window| window == expected));

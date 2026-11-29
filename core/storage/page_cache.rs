@@ -11,6 +11,105 @@ use crate::{
 
 use super::pager::PageRef;
 
+/// What a private page cache charges its pages to when its database has a cache pool
+/// (`Pager::attach_pool_charge`): the writer's private bytes (Tier 2) are counted in the pool, so
+/// that a brain that needs memory for one capture takes it from idle ones and gives it back.
+/// The pool, not the capacity, then decides how many pages the cache holds.
+#[cfg(feature = "shared_cache")]
+pub struct PoolCharge {
+    cache: Arc<super::shared_page_cache::SharedPageCache>,
+    /// Returns whatever is still charged when the cache goes away.
+    ledger: super::cache_pool::Tier2Ledger,
+    /// The bytes one page is charged; the same figure is released. It follows the cache's page
+    /// size whenever the private cache is empty (a new database learns its page size late).
+    page_bytes: u64,
+}
+
+#[cfg(feature = "shared_cache")]
+impl PoolCharge {
+    pub fn new(cache: Arc<super::shared_page_cache::SharedPageCache>) -> Self {
+        let ledger = cache.pool_handle().tier2_ledger();
+        let page_bytes = cache.page_size();
+        Self {
+            cache,
+            ledger,
+            page_bytes,
+        }
+    }
+
+    /// Asks the pool for one page; true if it was charged.
+    fn admit(&mut self) -> bool {
+        use super::cache_pool::{Admission, Kind};
+        match self
+            .cache
+            .pool_handle()
+            .admit(self.page_bytes, Kind::Tier2)
+        {
+            Admission::Granted | Admission::GrantedOverBudget => {
+                self.ledger.note_charged(self.page_bytes);
+                true
+            }
+            Admission::Refused(_) => false,
+        }
+    }
+
+    /// Charges `pages` pages without asking (a read must not fail; the pool is paid back by
+    /// the spills this brings on).
+    fn force(&mut self, pages: usize) {
+        let bytes = self.page_bytes.saturating_mul(pages as u64);
+        if bytes > 0 {
+            self.cache
+                .pool_handle()
+                .charge_forced(bytes, super::cache_pool::Kind::Tier2);
+            self.ledger.note_charged(bytes);
+        }
+    }
+
+    fn release(&mut self, pages: usize) {
+        self.ledger
+            .release(self.page_bytes.saturating_mul(pages as u64));
+    }
+
+    /// Whether this writer should give pages back now: its database or organization is at its
+    /// cap, or the pool is above its high-water mark and the writer holds more than the
+    /// minimum a writer keeps.
+    fn should_spill(&self) -> bool {
+        self.cache.pool_handle().should_spill()
+    }
+
+    fn follow_page_size(&mut self) {
+        self.page_bytes = self.cache.page_size();
+    }
+
+    #[cfg(test)]
+    pub fn charged(&self) -> u64 {
+        self.ledger.charged()
+    }
+}
+
+/// Without a pool there is nothing to charge: the type exists so the cache has one shape.
+#[cfg(not(feature = "shared_cache"))]
+pub enum PoolCharge {}
+
+#[cfg(not(feature = "shared_cache"))]
+impl PoolCharge {
+    fn admit(&mut self) -> bool {
+        match *self {}
+    }
+    fn force(&mut self, _pages: usize) {
+        match *self {}
+    }
+    fn release(&mut self, _pages: usize) {
+        match *self {}
+    }
+    fn should_spill(&self) -> bool {
+        match *self {}
+    }
+    fn follow_page_size(&mut self) {
+        match *self {}
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 const DEFAULT_PAGE_CACHE_SIZE_IN_PAGES: usize = 2000;
 #[cfg(target_family = "wasm")]
@@ -114,6 +213,8 @@ pub struct PageCache {
     /// Conservative estimation of pages that are evictable based on dirty/spilled state.
     #[cfg_attr(feature = "aristo-instr", inspect)]
     evictable_count: usize,
+    /// Set when the pages are charged to a cache pool (`attach_charge`).
+    charge: Option<PoolCharge>,
 }
 
 unsafe impl Send for PageCache {}
@@ -169,6 +270,89 @@ impl PageCache {
             spill_threshold: spill_threshold.max(1),
             spill_enabled,
             evictable_count: 0,
+            charge: None,
+        }
+    }
+
+    /// Puts the cache under a cache pool: what it holds is charged now, and from here on every
+    /// page it takes is admitted by the pool (which, not the capacity, bounds the cache) and
+    /// every page it gives up is released. `PRAGMA cache_size` no longer applies.
+    #[cfg(feature = "shared_cache")]
+    pub fn attach_charge(&mut self, mut charge: PoolCharge) {
+        if self.charge.is_some() {
+            return;
+        }
+        if self.map.is_empty() {
+            charge.follow_page_size();
+        }
+        charge.force(self.map.len());
+        self.capacity = usize::MAX;
+        self.spill_threshold = usize::MAX;
+        self.charge = Some(charge);
+    }
+
+    #[cfg(feature = "shared_cache")]
+    pub fn has_charge(&self) -> bool {
+        self.charge.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn charged(&self) -> Option<u64> {
+        #[cfg(feature = "shared_cache")]
+        {
+            self.charge.as_ref().map(|charge| charge.charged())
+        }
+        #[cfg(not(feature = "shared_cache"))]
+        {
+            None
+        }
+    }
+
+    /// The pool's say before a new page is taken: charge it, making room among this cache's own
+    /// clean (or already spilled) pages while the pool refuses, and while the pool wants this
+    /// writer to give pages back. `Full` when nothing of its own can go and the pool still
+    /// refuses (the pager spills dirty pages and tries again, forced); a forced insert
+    /// charges the page whatever the pool says.
+    fn charge_new_entry(&mut self, bypass_capacity: bool) -> Result<(), CacheError> {
+        if self.charge.is_none() {
+            return Ok(());
+        }
+        if self.map.is_empty() {
+            self.charge.as_mut().expect("checked").follow_page_size();
+        }
+        // The pool is above its high-water mark (or this database at its cap) but still
+        // admits: give a page back before taking one (an UPDATE-only workload never allocates,
+        // so nothing else would ever ask it to).
+        if !bypass_capacity
+            && !self.map.is_empty()
+            && self.charge.as_ref().expect("checked").should_spill()
+        {
+            self.evict_one()?;
+        }
+        loop {
+            if self.charge.as_mut().expect("checked").admit() {
+                return Ok(());
+            }
+            if self.map.is_empty() {
+                break;
+            }
+            match self.evict_one() {
+                Ok(()) => continue,
+                Err(CacheError::Full) => break,
+                Err(error) => return Err(error),
+            }
+        }
+        if bypass_capacity {
+            self.charge.as_mut().expect("checked").force(1);
+            Ok(())
+        } else {
+            Err(CacheError::Full)
+        }
+    }
+
+    fn release_pages(&mut self, pages: usize) {
+        if let Some(charge) = self.charge.as_mut() {
+            charge.release(pages);
         }
     }
 
@@ -295,7 +479,11 @@ impl PageCache {
         }
 
         // Key doesn't exist, proceed with new entry
-        self.make_room_for(1, bypass_capacity)?;
+        self.charge_new_entry(bypass_capacity)?;
+        if let Err(error) = self.make_room_for(1, bypass_capacity) {
+            self.release_pages(1);
+            return Err(error);
+        }
 
         // Track evictable count for the new page
         let is_evictable = Self::counted_as_evictable(&value);
@@ -377,6 +565,7 @@ impl PageCache {
 
         // Remove from map first
         self.map.remove(&key);
+        self.release_pages(1);
 
         // If clock hand points to this entry, advance it before removing
         if self.clock_hand == entry_ptr {
@@ -453,7 +642,8 @@ impl PageCache {
     /// Resizes the cache to a new capacity.
     /// If shrinking, attempts to evict pages. if growing, increases capacity.
     pub fn resize(&mut self, new_cap: usize) -> CacheResizeResult {
-        if new_cap == self.capacity {
+        if self.charge.is_some() || new_cap == self.capacity {
+            // Under a cache pool the pool bounds the cache, and the pragma changes nothing.
             return CacheResizeResult::Done;
         }
         // Evict entries one by one until we're at new capacity
@@ -471,6 +661,14 @@ impl PageCache {
     /// This indicates that dirty pages should be flushed to make room for new pages.
     #[inline]
     pub fn needs_spill(&self) -> bool {
+        if let Some(charge) = self.charge.as_ref() {
+            // Under a cache pool: when the pool wants this writer to give pages back, and
+            // no page of its own can simply go (clean and spilled pages are evicted before dirty
+            // ones are spilled).
+            return self.spill_enabled
+                && charge.should_spill()
+                && self.count_evictable_pages() == 0;
+        }
         let len = self.len();
 
         if len < self.spill_threshold || !self.spill_enabled {
@@ -710,6 +908,7 @@ impl PageCache {
                 }
 
                 self.map.remove(&key);
+                self.release_pages(1);
                 // Clean the page
                 page.clear_loaded();
                 let _ = page.get_mut().take_buffer();
@@ -757,10 +956,12 @@ impl PageCache {
             let _ = entry.page.get_mut().take_buffer();
         }
 
+        let held = self.map.len();
         self.map.clear();
         self.queue.clear();
         self.clock_hand = std::ptr::null_mut();
         self.evictable_count = 0;
+        self.release_pages(held);
         Ok(())
     }
 
@@ -2009,5 +2210,215 @@ mod tests {
         assert!(!cache.needs_spill());
 
         cache.verify_cache_integrity();
+    }
+}
+
+#[cfg(all(test, feature = "shared_cache"))]
+mod pool_charge_tests {
+    use super::*;
+    use crate::storage::cache_pool::{CachePool, DbConfig, OrgConfig, OrgHandle, PoolConfig};
+    use crate::storage::pager::Page;
+    use crate::storage::shared_page_cache::SharedPageCache;
+
+    const PAGE: u64 = 4096;
+
+    struct Rig {
+        pool: Arc<CachePool>,
+        _org: OrgHandle,
+        shared: Arc<SharedPageCache>,
+    }
+
+    /// A pool of `budget_pages` pages (high-water mark at `high_water_pages`), one organization
+    /// holding it all, and one Database whose cap is `db_cap_pages`.
+    fn rig(budget_pages: u64, high_water_pages: u64, db_cap_pages: u64) -> Rig {
+        let pool = CachePool::new(PoolConfig {
+            budget: budget_pages * PAGE,
+            spill_high_water: high_water_pages * PAGE,
+            idle_epochs: 8,
+            writer_min_bytes: 0,
+        });
+        let org = pool
+            .register_org(OrgConfig {
+                floor: 0,
+                cap: budget_pages * PAGE,
+                weight: 1,
+            })
+            .unwrap();
+        let shared = SharedPageCache::open(
+            &org,
+            DbConfig {
+                floor: 0,
+                cap: db_cap_pages * PAGE,
+                readers_floor: 0,
+            },
+            PAGE as usize,
+            4,
+            false,
+        )
+        .unwrap();
+        Rig {
+            pool,
+            _org: org,
+            shared,
+        }
+    }
+
+    fn page(id: usize) -> PageRef {
+        let page = Arc::new(Page::new(id as i64));
+        page.get_mut()
+            .set_buffer(Arc::new(crate::Buffer::new_temporary(PAGE as usize)));
+        page.set_loaded();
+        page
+    }
+
+    fn key(id: usize) -> PageCacheKey {
+        PageCacheKey::new(id)
+    }
+
+    fn charged_cache(rig: &Rig) -> PageCache {
+        let mut cache = PageCache::new(2000);
+        cache.attach_charge(PoolCharge::new(rig.shared.clone()));
+        cache
+    }
+
+    /// The ledger holds exactly a page's bytes per page the cache holds.
+    fn assert_books(cache: &PageCache, what: &str) {
+        assert_eq!(
+            cache.charged(),
+            Some(cache.len() as u64 * PAGE),
+            "{what}: {} pages",
+            cache.len()
+        );
+    }
+
+    #[test]
+    fn the_books_balance_after_every_operation_of_a_random_workload() {
+        let rig = rig(1 << 16, 1 << 16, 1 << 16);
+        let mut cache = charged_cache(&rig);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below) as usize
+        };
+        for step in 0..3000 {
+            let id = 2 + next(200);
+            match next(8) {
+                0..=3 => {
+                    if !cache.contains_key(&key(id)) {
+                        let _ = cache.insert(key(id), page(id));
+                    }
+                }
+                4 => {
+                    let _ = cache.delete(key(id));
+                }
+                5 => {
+                    let _ = cache.truncate(2 + next(200));
+                }
+                6 => {
+                    let page = cache.get(&key(id)).unwrap();
+                    if let Some(page) = page {
+                        page.set_dirty();
+                    }
+                }
+                _ => {
+                    if next(40) == 0 {
+                        let _ = cache.clear(true);
+                    } else {
+                        let _ = cache.discard_uncommitted_pages(&RoaringBitmap::new(), 0);
+                    }
+                }
+            }
+            assert_books(&cache, &format!("step {step}"));
+            assert_eq!(rig.pool.used(), cache.len() as u64 * PAGE, "step {step}");
+        }
+        drop(cache);
+        assert_eq!(rig.pool.used(), 0, "a dropped cache returned its pages");
+    }
+
+    #[test]
+    fn a_pool_that_refuses_makes_the_cache_evict_its_own_clean_pages_first() {
+        // The Database may hold three pages: ten clean ones go through a cache that never
+        // grows past them, and nothing is forced.
+        let rig = rig(64, 64, 3);
+        let mut cache = charged_cache(&rig);
+        for id in 2..12 {
+            cache.insert(key(id), page(id)).unwrap();
+            assert!(cache.len() <= 3, "{} pages", cache.len());
+            assert_books(&cache, "clean pages");
+        }
+        assert_eq!(cache.len(), 3);
+    }
+
+    #[test]
+    fn dirty_pages_over_the_cap_are_full_and_a_forced_insert_charges_them_anyway() {
+        let rig = rig(64, 64, 3);
+        let mut cache = charged_cache(&rig);
+        for id in 2..5 {
+            let page = page(id);
+            page.set_dirty();
+            cache.insert(key(id), page).unwrap();
+        }
+        // Nothing of its own can go and the pool refuses: the pager's cue to spill.
+        let refused = cache.insert(key(9), page(9));
+        assert_eq!(refused, Err(CacheError::Full));
+        assert_books(&cache, "a refused insert charges nothing");
+        // A read must not fail: the forced insert is charged beyond the cap.
+        cache.force_insert_page(key(9), page(9)).unwrap();
+        assert_eq!(cache.len(), 4);
+        assert_books(&cache, "a forced insert");
+        assert!(rig.pool.used() > 3 * PAGE);
+    }
+
+    #[test]
+    fn a_cache_that_already_holds_pages_is_charged_for_them_when_the_pool_is_attached() {
+        let rig = rig(64, 64, 64);
+        let mut cache = PageCache::new(2000);
+        for id in 2..9 {
+            cache.insert(key(id), page(id)).unwrap();
+        }
+        assert_eq!(rig.pool.used(), 0);
+        cache.attach_charge(PoolCharge::new(rig.shared.clone()));
+        assert_books(&cache, "attached late");
+        assert_eq!(rig.pool.used(), 7 * PAGE);
+        cache.clear(true).unwrap();
+        assert_eq!(rig.pool.used(), 0);
+    }
+
+    #[test]
+    fn under_a_pool_the_pragma_changes_nothing_and_the_capacity_is_not_the_bound() {
+        let rig = rig(1 << 12, 1 << 12, 1 << 12);
+        let mut cache = charged_cache(&rig);
+        assert_eq!(cache.resize(10), CacheResizeResult::Done);
+        for id in 2..300 {
+            cache.insert(key(id), page(id)).unwrap();
+        }
+        assert_eq!(cache.len(), 298, "the capacity bounded a pooled cache");
+        assert_books(&cache, "no capacity");
+    }
+
+    #[test]
+    fn a_pool_above_its_high_water_mark_makes_a_writer_give_pages_back_before_it_takes_more() {
+        // High-water at 4 pages in a pool of 64: the pool still admits, but the writer
+        // sheds a clean page for each it takes once it is past the mark.
+        let rig = rig(64, 4, 64);
+        let mut cache = charged_cache(&rig);
+        for id in 2..40 {
+            cache.insert(key(id), page(id)).unwrap();
+        }
+        assert!(cache.len() <= 5, "{} pages past the high-water mark", cache.len());
+        assert_books(&cache, "past the mark");
+        // With only dirty pages to shed it asks to spill, and not before.
+        let mut cache = charged_cache(&rig);
+        for id in 2..8 {
+            let page = page(id);
+            page.set_dirty();
+            let _ = cache.force_insert_page(key(id), page);
+        }
+        assert!(cache.needs_spill());
+        let mut clean = charged_cache(&rig);
+        clean.insert(key(2), page(2)).unwrap();
+        assert!(!clean.needs_spill(), "a clean page can simply go");
     }
 }

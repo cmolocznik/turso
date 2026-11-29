@@ -425,7 +425,8 @@ impl SharedPageCache {
         Ok(cache)
     }
 
-    fn page_size(&self) -> u64 {
+    /// The page size the cache frees in units of (the Database's).
+    pub fn page_size(&self) -> u64 {
         self.page_size.load(Ordering::Relaxed)
     }
 

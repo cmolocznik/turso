@@ -319,10 +319,12 @@ impl CachePool {
     fn commit(&self, db: &DbNode, bytes: u64, kind: Kind) {
         db.org.committed.fetch_add(bytes, Ordering::AcqRel);
         db.committed.fetch_add(bytes, Ordering::AcqRel);
-        db.tier(kind).fetch_add(bytes, Ordering::AcqRel);
+        // Everything above the tier first: the tier is the gate a release takes its bytes
+        // through, so the counters it then lowers are already raised.
         if kind == Kind::Tier2 {
             self.private.fetch_add(bytes, Ordering::AcqRel);
         }
+        db.tier(kind).fetch_add(bytes, Ordering::AcqRel);
     }
 
     /// Charges `bytes` with no check at all: the pool, the claims, then the commit.
@@ -2075,6 +2077,11 @@ mod tests {
             });
             assert_eq!(pool.used(), 20 * MIB, "round {round}");
             assert_eq!(a.used(), 20 * MIB, "round {round}");
+            assert_eq!(
+                pool.private.load(Ordering::Acquire),
+                20 * MIB,
+                "round {round}: the private counter drifted"
+            );
         }
     }
 

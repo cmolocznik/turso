@@ -920,8 +920,13 @@ fn a_writer_in_a_warm_database_takes_its_room_from_the_shared_pages_before_it_sp
         model.insert(id, (1, 1000));
     }
     assert_eq!(read(&r), model);
-    drop(pool);
-    assert_balanced_without_pool(db, vec![w, r]);
+    drop((w, r));
+    drop(db);
+    assert_eq!(
+        pool.used(),
+        0,
+        "the pool still holds bytes after the database closed"
+    );
 }
 
 /// Two databases in one pool: a writer of one borrows from the other's idle shared pages (down
@@ -997,13 +1002,6 @@ fn a_writer_borrows_from_an_idle_database_in_its_pool_before_it_spills() {
     drop((aw, ar, bw, br));
     drop((a, b));
     assert_eq!(pool.used(), 0);
-}
-
-/// `assert_balanced` for a test that built its own pool and dropped it first: the database and
-/// its connections go, and nothing remains to check but that they close.
-fn assert_balanced_without_pool(db: Arc<Database>, conns: Vec<Arc<Connection>>) {
-    drop(conns);
-    drop(db);
 }
 
 /// A writer reads the pages a reader already brought into the shared cache from it, by copy.

@@ -66,6 +66,9 @@ optimizer_params = ["serde", "dep:serde_json"]
 stacker = ["dep:stacker"]
 percentile = []
 simd = ["dep:simsimd"]
+# The shared page cache and its cache pool (autonomy-design/shared-page-cache.md). Off by
+# default: nothing in a normal build uses it yet.
+shared_cache = []
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { workspace = true, features = [

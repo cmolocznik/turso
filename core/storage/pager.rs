@@ -1786,6 +1786,14 @@ impl SharedCache {
             .remove_where(|_, version| version.db_file_epoch().is_some_and(|e| e < epoch));
     }
 
+    /// The database file was cut to `db_size_pages` pages: what the cache holds of the file past
+    /// that is dropped (a later growth reuses those page numbers for new content).
+    pub(crate) fn file_truncated(&self, db_size_pages: u64) {
+        self.cache.remove_where(|page_no, version| {
+            version.is_db_file() && u64::from(page_no) > db_size_pages
+        });
+    }
+
     /// Drops the frame versions of WAL generations before `wal_gen` once, whoever sees the new
     /// generation first (a restart, a truncate, a recovery or an external restore bumps it; no
     /// reader of an older generation can exist then, and its keys are never looked up again, so
@@ -5994,7 +6002,7 @@ impl Pager {
                     )?;
                     // Pages past the new end are gone from the file.
                     if let Some(shared) = self.shared.shared_cache() {
-                        shared.file_changed();
+                        shared.file_truncated(u64::from(db_size));
                     }
                     self.checkpoint_state
                         .write()
@@ -7418,6 +7426,110 @@ mod tests {
         let shared = shared_page(7);
         let bytes = shared.get_contents().buffer().unwrap().clone();
         Page::new(8).get_mut().set_buffer(bytes);
+    }
+
+    /// A cache with room for `pages` pages, in a pool of its own, holding pages 1..=4 under every
+    /// version in `versions`.
+    fn shared_cache_with(
+        versions: &[super::Version],
+    ) -> (super::SharedCache, std::sync::Arc<crate::storage::cache_pool::CachePool>) {
+        use crate::storage::cache_pool::{CachePool, DbConfig, OrgConfig, PoolConfig};
+        let bytes = 64 * 4096;
+        let pool = CachePool::new(PoolConfig {
+            budget: bytes,
+            spill_high_water: bytes,
+            idle_epochs: 8,
+            writer_min_bytes: 0,
+        });
+        let org = pool
+            .register_org(OrgConfig {
+                floor: 0,
+                cap: bytes,
+                weight: 1,
+            })
+            .unwrap();
+        let cache = crate::storage::shared_page_cache::SharedPageCache::open(
+            &org,
+            DbConfig {
+                floor: 0,
+                cap: bytes,
+                readers_floor: 0,
+            },
+            4096,
+            4,
+            false,
+        )
+        .unwrap();
+        // The organization outlives nothing here: the pool keeps it, the cache holds its handle.
+        std::mem::forget(org);
+        for page in 1..=4u32 {
+            for version in versions {
+                cache.insert(page, *version, vec![page as u8; 4096].into_boxed_slice());
+            }
+        }
+        (super::SharedCache::new(cache), pool)
+    }
+
+    #[test]
+    fn retiring_wal_generations_drops_older_frame_versions_once_and_nothing_else() {
+        use super::Version;
+        let (shared, _pool) = shared_cache_with(&[
+            Version::frame(5, 0),
+            Version::frame(6, 1),
+            Version::frame(7, 2),
+            Version::db_file(0),
+        ]);
+        let held = |gen: u64, frame: u64| shared.cache.get(1, Version::frame(frame, gen)).is_some();
+        assert!(held(0, 5) && held(1, 6) && held(2, 7));
+        shared.retire_wal_generations(2);
+        assert!(!held(0, 5) && !held(1, 6), "older generations are retired");
+        assert!(held(2, 7), "the current generation stays");
+        assert!(shared.cache.get(1, Version::db_file(0)).is_some(), "file versions stay");
+        // Once: an older generation seen later retires nothing, and a repeat does nothing.
+        let stats = shared.cache.stats();
+        shared.retire_wal_generations(2);
+        shared.retire_wal_generations(1);
+        assert_eq!(shared.cache.stats(), stats);
+        // A newer generation retires the one before it.
+        shared.retire_wal_generations(3);
+        assert!(!held(2, 7));
+        assert!(shared.cache.get(1, Version::db_file(0)).is_some());
+    }
+
+    #[test]
+    fn a_file_change_drops_older_file_versions_and_keeps_frames_and_newer_epochs() {
+        use super::Version;
+        let (shared, _pool) = shared_cache_with(&[Version::db_file(0), Version::frame(5, 0)]);
+        shared.file_changed();
+        assert_eq!(shared.db_file_epoch.load(std::sync::atomic::Ordering::SeqCst), 1);
+        for page in 1..=4 {
+            assert!(shared.cache.get(page, Version::db_file(0)).is_none());
+            assert!(shared.cache.get(page, Version::frame(5, 0)).is_some());
+        }
+        // A page cached under the new epoch survives the next change of the file only if no
+        // change came: here one does, and it goes.
+        shared.cache.insert(1, Version::db_file(1), vec![9; 4096].into_boxed_slice());
+        assert!(shared.cache.get(1, Version::db_file(1)).is_some());
+        shared.file_changed();
+        assert!(shared.cache.get(1, Version::db_file(1)).is_none());
+        assert!(shared.cache.get(1, Version::frame(5, 0)).is_some());
+    }
+
+    #[test]
+    fn a_truncated_file_drops_only_the_file_versions_past_its_end() {
+        use super::Version;
+        let (shared, _pool) = shared_cache_with(&[Version::db_file(0), Version::frame(5, 0)]);
+        shared.file_truncated(2);
+        for page in 1..=2 {
+            assert!(shared.cache.get(page, Version::db_file(0)).is_some());
+        }
+        for page in 3..=4 {
+            assert!(shared.cache.get(page, Version::db_file(0)).is_none());
+            assert!(
+                shared.cache.get(page, Version::frame(5, 0)).is_some(),
+                "a frame's version is not the file's"
+            );
+        }
     }
 
     #[test]

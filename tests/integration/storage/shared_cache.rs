@@ -271,25 +271,29 @@ fn every_checkpoint_mode_and_synchronous_off_beside_readers() {
 struct FaultIo {
     inner: Arc<MemoryIO>,
     db_writes_left: Arc<AtomicI64>,
+    /// Whether a refused write returns the error at once or completes with it later.
+    fail_later: Arc<AtomicBool>,
 }
 
 struct FaultFile {
     inner: Arc<dyn File>,
     db_writes_left: Arc<AtomicI64>,
+    fail_later: Arc<AtomicBool>,
 }
 
 impl FaultFile {
-    fn allow(&self, what: &'static str) -> turso_core::Result<()> {
-        if self.db_writes_left.fetch_sub(1, Ordering::SeqCst) == 0 {
-            self.db_writes_left.store(0, Ordering::SeqCst);
-            return Err(turso_core::LimboError::CompletionError(
-                turso_core::CompletionError::IOError(std::io::ErrorKind::StorageFull, what),
-            ));
+    /// `Ok(true)` if this write is refused and its completion carries the error.
+    fn allow(&self, what: &'static str, c: &Completion) -> turso_core::Result<bool> {
+        if self.db_writes_left.fetch_sub(1, Ordering::SeqCst) != 0 {
+            return Ok(false);
         }
-        if self.db_writes_left.load(Ordering::SeqCst) < 0 {
-            self.db_writes_left.store(i64::MAX / 2, Ordering::SeqCst);
+        self.db_writes_left.store(0, Ordering::SeqCst);
+        let error = turso_core::CompletionError::IOError(std::io::ErrorKind::StorageFull, what);
+        if self.fail_later.load(Ordering::SeqCst) {
+            c.error(error);
+            return Ok(true);
         }
-        Ok(())
+        Err(turso_core::LimboError::CompletionError(error))
     }
 }
 
@@ -304,11 +308,15 @@ impl File for FaultFile {
         self.inner.pread(pos, c)
     }
     fn pwrite(&self, pos: u64, buffer: Arc<Buffer>, c: Completion) -> turso_core::Result<Completion> {
-        self.allow("pwrite")?;
+        if self.allow("pwrite", &c)? {
+            return Ok(c);
+        }
         self.inner.pwrite(pos, buffer, c)
     }
     fn pwritev(&self, pos: u64, buffers: Vec<Arc<Buffer>>, c: Completion) -> turso_core::Result<Completion> {
-        self.allow("pwritev")?;
+        if self.allow("pwritev", &c)? {
+            return Ok(c);
+        }
         self.inner.pwritev(pos, buffers, c)
     }
     fn sync(&self, c: Completion, sync_type: FileSyncType) -> turso_core::Result<Completion> {
@@ -338,6 +346,7 @@ impl IO for FaultIo {
             Ok(Arc::new(FaultFile {
                 inner: file,
                 db_writes_left: self.db_writes_left.clone(),
+                fail_later: self.fail_later.clone(),
             }))
         } else {
             Ok(file)
@@ -366,51 +375,56 @@ impl IO for FaultIo {
     }
 }
 
-/// A checkpoint that fails after it wrote some pages to the database file: what the cache holds
-/// of the file is dropped (the file is not what it held), and every connection still reads the
-/// newest commit before, through the next checkpoint, and after.
+/// A checkpoint that fails after it wrote some pages to the database file, at the submit or
+/// later on its completion: what the cache holds of the file is dropped (the file is not what it
+/// held), and every connection still reads the newest commit before, through the next
+/// checkpoint, and after.
 #[test]
 fn a_checkpoint_that_fails_after_writing_leaves_every_read_correct() {
-    let writes_left = Arc::new(AtomicI64::new(i64::MAX / 2));
-    let io = Arc::new(FaultIo {
-        inner: Arc::new(MemoryIO::new()),
-        db_writes_left: writes_left.clone(),
-    });
-    let db = database_on(io, "failing-checkpoint.db");
-    let pool = pool_for(&db, 8192, 8192);
-    let (w, r) = (connect(&db), connect(&db));
-    let mut model = fill(&w, 1..=400, 0, 300);
-    w.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
-    assert_eq!(read(&r), model);
-    assert!(db.shared_page_cache_stats().unwrap().entries > 0);
-    // A few rows far apart: the checkpoint writes them as several runs of pages.
-    bump(&w, &mut model, 1..=400, 45, 1);
-    assert_eq!(read(&r), model);
+    for later in [false, true] {
+        let writes_left = Arc::new(AtomicI64::new(i64::MAX / 2));
+        let io = Arc::new(FaultIo {
+            inner: Arc::new(MemoryIO::new()),
+            db_writes_left: writes_left.clone(),
+            fail_later: Arc::new(AtomicBool::new(later)),
+        });
+        let db = database_on(io, &format!("failing-checkpoint-{later}.db"));
+        let pool = pool_for(&db, 8192, 8192);
+        let (w, r) = (connect(&db), connect(&db));
+        let mut model = fill(&w, 1..=400, 0, 300);
+        w.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        assert_eq!(read(&r), model);
+        assert!(db.shared_page_cache_stats().unwrap().entries > 0);
+        // A few rows far apart: the checkpoint writes them as several runs of pages.
+        bump(&w, &mut model, 1..=400, 45, 1);
+        assert_eq!(read(&r), model);
 
-    // One write of pages goes through, then the file refuses.
-    writes_left.store(1, Ordering::SeqCst);
-    let pre = db.shared_page_cache_stats().unwrap();
-    let failed = rows(&w, "PRAGMA wal_checkpoint(PASSIVE)");
-    assert_eq!(
-        failed[0][0].as_int(),
-        Some(1),
-        "the checkpoint was to fail: {failed:?}"
-    );
-    writes_left.store(i64::MAX / 2, Ordering::SeqCst);
-    let after = db.shared_page_cache_stats().unwrap();
-    assert!(
-        after.entries < pre.entries && after.bytes < pre.bytes,
-        "the file's old pages stayed in the cache: {pre:?} -> {after:?}"
-    );
-    for conn in [&w, &r, &connect(&db)] {
-        assert_eq!(read(conn), model, "after the failed checkpoint");
+        // One write of pages goes through, then the file refuses.
+        writes_left.store(1, Ordering::SeqCst);
+        let pre = db.shared_page_cache_stats().unwrap();
+        // A write refused at once reports the checkpoint busy; one that fails on its
+        // completion is an error of the statement.
+        match try_rows(&w, "PRAGMA wal_checkpoint(PASSIVE)") {
+            Ok(failed) if !later => assert_eq!(failed[0][0].as_int(), Some(1), "{failed:?}"),
+            Err(turso_core::LimboError::CheckpointFailed(_)) if later => {}
+            other => panic!("later {later}: the checkpoint was to fail: {other:?}"),
+        }
+        writes_left.store(i64::MAX / 2, Ordering::SeqCst);
+        let after = db.shared_page_cache_stats().unwrap();
+        assert!(
+            after.entries < pre.entries && after.bytes < pre.bytes,
+            "later {later}: the file's old pages stayed in the cache: {pre:?} -> {after:?}"
+        );
+        for conn in [&w, &r, &connect(&db)] {
+            assert_eq!(read(conn), model, "later {later}: after the failed checkpoint");
+        }
+        w.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        for conn in [&w, &r, &connect(&db)] {
+            assert_eq!(read(conn), model, "later {later}: after the next checkpoint");
+        }
+        integrity_ok(&r);
+        assert_balanced(&pool, db, vec![w, r]);
     }
-    w.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
-    for conn in [&w, &r, &connect(&db)] {
-        assert_eq!(read(conn), model, "after the next checkpoint");
-    }
-    integrity_ok(&r);
-    assert_balanced(&pool, db, vec![w, r]);
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -2,27 +2,35 @@
 //! organizations and Databases by floors and caps.
 //!
 //! Design: `autonomy-design/shared-page-cache.md`, sections 12, 12.1 and 13 (the auditor's
-//! review A-559 to A-564). The pool owns the budget tree and the choice of victims, and nothing
-//! else: the cached pages live in each Database's own cache, which gives bytes back when the
-//! pool asks (`PoolMember::evict_bytes`). Nothing here waits. An admission is granted, granted
-//! over budget because a floor guarantees it, or refused; the caller then spills or goes
-//! without caching.
+//! reviews A-559 to A-564 and A-570 to A-574). The pool owns the budget tree and the choice of
+//! victims, and nothing else: the cached pages live in each Database's own cache, which gives
+//! bytes back when the pool asks (`PoolMember::evict_bytes`). Nothing here waits. An admission
+//! is granted, granted over budget because a floor guarantees it, or refused; the caller then
+//! spills or goes without caching.
 //!
-//! Rules the tree keeps:
+//! Rules the tree keeps, under any interleaving of threads:
 //! - the floors of all organizations fit the budget, and the floors of an organization's
-//!   Databases fit its floor (checked at registration);
-//! - a victim is never asked for bytes that would take it, or its organization (when it is
-//!   another organization's), below a floor, and never one with nothing evictable; an
-//!   organization may rebalance among its own Databases;
+//!   Databases fit its floor (checked at registration, and an organization stays registered
+//!   until its last Database is gone);
+//! - COMMITTED bytes (what a Database really holds) are kept apart from CLAIMED bytes
+//!   (committed plus admissions in flight): caps and floors are claimed with one atomic step
+//!   each, and victim selection looks only at committed bytes, so an admission that has not
+//!   happened yet can never make a Database look like it holds evictable excess;
+//! - every eviction is RESERVED before it is asked for (`evicting` on the Database and on its
+//!   organization): concurrent evictions share a victim's excess between them and can never
+//!   take it below a floor, nor a Database's own cache below its readers' floor;
+//! - a Database within its floor is always admitted: over budget if it must be, over its
+//!   organization's cap if it must be;
 //! - victims are chosen cold first (idle past a window), then by distance above the floor over
 //!   the weight among the active;
-//! - every ceiling and the budget are claimed with one atomic step each, so concurrent
-//!   admissions never pass a cap or the budget between a check and a charge;
 //! - no pool lock is held while a member is asked to evict, so a member may use its own locks
 //!   freely; the registry holds `Weak` references, so a Database's drop is never delayed;
-//! - the bytes of a Database that goes away, or of a ledger that is dropped, return to the pool.
+//! - every counter is moved in one order on the way up (pool, organization, Database, tier) and
+//!   the reverse on the way down, and a byte leaves the pool's books exactly once, through
+//!   whichever of a release, a ledger or a drop takes it out of its tier first;
+//! - a claim or a reservation is a guard: a panic in a member's eviction leaks nothing.
 
-use crate::sync::atomic::{AtomicU64, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::sync::{Arc, RwLock, Weak};
 
 /// A Database's cache, as the pool sees it.
@@ -61,7 +69,8 @@ pub struct OrgConfig {
 pub struct DbConfig {
     /// Guaranteed bytes against other Databases and organizations.
     pub floor: u64,
-    /// The most this Database may hold.
+    /// The most this Database may hold (except by its floor's guarantee, which is never above
+    /// it).
     pub cap: u64,
     /// Bytes of this Database's shared pages that its own writer never takes while readers are
     /// active; at most `floor`.
@@ -111,8 +120,14 @@ pub enum Admission {
 /// An organization: a level of the budget tree.
 struct OrgNode {
     cfg: OrgConfig,
-    /// The bytes its Databases hold (shared and private; not spill buffers).
-    used: AtomicU64,
+    /// The bytes its Databases hold.
+    committed: AtomicU64,
+    /// `committed` plus admissions in flight: what the cap is measured against.
+    claimed: AtomicU64,
+    /// Bytes other organizations' admissions are evicting from its Databases right now.
+    evicting: AtomicU64,
+    /// Set when its handle is dropped; it leaves the pool's tree with its last Database.
+    detached: AtomicBool,
     dbs: RwLock<Vec<Arc<DbNode>>>,
 }
 
@@ -120,10 +135,15 @@ struct OrgNode {
 struct DbNode {
     cfg: DbConfig,
     org: Arc<OrgNode>,
-    /// The bytes this Database holds: what the floor and the cap are measured against.
-    total: AtomicU64,
+    /// The bytes this Database holds (`tier1 + tier2`): what a floor is measured against.
+    committed: AtomicU64,
+    /// `committed` plus admissions in flight: what the cap and the floor guarantee are claimed
+    /// against.
+    claimed: AtomicU64,
     tier1: AtomicU64,
     tier2: AtomicU64,
+    /// Bytes being evicted from this Database right now (reserved before they are asked for).
+    evicting: AtomicU64,
     /// Transient spill buffers (charged to the pool over budget, never refused, outside the
     /// floor and the cap).
     reserved: AtomicU64,
@@ -135,7 +155,7 @@ struct DbNode {
 
 impl DbNode {
     fn used(&self) -> u64 {
-        self.total.load(Ordering::Acquire)
+        self.committed.load(Ordering::Acquire)
     }
 
     fn tier(&self, kind: Kind) -> &AtomicU64 {
@@ -148,26 +168,33 @@ impl DbNode {
 
 impl OrgNode {
     fn used(&self) -> u64 {
-        self.used.load(Ordering::Acquire)
+        self.committed.load(Ordering::Acquire)
     }
 }
 
 /// The pool.
 pub struct CachePool {
     cfg: PoolConfig,
-    /// Every byte charged to every Database, plus the spill buffers.
+    /// Every byte committed by every Database, plus the spill buffers.
     used: AtomicU64,
     epoch: AtomicU64,
     admissions: AtomicU64,
     orgs: RwLock<Vec<Arc<OrgNode>>>,
 }
 
-/// A Database considered as a victim: how much it may be asked for, and how good a victim it is
-/// (larger scores are asked first).
+/// A Database considered as a victim: how good a victim it is (larger scores are asked first).
 struct Candidate {
     db: Arc<DbNode>,
-    allowance: u64,
     score: (u8, u128, u128, u128),
+}
+
+/// Where a request for room may look.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// Any organization above its floor, and any Database above its floor.
+    Anywhere,
+    /// Only the requester's own organization's other Databases, above their floors.
+    OwnOrganization,
 }
 
 /// How many admissions make an epoch (the pool's coarse clock for idleness).
@@ -205,13 +232,19 @@ impl CachePool {
             return Err(PoolError::BadConfig);
         }
         let mut orgs = self.orgs.write();
-        let floors: u64 = orgs.iter().map(|org| org.cfg.floor).sum();
-        if floors + cfg.floor > self.cfg.budget {
+        // Detached organizations still count: their Databases are alive and guaranteed.
+        let floors = orgs
+            .iter()
+            .fold(0u64, |sum, org| sum.saturating_add(org.cfg.floor));
+        if floors.saturating_add(cfg.floor) > self.cfg.budget {
             return Err(PoolError::FloorsExceedPool);
         }
         let node = Arc::new(OrgNode {
             cfg,
-            used: AtomicU64::new(0),
+            committed: AtomicU64::new(0),
+            claimed: AtomicU64::new(0),
+            evicting: AtomicU64::new(0),
+            detached: AtomicBool::new(false),
             dbs: RwLock::new(Vec::new()),
         });
         orgs.push(node.clone());
@@ -225,45 +258,63 @@ impl CachePool {
         self.epoch.load(Ordering::Acquire)
     }
 
-    /// Charges `bytes` with no check: the Database's totals, then the pool's.
-    fn charge_unchecked(&self, db: &DbNode, bytes: u64, kind: Kind) {
-        db.total.fetch_add(bytes, Ordering::AcqRel);
-        db.org.used.fetch_add(bytes, Ordering::AcqRel);
+    /// Makes `bytes` of `kind` committed for `db`, after the pool's `used` already counts them
+    /// and `claimed` was raised: organization, Database, tier, in that order.
+    fn commit(&self, db: &DbNode, bytes: u64, kind: Kind) {
+        db.org.committed.fetch_add(bytes, Ordering::AcqRel);
+        db.committed.fetch_add(bytes, Ordering::AcqRel);
         db.tier(kind).fetch_add(bytes, Ordering::AcqRel);
-        self.used.fetch_add(bytes, Ordering::AcqRel);
     }
 
-    /// Returns up to `bytes` of `kind` held by `db`.
+    /// Charges `bytes` with no check at all: the pool, the claims, then the commit.
+    fn charge_unchecked(&self, db: &DbNode, bytes: u64, kind: Kind) {
+        self.used.fetch_add(bytes, Ordering::AcqRel);
+        db.org.claimed.fetch_add(bytes, Ordering::AcqRel);
+        db.claimed.fetch_add(bytes, Ordering::AcqRel);
+        self.commit(db, bytes, kind);
+    }
+
+    /// Returns up to `bytes` of `kind` held by `db`. The tier is the gate: a byte that leaves it
+    /// leaves every counter above it exactly once, whoever takes it out.
     fn uncharge(&self, db: &DbNode, bytes: u64, kind: Kind) {
         let released = sub_saturating(db.tier(kind), bytes);
-        sub_saturating(&db.total, released);
-        sub_saturating(&db.org.used, released);
-        sub_saturating(&self.used, released);
+        self.settle(db, released);
     }
 
-    /// The Database to ask for bytes for `requester`, with the most it may be asked for: never
-    /// one the floors protect, never one with nothing evictable; cold first, then by distance
-    /// above the floor.
+    /// Takes `released` bytes, already out of their tier, out of everything above it.
+    fn settle(&self, db: &DbNode, released: u64) {
+        if released == 0 {
+            return;
+        }
+        sub_exact(&db.committed, released);
+        sub_exact(&db.claimed, released);
+        sub_exact(&db.org.committed, released);
+        sub_exact(&db.org.claimed, released);
+        sub_exact(&self.used, released);
+    }
+
+    /// The best Database to ask for bytes for `requester` that has not already given nothing in
+    /// this admission: never one the floors protect, never one with nothing evictable; cold
+    /// first, then by distance above the floor. Looks at committed bytes only.
     fn pick_victim(
         &self,
         requester: &DbNode,
+        scope: Scope,
         asked_in_vain: &[Arc<DbNode>],
-    ) -> Option<(Arc<DbNode>, u64)> {
+    ) -> Option<Arc<DbNode>> {
         let now = self.now();
         let orgs = self.orgs.read();
         let mut best: Option<Candidate> = None;
         for org in orgs.iter() {
-            let org_used = org.used();
             let same_org = Arc::ptr_eq(org, &requester.org);
+            if scope == Scope::OwnOrganization && !same_org {
+                continue;
+            }
+            let org_used = org.used();
+            // Another organization keeps its floor; the requester's own may rebalance.
             if !same_org && org_used <= org.cfg.floor {
                 continue;
             }
-            // Another organization keeps its floor; the requester's own may rebalance.
-            let org_allowance = if same_org {
-                u64::MAX
-            } else {
-                org_used - org.cfg.floor
-            };
             let org_excess = org_used.saturating_sub(org.cfg.floor) as u128;
             let dbs = org.dbs.read();
             for db in dbs.iter() {
@@ -272,22 +323,17 @@ impl CachePool {
                 {
                     continue;
                 }
-                let evictable = db
-                    .evictable
-                    .load(Ordering::Acquire)
-                    .min(db.tier1.load(Ordering::Acquire));
                 let used = db.used();
-                if evictable == 0 || used <= db.cfg.floor {
+                if used <= db.cfg.floor || victim_room(db) == 0 {
                     continue;
                 }
-                let allowance = evictable.min(used - db.cfg.floor).min(org_allowance);
                 let idle = now.saturating_sub(db.last_access.load(Ordering::Acquire))
                     >= self.cfg.idle_epochs;
                 // Larger is a better victim. Idle first (class 1), by the bytes it could give;
                 // then the active, by the organization's excess over its weight (scaled by a
                 // common factor so weights compare without division), then the Database's.
                 let score = if idle {
-                    (1u8, allowance as u128, 0, 0)
+                    (1u8, victim_room(db) as u128, 0, 0)
                 } else {
                     let scaled = org_excess * (u32::MAX as u128) / org.cfg.weight as u128;
                     (0u8, 0, scaled, (used - db.cfg.floor) as u128)
@@ -295,34 +341,39 @@ impl CachePool {
                 if best.as_ref().is_none_or(|current| score > current.score) {
                     best = Some(Candidate {
                         db: db.clone(),
-                        allowance,
                         score,
                     });
                 }
             }
         }
-        best.map(|candidate| (candidate.db, candidate.allowance))
+        best.map(|candidate| candidate.db)
     }
 
     /// Takes `need` bytes back from others for `requester`; returns the bytes freed.
-    fn make_room(&self, requester: &DbNode, need: u64) -> u64 {
+    fn make_room(&self, requester: &DbNode, need: u64, scope: Scope) -> u64 {
         let mut freed = 0;
-        // Members that had nothing to give when asked: not asked again in this admission (their
-        // hint is theirs to keep: pages unpin, and they can give later).
+        // Members that had nothing to give when asked (or whose share was taken by others'
+        // reservations): not asked again in this admission; their hint is theirs to keep.
         let mut asked_in_vain: Vec<Arc<DbNode>> = Vec::new();
         for _ in 0..MAX_ROUNDS {
             if freed >= need {
                 break;
             }
             // The pool's locks are released before the victim is asked.
-            let Some((victim, allowance)) = self.pick_victim(requester, &asked_in_vain) else {
+            let Some(victim) = self.pick_victim(requester, scope, &asked_in_vain) else {
                 break;
+            };
+            let same_org = Arc::ptr_eq(&victim.org, &requester.org);
+            let Some(reservation) = Reservation::victim(&victim, need - freed, !same_org) else {
+                asked_in_vain.push(victim);
+                continue;
             };
             let Some(member) = victim.member.upgrade() else {
                 asked_in_vain.push(victim);
                 continue;
             };
-            let got = member.evict_bytes((need - freed).min(allowance), allowance);
+            let got = member.evict_bytes(reservation.take, reservation.take);
+            drop(reservation);
             if got == 0 {
                 asked_in_vain.push(victim);
             }
@@ -332,6 +383,107 @@ impl CachePool {
     }
 }
 
+/// The bytes a Database could give right now beyond what concurrent evictions already count on:
+/// its shared pages, the cache's hint, its excess over its floor, less what is in flight.
+fn victim_room(db: &DbNode) -> u64 {
+    let evicting = db.evicting.load(Ordering::Acquire);
+    db.tier1
+        .load(Ordering::Acquire)
+        .min(db.evictable.load(Ordering::Acquire))
+        .min(db.used().saturating_sub(db.cfg.floor))
+        .saturating_sub(evicting)
+}
+
+/// Bytes set aside to be evicted from a Database (and, from another organization, from its
+/// organization): concurrent evictions can never reserve more than the excess between them. The
+/// reservation ends when the guard drops, after the member has released what it freed.
+struct Reservation {
+    db: Arc<DbNode>,
+    org: Option<Arc<OrgNode>>,
+    db_take: u64,
+    org_take: u64,
+    take: u64,
+}
+
+impl Reservation {
+    /// Reserves up to `want` bytes of `victim`'s excess over its floor, and (when
+    /// `protect_org`, for another organization) of its organization's excess over the
+    /// organization's floor. `None` when nothing can be reserved.
+    fn victim(victim: &Arc<DbNode>, want: u64, protect_org: bool) -> Option<Self> {
+        let db_take = Self::reserve(&victim.evicting, want, || victim_room_free(victim))?;
+        let org = &victim.org;
+        if !protect_org {
+            return Some(Self {
+                db: victim.clone(),
+                org: None,
+                db_take,
+                org_take: 0,
+                take: db_take,
+            });
+        }
+        let org_free = || {
+            org.used()
+                .saturating_sub(org.cfg.floor)
+                .saturating_sub(org.evicting.load(Ordering::Acquire))
+        };
+        match Self::reserve(&org.evicting, db_take, org_free) {
+            Some(org_take) => {
+                // The Database's reservation shrinks to what the organization allows.
+                if org_take < db_take {
+                    sub_exact(&victim.evicting, db_take - org_take);
+                }
+                Some(Self {
+                    db: victim.clone(),
+                    org: Some(org.clone()),
+                    db_take: org_take,
+                    org_take,
+                    take: org_take,
+                })
+            }
+            None => {
+                sub_exact(&victim.evicting, db_take);
+                None
+            }
+        }
+    }
+
+    /// Reserves up to `want` of the `free` bytes on `counter` in one atomic step.
+    fn reserve(counter: &AtomicU64, want: u64, free: impl Fn() -> u64) -> Option<u64> {
+        let mut current = counter.load(Ordering::Acquire);
+        loop {
+            let take = want.min(free());
+            if take == 0 {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current.saturating_add(take),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(take),
+                Err(seen) => current = seen,
+            }
+        }
+    }
+}
+
+/// What `Reservation::victim` may still reserve of a Database: `victim_room` already subtracts
+/// the bytes in flight.
+fn victim_room_free(db: &DbNode) -> u64 {
+    victim_room(db)
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        sub_exact(&self.db.evicting, self.db_take);
+        if let Some(org) = &self.org {
+            sub_exact(&org.evicting, self.org_take);
+        }
+    }
+}
+
+/// Subtracts as much of `bytes` as `counter` holds, in one atomic step; returns what it took.
 fn sub_saturating(counter: &AtomicU64, bytes: u64) -> u64 {
     let mut current = counter.load(Ordering::Acquire);
     loop {
@@ -348,6 +500,14 @@ fn sub_saturating(counter: &AtomicU64, bytes: u64) -> u64 {
     }
 }
 
+/// Subtracts bytes that must be there: every counter is raised before and lowered after what it
+/// counts, so it cannot go under. In a test a violation is a failure; in a build the counter
+/// stops at zero rather than wrapping.
+fn sub_exact(counter: &AtomicU64, bytes: u64) {
+    let taken = sub_saturating(counter, bytes);
+    debug_assert_eq!(taken, bytes, "a pool counter went under zero");
+}
+
 /// Adds `bytes` to `counter` in one step unless the sum would pass `limit`.
 fn add_within(counter: &AtomicU64, bytes: u64, limit: u64) -> bool {
     counter
@@ -357,8 +517,9 @@ fn add_within(counter: &AtomicU64, bytes: u64, limit: u64) -> bool {
         .is_ok()
 }
 
-/// A registered organization. Dropping it removes it from the pool's tree (its Databases keep
-/// their own handles, and return their bytes when they drop).
+/// A registered organization. Dropping it detaches it: it leaves the pool's tree once its last
+/// Database is gone (until then its floor stays reserved and its Databases stay visible to the
+/// victim selection).
 pub struct OrgHandle {
     pool: Arc<CachePool>,
     node: Arc<OrgNode>,
@@ -374,16 +535,20 @@ impl OrgHandle {
             return Err(PoolError::BadConfig);
         }
         let mut dbs = self.node.dbs.write();
-        let floors: u64 = dbs.iter().map(|db| db.cfg.floor).sum();
-        if floors + cfg.floor > self.node.cfg.floor {
+        let floors = dbs
+            .iter()
+            .fold(0u64, |sum, db| sum.saturating_add(db.cfg.floor));
+        if floors.saturating_add(cfg.floor) > self.node.cfg.floor {
             return Err(PoolError::FloorsExceedOrganization);
         }
         let node = Arc::new(DbNode {
             cfg,
             org: self.node.clone(),
-            total: AtomicU64::new(0),
+            committed: AtomicU64::new(0),
+            claimed: AtomicU64::new(0),
             tier1: AtomicU64::new(0),
             tier2: AtomicU64::new(0),
+            evicting: AtomicU64::new(0),
             reserved: AtomicU64::new(0),
             last_access: AtomicU64::new(self.pool.now()),
             evictable: AtomicU64::new(0),
@@ -404,10 +569,44 @@ impl OrgHandle {
 
 impl Drop for OrgHandle {
     fn drop(&mut self) {
-        self.pool
-            .orgs
-            .write()
-            .retain(|org| !Arc::ptr_eq(org, &self.node));
+        // Lock order everywhere: the pool's tree, then an organization's list.
+        let mut orgs = self.pool.orgs.write();
+        self.node.detached.store(true, Ordering::Release);
+        if self.node.dbs.read().is_empty() {
+            orgs.retain(|org| !Arc::ptr_eq(org, &self.node));
+        }
+    }
+}
+
+/// An admission's claim on the caps: undone when it drops unless it was committed, so a refusal
+/// or a panic in a member's eviction leaves nothing claimed.
+struct Claim<'a> {
+    db: &'a DbNode,
+    bytes: u64,
+    armed: bool,
+}
+
+impl<'a> Claim<'a> {
+    /// A claim for which both the Database's and its organization's `claimed` were raised.
+    fn new(db: &'a DbNode, bytes: u64) -> Self {
+        Self {
+            db,
+            bytes,
+            armed: true,
+        }
+    }
+
+    fn keep(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            sub_exact(&self.db.claimed, self.bytes);
+            sub_exact(&self.db.org.claimed, self.bytes);
+        }
     }
 }
 
@@ -419,76 +618,131 @@ pub struct DbHandle {
 }
 
 impl DbHandle {
-    /// Claims `bytes` under this Database's cap and its organization's cap, each in one atomic
-    /// step; nothing is held if either is refused.
-    fn claim_under_caps(&self, bytes: u64) -> bool {
-        let db = &*self.node;
-        if !add_within(&db.total, bytes, db.cfg.cap) {
-            return false;
-        }
-        if !add_within(&db.org.used, bytes, db.org.cfg.cap) {
-            sub_saturating(&db.total, bytes);
-            return false;
-        }
-        true
-    }
-
-    fn unclaim(&self, bytes: u64) {
-        let db = &*self.node;
-        sub_saturating(&db.total, bytes);
-        sub_saturating(&db.org.used, bytes);
-    }
-
     /// Asks for `bytes` of `kind`. Never waits.
     pub fn admit(&self, bytes: u64, kind: Kind) -> Admission {
         let pool = &self.pool;
         let db = &*self.node;
+        let org = &*db.org;
         if pool.admissions.fetch_add(1, Ordering::AcqRel) % ADMISSIONS_PER_EPOCH
             == ADMISSIONS_PER_EPOCH - 1
         {
             pool.advance_epoch();
         }
-        // The ceilings: a Database and its organization each hold at most their cap. At a cap a
-        // Database makes room among its own shared pages (down to its readers' floor) or is
-        // refused.
-        if !self.claim_under_caps(bytes) {
-            let over = (db.used() + bytes)
-                .saturating_sub(db.cfg.cap)
-                .max((db.org.used() + bytes).saturating_sub(db.org.cfg.cap));
-            let own = db
-                .tier1
-                .load(Ordering::Acquire)
-                .saturating_sub(db.cfg.readers_floor);
-            if over > 0 && own > 0 {
-                self.evict_own(over.min(own), own);
-            }
-            if !self.claim_under_caps(bytes) {
-                return Admission::Refused(Refusal::AtCap);
-            }
+        // A request no state of the tree could satisfy is refused before anything is evicted.
+        if bytes > db.cfg.cap || bytes > org.cfg.cap {
+            return Admission::Refused(Refusal::AtCap);
         }
+        // The guarantee first: a request that fits the Database's floor (counting everything
+        // claimed against it) is admitted whatever the caps and the budget say.
+        let guaranteed = add_within(&db.claimed, bytes, db.cfg.floor);
+        let claim = if guaranteed {
+            // A guaranteed claim may pass the organization's cap: floors nest inside it.
+            org.claimed.fetch_add(bytes, Ordering::AcqRel);
+            Claim::new(db, bytes)
+        } else {
+            match self.claim_under_caps(bytes, kind) {
+                Ok(claim) => claim,
+                Err(refusal) => return Admission::Refused(refusal),
+            }
+        };
         // The budget, claimed in one step; room is made among others when it is short.
         let budget = pool.cfg.budget;
+        let mut over_budget = false;
         if !add_within(&pool.used, bytes, budget) {
-            let need = (pool.used() + bytes).saturating_sub(budget);
-            pool.make_room(db, need);
-            if !add_within(&pool.used, bytes, budget) {
-                // No room. A Database's floor is guaranteed against every other Database and
-                // organization (the floors nest, so it holds whatever its siblings hold): within
-                // it the request is admitted over budget; beyond it, refused. (This request is
-                // already in the Database's and organization's totals.)
-                if db.used() <= db.cfg.floor {
-                    pool.used.fetch_add(bytes, Ordering::AcqRel);
-                    db.tier(kind).fetch_add(bytes, Ordering::AcqRel);
-                    self.touch();
-                    return Admission::GrantedOverBudget;
-                }
-                self.unclaim(bytes);
+            if !guaranteed && bytes > budget {
                 return Admission::Refused(Refusal::PoolFull);
             }
+            let need = pool.used().saturating_add(bytes).saturating_sub(budget);
+            pool.make_room(db, need, Scope::Anywhere);
+            if !add_within(&pool.used, bytes, budget) {
+                if !guaranteed {
+                    return Admission::Refused(Refusal::PoolFull);
+                }
+                pool.used.fetch_add(bytes, Ordering::AcqRel);
+                over_budget = true;
+            }
         }
-        db.tier(kind).fetch_add(bytes, Ordering::AcqRel);
+        pool.commit(db, bytes, kind);
+        claim.keep();
         self.touch();
-        Admission::Granted
+        if over_budget {
+            Admission::GrantedOverBudget
+        } else {
+            Admission::Granted
+        }
+    }
+
+    /// Claims `bytes` under this Database's cap and its organization's cap, making room among
+    /// its own shared pages and among its organization's other Databases when a cap is hit.
+    fn claim_under_caps(&self, bytes: u64, kind: Kind) -> Result<Claim<'_>, Refusal> {
+        let db = &*self.node;
+        let org = &*db.org;
+        for attempt in 0..2 {
+            if !add_within(&db.claimed, bytes, db.cfg.cap) {
+                if attempt == 1 {
+                    return Err(Refusal::AtCap);
+                }
+                let over = db
+                    .claimed
+                    .load(Ordering::Acquire)
+                    .saturating_add(bytes)
+                    .saturating_sub(db.cfg.cap);
+                self.make_room_in_own_cache(over, kind);
+                continue;
+            }
+            if add_within(&org.claimed, bytes, org.cfg.cap) {
+                return Ok(Claim::new(db, bytes));
+            }
+            // The organization is at its cap: undo the Database's claim, rebalance among the
+            // organization's Databases, and try once more.
+            sub_exact(&db.claimed, bytes);
+            if attempt == 1 {
+                return Err(Refusal::AtCap);
+            }
+            let over = org
+                .claimed
+                .load(Ordering::Acquire)
+                .saturating_add(bytes)
+                .saturating_sub(org.cfg.cap);
+            let freed = self.pool.make_room(db, over, Scope::OwnOrganization);
+            if freed < over {
+                self.make_room_in_own_cache(over - freed, kind);
+            }
+        }
+        Err(Refusal::AtCap)
+    }
+
+    /// Makes `over` bytes of room among this Database's own shared pages, if it can in full: a
+    /// reader's page may replace its own cold pages down to nothing; a writer's private pages
+    /// never take the readers' floor. Evicts nothing when it could not make `over` anyway.
+    fn make_room_in_own_cache(&self, over: u64, kind: Kind) {
+        let db = &*self.node;
+        let protect = match kind {
+            Kind::Tier1 => 0,
+            Kind::Tier2 => db.cfg.readers_floor,
+        };
+        let free = || {
+            db.tier1
+                .load(Ordering::Acquire)
+                .saturating_sub(protect)
+                .saturating_sub(db.evicting.load(Ordering::Acquire))
+        };
+        if over == 0 || free() < over {
+            return;
+        }
+        let Some(taken) = Reservation::reserve(&db.evicting, over, free) else {
+            return;
+        };
+        let reservation = Reservation {
+            db: self.node.clone(),
+            org: None,
+            db_take: taken,
+            org_take: 0,
+            take: taken,
+        };
+        if let Some(member) = db.member.upgrade() {
+            member.evict_bytes(reservation.take, reservation.take);
+        }
     }
 
     /// Charges `bytes` without asking: a writer that cannot spill (every page of its own is
@@ -542,8 +796,8 @@ impl DbHandle {
     /// must be, never refused, never a reason to spill again; returned when the reservation
     /// drops.
     pub fn reserve_spill(&self, bytes: u64) -> SpillReservation {
-        self.node.reserved.fetch_add(bytes, Ordering::AcqRel);
         self.pool.used.fetch_add(bytes, Ordering::AcqRel);
+        self.node.reserved.fetch_add(bytes, Ordering::AcqRel);
         SpillReservation {
             pool: self.pool.clone(),
             node: self.node.clone(),
@@ -552,7 +806,7 @@ impl DbHandle {
     }
 
     /// A ledger for a writer's private bytes: whatever it still holds when it drops goes back
-    /// to the pool, so no error or abort path can leak pool memory.
+    /// to the pool, so no error, rollback or abort path can leak pool memory.
     pub fn tier2_ledger(&self) -> Tier2Ledger {
         Tier2Ledger {
             pool: self.pool.clone(),
@@ -560,24 +814,26 @@ impl DbHandle {
             charged: 0,
         }
     }
-
-    /// Makes room among this Database's own shared pages.
-    fn evict_own(&self, want: u64, limit: u64) {
-        if let Some(member) = self.node.member.upgrade() {
-            member.evict_bytes(want, limit);
-        }
-    }
 }
 
 impl Drop for DbHandle {
     fn drop(&mut self) {
         let db = &*self.node;
-        let held = db.tier1.swap(0, Ordering::AcqRel) + db.tier2.swap(0, Ordering::AcqRel);
-        let total = db.total.swap(0, Ordering::AcqRel);
-        // The spill reservations return themselves; the pool takes back what the Database held.
-        sub_saturating(&self.pool.used, held);
-        sub_saturating(&db.org.used, total);
-        db.org.dbs.write().retain(|d| !Arc::ptr_eq(d, &self.node));
+        // Take the held bytes out of their tiers (a concurrent ledger release takes what it
+        // finds there; each byte leaves the books once), then out of everything above them.
+        let held = db
+            .tier1
+            .swap(0, Ordering::AcqRel)
+            .saturating_add(db.tier2.swap(0, Ordering::AcqRel));
+        self.pool.settle(db, held);
+        // Unregister: the pool's tree first, then the organization's list.
+        let mut orgs = self.pool.orgs.write();
+        let mut dbs = db.org.dbs.write();
+        dbs.retain(|d| !Arc::ptr_eq(d, &self.node));
+        if db.org.detached.load(Ordering::Acquire) && dbs.is_empty() {
+            drop(dbs);
+            orgs.retain(|org| !Arc::ptr_eq(org, &db.org));
+        }
     }
 }
 
@@ -590,8 +846,8 @@ pub struct SpillReservation {
 
 impl Drop for SpillReservation {
     fn drop(&mut self) {
-        let released = sub_saturating(&self.node.reserved, self.bytes);
-        sub_saturating(&self.pool.used, released);
+        sub_exact(&self.node.reserved, self.bytes);
+        sub_exact(&self.pool.used, self.bytes);
     }
 }
 
@@ -605,7 +861,7 @@ pub struct Tier2Ledger {
 impl Tier2Ledger {
     /// Notes `bytes` charged to the Database after an admission was granted.
     pub fn note_charged(&mut self, bytes: u64) {
-        self.charged += bytes;
+        self.charged = self.charged.saturating_add(bytes);
     }
 
     /// Returns `bytes` the writer released.
@@ -642,10 +898,21 @@ mod tests {
         clean: AtomicU64,
         /// While set, every page is pinned: asked to evict, it gives nothing.
         pinned: crate::sync::atomic::AtomicBool,
+        /// While set, being asked to evict panics.
+        panics: crate::sync::atomic::AtomicBool,
+        /// Microseconds an eviction takes (widens races between concurrent evictions).
+        delay: AtomicU64,
     }
 
     impl PoolMember for Mock {
         fn evict_bytes(&self, want: u64, limit: u64) -> u64 {
+            if self.panics.load(Ordering::Acquire) {
+                panic!("a member's eviction failed");
+            }
+            let delay = self.delay.load(Ordering::Acquire);
+            if delay > 0 {
+                std::thread::sleep(std::time::Duration::from_micros(delay));
+            }
             if self.pinned.load(Ordering::Acquire) {
                 return 0;
             }
@@ -707,6 +974,8 @@ mod tests {
             handle: OnceLock::new(),
             clean: AtomicU64::new(0),
             pinned: Default::default(),
+            panics: Default::default(),
+            delay: Default::default(),
         });
         let member: Weak<dyn PoolMember> = Arc::downgrade(&mock) as Weak<dyn PoolMember>;
         let handle = org
@@ -1087,17 +1356,103 @@ mod tests {
     }
 
     #[test]
-    fn at_its_cap_a_database_keeps_its_readers_floor() {
+    fn at_its_cap_a_writer_keeps_the_readers_floor_and_a_reader_replaces_its_own_pages() {
         let pool = pool(100 * MIB);
         let a = org(&pool, 10 * MIB, 100 * MIB);
         let d = db(&a, 10 * MIB, 30 * MIB); // readers floor 5 MiB
         assert_eq!(d.load(30 * MIB), Admission::Granted);
-        assert_eq!(d.load(28 * MIB), Admission::Refused(Refusal::AtCap));
+        let h = d.handle.get().unwrap();
+        // A writer's 28 MiB cannot be made without taking the readers' floor: nothing is
+        // evicted for a request that cannot succeed.
         assert_eq!(
-            d.handle.get().unwrap().tier1(),
-            5 * MIB,
-            "its readers' floor stayed"
+            h.admit(28 * MIB, Kind::Tier2),
+            Admission::Refused(Refusal::AtCap)
         );
+        assert_eq!(h.tier1(), 30 * MIB, "no cache was wiped for a refusal");
+        // 25 MiB can: the readers' 5 MiB stay, and no more is given.
+        assert_eq!(h.admit(25 * MIB, Kind::Tier2), Admission::Granted);
+        assert_eq!(h.tier1(), 5 * MIB);
+        assert_eq!(
+            h.admit(1, Kind::Tier2),
+            Admission::Refused(Refusal::AtCap),
+            "the readers' floor is not the writer's"
+        );
+        // At the cap, a reader's page replaces a cold page of its own, even the last ones.
+        assert_eq!(
+            d.load(MIB),
+            Admission::Granted,
+            "a reader's page replaces a clean page"
+        );
+        assert_eq!(h.tier1(), 5 * MIB);
+    }
+
+    #[test]
+    fn a_request_larger_than_any_cap_it_could_meet_evicts_nobody() {
+        // A-574(2)
+        let pool = pool(100 * MIB);
+        let x = org(&pool, 0, 10 * MIB);
+        let lender = db(&x, 0, 10 * MIB);
+        let asker = db(&x, 0, 100 * MIB);
+        assert_eq!(lender.load(8 * MIB), Admission::Granted);
+        assert_eq!(
+            asker.handle.get().unwrap().admit(12 * MIB, Kind::Tier1),
+            Admission::Refused(Refusal::AtCap)
+        );
+        assert_eq!(
+            lender.handle.get().unwrap().tier1(),
+            8 * MIB,
+            "its sibling's pages were not wiped for a request over the organization's cap"
+        );
+    }
+
+    #[test]
+    fn rebalancing_at_an_organization_cap_never_reaches_another_organization() {
+        let pool = pool(200 * MIB);
+        let x = org(&pool, 10 * MIB, 20 * MIB);
+        let y = org(&pool, 0, 200 * MIB);
+        let x1 = db(&x, 5 * MIB, 20 * MIB);
+        let x2 = db(&x, 2 * MIB, 20 * MIB);
+        let y1 = db(&y, 0, 200 * MIB);
+        assert_eq!(y1.load(100 * MIB), Admission::Granted); // far more excess than x1's
+        assert_eq!(x1.load(20 * MIB), Admission::Granted);
+        assert_eq!(x2.load(4 * MIB), Admission::Granted);
+        assert_eq!(x1.handle.get().unwrap().tier1(), 16 * MIB);
+        assert_eq!(
+            y1.handle.get().unwrap().tier1(),
+            100 * MIB,
+            "another organization's pages were not taken to make room under x's cap"
+        );
+    }
+
+    #[test]
+    fn admissions_advance_the_idle_clock() {
+        let pool = pool(100 * MIB);
+        let a = org(&pool, 0, 100 * MIB);
+        let b = org(&pool, 0, 100 * MIB);
+        let c = org(&pool, 0, 100 * MIB);
+        let idle = db(&a, 0, 100 * MIB);
+        let active = db(&b, 0, 100 * MIB);
+        let asker = db(&c, 0, 100 * MIB);
+        assert_eq!(idle.load(20 * MIB), Admission::Granted);
+        assert_eq!(active.load(80 * MIB), Admission::Granted);
+        // The active Database keeps being used; nothing but admissions moves the clock.
+        let h = active.handle.get().unwrap();
+        for _ in 0..(4 * 1024) {
+            // The first byte comes out of `idle` (the pool is full); after that it just fits.
+            assert_ne!(
+                h.admit(1, Kind::Tier2),
+                Admission::Refused(Refusal::PoolFull)
+            );
+            h.release(1, Kind::Tier2);
+        }
+        h.touch();
+        assert_eq!(asker.load(10 * MIB), Admission::Granted);
+        assert_eq!(
+            idle.handle.get().unwrap().tier1(),
+            10 * MIB,
+            "the untouched Database is idle by now and lends first"
+        );
+        assert_eq!(active.handle.get().unwrap().tier1(), 80 * MIB);
     }
 
     /// A member that, while asked to evict, takes the pool's registry write lock (a Database
@@ -1126,6 +1481,8 @@ mod tests {
                 handle: OnceLock::new(),
                 clean: AtomicU64::new(0),
                 pinned: Default::default(),
+                panics: Default::default(),
+                delay: Default::default(),
             });
             let busy = Arc::new(Busy {
                 pool,
@@ -1215,6 +1572,404 @@ mod tests {
         assert_eq!(asker.load(10 * MIB), Admission::Granted);
         assert_eq!(lender.handle.get().unwrap().tier1(), 30 * MIB);
         drop(handle);
+    }
+
+    /// A member that, the first time it is asked, tells the test and waits to be let go, then
+    /// gives nothing (its pages are pinned): it holds an admission inside `make_room` so the
+    /// test can run another admission in that window.
+    struct Gated {
+        handle: OnceLock<DbHandle>,
+        first: crate::sync::atomic::AtomicBool,
+        entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        go: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl PoolMember for Gated {
+        fn evict_bytes(&self, _want: u64, _limit: u64) -> u64 {
+            if self.first.swap(false, Ordering::AcqRel) {
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    tx.send(()).unwrap();
+                }
+                if let Some(rx) = self.go.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+            }
+            0
+        }
+    }
+
+    fn gated(
+        org: &OrgHandle,
+        floor: u64,
+        cap: u64,
+        holding: u64,
+    ) -> (
+        Arc<Gated>,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let g = Arc::new(Gated {
+            handle: OnceLock::new(),
+            first: crate::sync::atomic::AtomicBool::new(true),
+            entered: std::sync::Mutex::new(Some(entered_tx)),
+            go: std::sync::Mutex::new(Some(go_rx)),
+        });
+        let member: Weak<dyn PoolMember> = Arc::downgrade(&g) as Weak<dyn PoolMember>;
+        let handle = org
+            .register_db(
+                DbConfig {
+                    floor,
+                    cap,
+                    readers_floor: 0,
+                },
+                member,
+            )
+            .unwrap();
+        assert_eq!(handle.admit(holding, Kind::Tier1), Admission::Granted);
+        handle.set_evictable(holding);
+        assert!(g.handle.set(handle).is_ok());
+        (g, entered_rx, go_tx)
+    }
+
+    #[test]
+    fn an_admission_in_flight_never_makes_a_database_look_like_it_holds_evictable_excess() {
+        // A-570(a): A holds exactly its floor; it asks for more while the pool is full and
+        // is held inside its search for room. Another organization's admission meanwhile
+        // must not take from A: A's tentative claim is not bytes A holds.
+        let pool = pool(100 * MIB);
+        let a = org(&pool, 10 * MIB, 100 * MIB);
+        let b = org(&pool, 0, 100 * MIB);
+        let c = org(&pool, 0, 100 * MIB);
+        let da = db(&a, 10 * MIB, 100 * MIB);
+        assert_eq!(da.load(10 * MIB), Admission::Granted);
+        let (dc, entered, go) = gated(&c, 0, 100 * MIB, 90 * MIB);
+        let db_ = db(&b, 0, 100 * MIB);
+        let (result, other, kept) = std::thread::scope(|scope| {
+            let asker = scope.spawn(|| da.load(6 * MIB));
+            entered
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("in make_room");
+            // A's admission is in flight. B asks for 5 MiB: A is at its floor, C gives nothing.
+            let other = db_.load(5 * MIB);
+            let kept = da.handle.get().unwrap().tier1();
+            // Let the held admission go before anything is asserted, so a failure fails.
+            go.send(()).unwrap();
+            (asker.join().unwrap(), other, kept)
+        });
+        assert_eq!(other, Admission::Refused(Refusal::PoolFull));
+        assert_eq!(kept, 10 * MIB, "A kept its floor bytes");
+        assert_eq!(result, Admission::Refused(Refusal::PoolFull));
+        assert_eq!(da.handle.get().unwrap().tier1(), 10 * MIB);
+        assert_eq!(pool.used(), 100 * MIB);
+        drop(dc);
+    }
+
+    #[test]
+    fn concurrent_requests_within_a_floor_are_all_guaranteed_up_to_the_floor() {
+        // A-570(b): 65 cold reads of one unit each against a floor of 64 units, the pool full of
+        // others' private bytes: exactly 64 are admitted, the 65th refused, none by the
+        // others' tentative claims.
+        const UNIT: u64 = 4096;
+        for round in 0..100 {
+            let pool = pool(100 * UNIT);
+            let a = org(&pool, 64 * UNIT, 1000 * UNIT);
+            let other = org(&pool, 0, 1000 * UNIT);
+            let reader = db(&a, 64 * UNIT, 1000 * UNIT);
+            let hog = db(&other, 0, 1000 * UNIT);
+            hog.handle
+                .get()
+                .unwrap()
+                .charge_forced(150 * UNIT, Kind::Tier2); // over budget, unevictable
+            let barrier = std::sync::Barrier::new(65);
+            let results: Vec<Admission> = std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..65)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            reader.load(UNIT)
+                        })
+                    })
+                    .collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let over = results
+                .iter()
+                .filter(|r| **r == Admission::GrantedOverBudget)
+                .count();
+            let refused = results
+                .iter()
+                .filter(|r| **r == Admission::Refused(Refusal::PoolFull))
+                .count();
+            assert_eq!((over, refused), (64, 1), "round {round}");
+            assert_eq!(reader.handle.get().unwrap().tier1(), 64 * UNIT);
+        }
+    }
+
+    #[test]
+    fn concurrent_evictions_share_a_victims_excess_and_never_take_it_below_its_floor() {
+        // A-570(c): a victim with 30 MiB of excess over its floor and 16 admissions of 20 MiB
+        // at once: each is reserved a part of the excess; the sum never passes it.
+        for round in 0..20 {
+            let pool = pool(100 * MIB);
+            let x = org(&pool, 50 * MIB, 100 * MIB);
+            let victim = db(&x, 50 * MIB, 100 * MIB);
+            victim.delay.store(3000, Ordering::Release);
+            assert_eq!(victim.load(80 * MIB), Admission::Granted);
+            let others: Vec<(OrgHandle, Arc<Mock>)> = (0..16)
+                .map(|_| {
+                    let o = org(&pool, 0, 100 * MIB);
+                    let d = db(&o, 0, 100 * MIB);
+                    (o, d)
+                })
+                .collect();
+            let filler = org(&pool, 0, 100 * MIB);
+            let fill = db(&filler, 0, 100 * MIB);
+            assert_eq!(fill.load(20 * MIB), Admission::Granted); // the pool is full
+            let barrier = std::sync::Barrier::new(16);
+            std::thread::scope(|scope| {
+                for (_, d) in &others {
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        d.load(20 * MIB);
+                    });
+                }
+            });
+            assert!(
+                victim.handle.get().unwrap().tier1() >= 50 * MIB,
+                "round {round}: the victim was taken below its floor: {}",
+                victim.handle.get().unwrap().tier1() / MIB
+            );
+            assert!(pool.used() <= pool.budget(), "round {round}");
+        }
+    }
+
+    #[test]
+    fn concurrent_evictions_never_take_a_database_below_its_own_floor_while_its_organization_has_excess(
+    ) {
+        // The Database's own floor, where the organization's excess is larger than the
+        // Database's: 16 admissions of 15 MiB at once against a victim with 20 MiB of excess.
+        for round in 0..20 {
+            let pool = pool(200 * MIB);
+            let x = org(&pool, 50 * MIB, 200 * MIB);
+            let victim = db(&x, 10 * MIB, 200 * MIB);
+            let big = db(&x, 40 * MIB, 200 * MIB); // 80 MiB of private bytes: not a victim
+            victim.delay.store(3000, Ordering::Release);
+            assert_eq!(victim.load(30 * MIB), Admission::Granted);
+            big.handle
+                .get()
+                .unwrap()
+                .charge_forced(80 * MIB, Kind::Tier2);
+            let filler = org(&pool, 0, 200 * MIB);
+            let fill = db(&filler, 0, 200 * MIB);
+            assert_eq!(fill.load(90 * MIB), Admission::Granted); // the pool is full
+            let others: Vec<(OrgHandle, Arc<Mock>)> = (0..16)
+                .map(|_| {
+                    let o = org(&pool, 0, 200 * MIB);
+                    let d = db(&o, 0, 200 * MIB);
+                    (o, d)
+                })
+                .collect();
+            fill.pinned.store(true, Ordering::Release); // only the victim can give
+            let barrier = std::sync::Barrier::new(16);
+            std::thread::scope(|scope| {
+                for (_, d) in &others {
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        d.load(15 * MIB);
+                    });
+                }
+            });
+            assert!(
+                victim.handle.get().unwrap().tier1() >= 10 * MIB,
+                "round {round}: the victim was taken below its own floor: {}",
+                victim.handle.get().unwrap().tier1() / MIB
+            );
+        }
+    }
+
+    #[test]
+    fn a_database_dropping_while_its_ledger_releases_leaves_the_books_exact() {
+        // A-572(1): the handle and a ledger take the same bytes out of their tier at once.
+        for round in 0..400 {
+            let pool = pool(100 * MIB);
+            let a = org(&pool, 0, 100 * MIB);
+            let sibling = db(&a, 0, 100 * MIB);
+            sibling
+                .handle
+                .get()
+                .unwrap()
+                .charge_forced(20 * MIB, Kind::Tier2);
+            let d = db(&a, 0, 100 * MIB);
+            let handle = d.handle.get().unwrap();
+            let mut ledger = handle.tier2_ledger();
+            assert_eq!(handle.admit(10 * MIB, Kind::Tier2), Admission::Granted);
+            ledger.note_charged(10 * MIB);
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    drop(ledger);
+                });
+                scope.spawn(move || {
+                    barrier.wait();
+                    drop(d);
+                });
+            });
+            assert_eq!(pool.used(), 20 * MIB, "round {round}");
+            assert_eq!(a.used(), 20 * MIB, "round {round}");
+        }
+    }
+
+    #[test]
+    fn a_member_that_panics_while_evicting_leaks_no_claim_and_no_reservation() {
+        // A-572(3): the claim and the eviction reservation are guards.
+        let pool = pool(100 * MIB);
+        let a = org(&pool, 0, 100 * MIB);
+        let b = org(&pool, 0, 10 * MIB);
+        let victim = db(&a, 0, 100 * MIB);
+        assert_eq!(victim.load(100 * MIB), Admission::Granted);
+        victim.panics.store(true, Ordering::Release);
+        let asker = db(&b, 0, 10 * MIB); // its cap equals one request: a leaked claim refuses
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| asker.load(10 * MIB)));
+        assert!(outcome.is_err(), "the member's panic propagates");
+        assert_eq!(asker.handle.get().unwrap().used(), 0);
+        victim.panics.store(false, Ordering::Release);
+        assert_eq!(
+            asker.load(10 * MIB),
+            Admission::Granted,
+            "nothing stayed claimed against the cap and nothing stayed reserved on the victim"
+        );
+        assert_eq!(victim.handle.get().unwrap().tier1(), 90 * MIB);
+    }
+
+    #[test]
+    fn a_database_in_an_organization_at_its_cap_rebalances_from_its_siblings() {
+        // A-571(1)
+        let pool = pool(100 * MIB);
+        let x = org(&pool, 10 * MIB, 20 * MIB);
+        let x1 = db(&x, 5 * MIB, 20 * MIB);
+        let x2 = db(&x, 2 * MIB, 20 * MIB);
+        assert_eq!(x1.load(20 * MIB), Admission::Granted); // the organization is at its cap
+        assert_eq!(
+            x2.load(4 * MIB),
+            Admission::Granted,
+            "beyond its floor: from its sibling"
+        );
+        assert_eq!(x1.handle.get().unwrap().tier1(), 16 * MIB);
+        assert_eq!(x2.handle.get().unwrap().tier1(), 4 * MIB);
+        assert_eq!(x.used(), 20 * MIB);
+    }
+
+    #[test]
+    fn a_database_within_its_floor_passes_its_organizations_cap_when_siblings_cannot_give() {
+        // A-571(1), the pinned half: the sibling's bytes are private, so only the guarantee
+        // can serve x2.
+        let pool = pool(100 * MIB);
+        let x = org(&pool, 10 * MIB, 20 * MIB);
+        let x1 = db(&x, 5 * MIB, 20 * MIB);
+        let x2 = db(&x, 2 * MIB, 20 * MIB);
+        assert_eq!(
+            x1.handle.get().unwrap().admit(20 * MIB, Kind::Tier2),
+            Admission::Granted
+        );
+        assert_eq!(
+            x2.load(2 * MIB),
+            Admission::Granted,
+            "its floor is guaranteed"
+        );
+        assert_eq!(
+            x.used(),
+            22 * MIB,
+            "the cap gave way to the floor, by no more"
+        );
+        assert_eq!(
+            x2.load(1),
+            Admission::Refused(Refusal::AtCap),
+            "beyond the floor it does not"
+        );
+    }
+
+    #[test]
+    fn an_organization_stays_in_the_tree_until_its_last_database_is_gone() {
+        // A-573
+        let pool = pool(100 * MIB);
+        let a = org(&pool, 60 * MIB, 100 * MIB);
+        let b = org(&pool, 0, 100 * MIB);
+        let hold = db(&a, 0, 100 * MIB);
+        assert_eq!(hold.load(100 * MIB), Admission::Granted);
+        drop(a); // the handle goes, the Database stays
+        assert_eq!(
+            pool.register_org(OrgConfig {
+                floor: 50 * MIB,
+                cap: 100 * MIB,
+                weight: 1
+            })
+            .err(),
+            Some(PoolError::FloorsExceedPool),
+            "its floor is still reserved while its Database lives"
+        );
+        let asker = db(&b, 0, 100 * MIB);
+        assert_eq!(
+            asker.load(10 * MIB),
+            Admission::Granted,
+            "its pages are still lent out"
+        );
+        assert_eq!(hold.handle.get().unwrap().tier1(), 90 * MIB);
+        drop(hold);
+        assert!(
+            pool.register_org(OrgConfig {
+                floor: 50 * MIB,
+                cap: 100 * MIB,
+                weight: 1
+            })
+            .is_ok(),
+            "gone with its last Database"
+        );
+    }
+
+    #[test]
+    fn huge_requests_neither_overflow_nor_thrash_the_pool() {
+        // A-574(2)
+        let pool = pool(100 * MIB);
+        let a = org(&pool, 0, u64::MAX);
+        let b = org(&pool, 0, u64::MAX);
+        let victim = db(&a, 0, u64::MAX);
+        assert_eq!(victim.load(100 * MIB), Admission::Granted);
+        let asker = db(&b, 0, u64::MAX);
+        let h = asker.handle.get().unwrap();
+        assert_eq!(
+            h.admit(u64::MAX, Kind::Tier1),
+            Admission::Refused(Refusal::PoolFull)
+        );
+        assert_eq!(
+            h.admit(101 * MIB, Kind::Tier1),
+            Admission::Refused(Refusal::PoolFull)
+        );
+        assert_eq!(
+            victim.handle.get().unwrap().tier1(),
+            100 * MIB,
+            "nobody was evicted for it"
+        );
+        assert_eq!(
+            pool.register_org(OrgConfig {
+                floor: u64::MAX,
+                cap: u64::MAX,
+                weight: 1
+            })
+            .err(),
+            Some(PoolError::FloorsExceedPool)
+        );
+        let mut ledger = h.tier2_ledger();
+        ledger.note_charged(u64::MAX);
+        ledger.note_charged(u64::MAX);
+        assert_eq!(ledger.charged(), u64::MAX);
+        ledger.release(u64::MAX);
     }
 
     /// The oracle: random admissions, releases, idleness and Database churn across organizations,

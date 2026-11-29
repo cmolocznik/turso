@@ -298,6 +298,10 @@ fn every_checkpoint_mode_and_synchronous_off_beside_readers() {
                     "{mode}/{sync}: after the final checkpoint"
                 );
             }
+            assert!(
+                db.shared_page_cache_retired_generation().unwrap() > 0,
+                "{mode}/{sync}: the WAL restarted and the cache kept its old frames"
+            );
             bump(&w, &mut model, 1..=400, 5, 3);
             assert_eq!(read(&r1), model);
             integrity_ok(&r1);
@@ -506,12 +510,19 @@ fn a_spilling_write_and_a_savepoint_rollback_beside_a_reader() {
     let db = database("spill.db");
     let pool = pool_for(&db, 8192, 8192);
     let (w, r) = (connect(&db), connect(&db));
-    let mut model = fill(&w, 1..=600, 0, 1000);
+    let mut model = fill(&w, 1..=1500, 0, 1000);
     assert_eq!(read(&r), model);
-    w.execute("PRAGMA cache_size = 20").unwrap();
+    w.execute("PRAGMA cache_size = 200").unwrap();
+    let pager = w.get_pager();
+    let wal = pager.wal().unwrap();
+    let committed_max_frame = wal.get_max_frame();
     w.execute("BEGIN").unwrap();
     w.execute("UPDATE t SET v = 1, body = replace(body, 'a', 'b')")
         .unwrap();
+    assert!(
+        wal.get_max_frame() > committed_max_frame,
+        "the transaction was to spill pages to the WAL"
+    );
     assert_eq!(read(&r), model, "a reader sees an uncommitted spill");
     w.execute("SAVEPOINT s").unwrap();
     w.execute("UPDATE t SET v = 2, body = replace(body, 'b', 'c') WHERE id % 2 = 0")
@@ -525,13 +536,26 @@ fn a_spilling_write_and_a_savepoint_rollback_beside_a_reader() {
         "the savepoint's rollback left the transaction's own changes"
     );
     assert_eq!(read(&r), model);
+    // Touch every row again: the pages the spill wrote to the WAL are dirty a second time, and
+    // the commit writes them over the frames the spill gave them.
+    w.execute("UPDATE t SET body = substr(body, 1, 500) || 'x' || substr(body, 502)")
+        .unwrap();
     w.execute("COMMIT").unwrap();
     model = in_progress;
+    // The commit wrote pages over the frames the spill gave them, and appended others: the
+    // cache already holds every one of them at its new version, so the reader misses nothing.
+    let committed = db.shared_page_cache_stats().unwrap();
     assert_eq!(read(&r), model);
+    let after = db.shared_page_cache_stats().unwrap();
+    assert_eq!(
+        after.misses, committed.misses,
+        "the read after a spilling commit went to the WAL: {committed:?} -> {after:?}"
+    );
     assert_eq!(read(&w), model);
     w.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
     assert_eq!(read(&r), model);
     integrity_ok(&r);
+    drop(pager);
     assert_balanced(&pool, db, vec![w, r]);
 }
 
@@ -558,6 +582,108 @@ fn a_refused_admission_during_a_query_reads_a_private_page() {
     );
     integrity_ok(&r);
     assert_balanced(&pool, db, vec![w, r]);
+}
+
+/// The database file is replaced from outside and the WAL reloaded (what the sync engine does
+/// after a restore): the cache must not serve the pages of the file it held before.
+#[test]
+fn an_external_restore_leaves_no_page_of_the_old_file_in_the_cache() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("restore.db");
+    let io: Arc<dyn IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+    let db = database_on(io, path.to_str().unwrap());
+    let pool = pool_for(&db, 8192, 8192);
+    let (w, r) = (connect(&db), connect(&db));
+    let model = fill(&w, 1..=3, 0, 100);
+    w.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    assert_eq!(read(&r), model);
+    // Another copy of the file, as a restore would put it: row 1's body starts with 'z'.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let needle = vec![b'a'; 100];
+    let at = bytes
+        .windows(100)
+        .position(|window| window == needle.as_slice())
+        .expect("a row's body is in the file");
+    bytes[at] = b'z';
+    std::fs::write(&path, &bytes).unwrap();
+    db.reload_wal_after_external_restore().unwrap();
+    // One row's body now starts with 'z' (cells fill a page from its end, so not the first row).
+    let changed = rows(&r, "SELECT count(*) FROM t WHERE substr(body, 1, 1) = 'z'");
+    assert_eq!(
+        changed[0][0].as_int(),
+        Some(1),
+        "a page of the old file was served"
+    );
+    assert_balanced(&pool, db, vec![w, r]);
+}
+
+/// A commit gives the pages readers already hold their new versions: the next read of the row
+/// it changed finds every page it needs in the cache (no miss), and sees the new row.
+#[test]
+fn a_commit_donates_the_pages_a_reader_holds_so_the_next_read_misses_nothing() {
+    let db = database("donation.db");
+    let pool = pool_for(&db, 8192, 8192);
+    let (w, r) = (connect(&db), connect(&db));
+    let mut model = fill(&w, 1..=300, 0, 200);
+    assert_eq!(read(&r), model);
+    bump(&w, &mut model, 7..=7, 1, 1);
+    let before = db.shared_page_cache_stats().unwrap();
+    assert!(before.donations > 0, "{before:?}");
+    let seen = rows(&r, "SELECT v FROM t WHERE id = 7");
+    assert_eq!(seen[0][0].as_int(), Some(1));
+    let after = db.shared_page_cache_stats().unwrap();
+    assert_eq!(
+        after.misses, before.misses,
+        "the read of the committed row went to the WAL: {before:?} -> {after:?}"
+    );
+    assert!(after.hits > before.hits, "{before:?} -> {after:?}");
+    assert_eq!(read(&r), model);
+    assert_balanced(&pool, db, vec![w, r]);
+}
+
+/// A reader whose snapshot is older than a commit caches the file's page for the page that
+/// commit changed (the commit's donation found the page not cached, and left no entry for its
+/// frame). When the checkpoint then writes the page to the file it must drop that entry, or the
+/// next reader finds the old page.
+#[test]
+fn a_file_page_cached_by_an_older_snapshot_is_dropped_when_the_checkpoint_replaces_it() {
+    let db = database("older-snapshot.db");
+    let pool = pool_for(&db, 8192, 8192);
+    let (w, old, fresh) = (connect(&db), connect(&db), connect(&db));
+    let mut model = fill(&w, 1..=3, 0, 100);
+    w.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    // A snapshot of the file as it is, before the table's page is cached.
+    old.execute("BEGIN").unwrap();
+    let schema = rows(&old, "SELECT count(*) FROM sqlite_schema");
+    assert_eq!(schema[0][0].as_int(), Some(1));
+    let before = db.shared_page_cache_stats().unwrap();
+    bump(&w, &mut model, 1..=3, 1, 1);
+    let after = db.shared_page_cache_stats().unwrap();
+    // The commit donated nothing for the table's page: it was not cached.
+    assert!(
+        after.entries <= before.entries + 1,
+        "{before:?} -> {after:?}"
+    );
+    let held = read(&old);
+    assert_eq!(
+        held,
+        fill_model(1..=3, 0, 100),
+        "the older snapshot reads the old rows"
+    );
+    old.execute("COMMIT").unwrap();
+    w.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    assert_eq!(
+        read(&fresh),
+        model,
+        "a reader found a page the checkpoint had replaced"
+    );
+    assert_eq!(read(&old), model);
+    integrity_ok(&fresh);
+    assert_balanced(&pool, db, vec![w, old, fresh]);
+}
+
+fn fill_model(ids: std::ops::RangeInclusive<i64>, v: i64, length: usize) -> Rows {
+    ids.map(|id| (id, (v, length))).collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -738,6 +864,15 @@ fn vacuum_and_regrowth_beside_a_cached_reader() {
     assert_eq!(read(&r), model, "after VACUUM");
     assert_eq!(read(&w), model);
     integrity_ok(&r);
+    // The file shrank to a tenth: what the cache holds of the pages past the new end is gone
+    // (a page of the file and of its frame at most: two entries per page).
+    let page_count = rows(&r, "PRAGMA page_count")[0][0].as_int().unwrap() as u64;
+    let stats = db.shared_page_cache_stats().unwrap();
+    assert!(
+        stats.bytes <= 2 * page_count * PAGE,
+        "the cache holds {} bytes of a file of {page_count} pages: {stats:?}",
+        stats.bytes
+    );
     model.extend(fill(&w, 1000..=1600, 3, 700));
     assert_eq!(read(&r), model, "after regrowth");
     w.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();

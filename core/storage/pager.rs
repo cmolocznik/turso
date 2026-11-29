@@ -1766,6 +1766,8 @@ pub(crate) struct SharedCache {
     pub(crate) db_file_epoch: AtomicU64,
     /// The newest WAL generation whose older frame versions were retired from the cache.
     pub(crate) retired_wal_gen: AtomicU64,
+    /// How many times a retirement scanned the cache (once per new generation).
+    retirement_scans: AtomicU64,
 }
 
 impl SharedCache {
@@ -1774,6 +1776,7 @@ impl SharedCache {
             cache,
             db_file_epoch: AtomicU64::new(0),
             retired_wal_gen: AtomicU64::new(0),
+            retirement_scans: AtomicU64::new(0),
         }
     }
 
@@ -1806,6 +1809,7 @@ impl SharedCache {
                 .compare_exchange(seen, wal_gen, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
+            self.retirement_scans.fetch_add(1, Ordering::Relaxed);
             self.cache
                 .remove_where(|_, version| version.wal_generation().is_some_and(|g| g < wal_gen));
         }
@@ -7491,11 +7495,23 @@ mod tests {
             shared.cache.get(1, Version::db_file(0)).is_some(),
             "file versions stay"
         );
-        // Once: an older generation seen later retires nothing, and a repeat does nothing.
+        // Once: an older generation seen later retires nothing, and a repeat does nothing (no
+        // second scan of the cache: every read makes this call).
         let stats = shared.cache.stats();
+        let scans = shared
+            .retirement_scans
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(scans, 1);
         shared.retire_wal_generations(2);
         shared.retire_wal_generations(1);
         assert_eq!(shared.cache.stats(), stats);
+        assert_eq!(
+            shared
+                .retirement_scans
+                .load(std::sync::atomic::Ordering::SeqCst),
+            scans,
+            "a generation already retired was scanned for again"
+        );
         // A newer generation retires the one before it.
         shared.retire_wal_generations(3);
         assert!(!held(2, 7));

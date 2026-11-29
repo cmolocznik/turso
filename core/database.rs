@@ -4498,6 +4498,16 @@ impl Database {
             .map(|shared| shared.cache.stats())
     }
 
+    /// The newest WAL generation whose older frame versions the shared page cache has dropped
+    /// (it advances at the first read after the WAL restarts), if the database has a cache.
+    pub fn shared_page_cache_retired_generation(&self) -> Option<u64> {
+        self.pager_state.shared_cache().map(|shared| {
+            shared
+                .retired_wal_gen
+                .load(std::sync::atomic::Ordering::Acquire)
+        })
+    }
+
     /// Installs `replicator` to receive each committed transaction's
     /// logical-log frame, to say whether the database takes commits, and to
     /// give the cut each checkpoint writes through (`mvcc::log_replicator`).

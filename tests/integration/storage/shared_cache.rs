@@ -863,6 +863,149 @@ fn a_writer_under_a_small_cap_spills_and_stays_near_it() {
     assert_balanced(&pool, db, vec![w]);
 }
 
+/// A writer in a database whose shared cache is warm up to the database's cap takes its room from
+/// its own shared pages (down to the readers' floor) before it spills a page: in a warm pool a
+/// write borrows, it does not thrash one-page spills.
+#[test]
+fn a_writer_in_a_warm_database_takes_its_room_from_the_shared_pages_before_it_spills() {
+    let db = database("warm-single.db");
+    let pool = CachePool::new(PoolConfig {
+        budget: 8192 * PAGE,
+        spill_high_water: 8192 * PAGE,
+        idle_epochs: 8,
+        writer_min_bytes: 0,
+    });
+    let org = pool
+        .register_org(OrgConfig {
+            floor: 16 * PAGE,
+            cap: 8192 * PAGE,
+            weight: 1,
+        })
+        .unwrap();
+    db.use_cache_pool(
+        &org,
+        DbConfig {
+            floor: 16 * PAGE,
+            cap: 64 * PAGE,
+            readers_floor: 16 * PAGE,
+        },
+    )
+    .unwrap();
+    let (w, r) = (connect(&db), connect(&db));
+    let mut model = fill(&w, 1..=600, 0, 1000);
+    assert_eq!(read(&r), model);
+    let warm = db.shared_page_cache_stats().unwrap();
+    assert!(
+        warm.bytes >= 60 * PAGE,
+        "the shared cache was not warm: {warm:?}"
+    );
+    w.execute("BEGIN").unwrap();
+    w.execute("UPDATE t SET v = 1, body = replace(body, 'a', 'b') WHERE id <= 120")
+        .unwrap();
+    let during = db.shared_page_cache_stats().unwrap();
+    assert_eq!(
+        during.spill_reservations, 0,
+        "the writer spilled while shared pages could have given it room: {during:?}"
+    );
+    assert!(
+        during.bytes >= 16 * PAGE,
+        "below the readers' floor: {during:?}"
+    );
+    assert!(
+        during.bytes < warm.bytes,
+        "the writer took nothing from the shared pages"
+    );
+    w.execute("COMMIT").unwrap();
+    for id in 1..=120 {
+        model.insert(id, (1, 1000));
+    }
+    assert_eq!(read(&r), model);
+    drop(pool);
+    assert_balanced_without_pool(db, vec![w, r]);
+}
+
+/// Two databases in one pool: a writer of one borrows from the other's idle shared pages (down
+/// to its floor) instead of spilling, and the pool holds only shared pages again after the commit.
+#[test]
+fn a_writer_borrows_from_an_idle_database_in_its_pool_before_it_spills() {
+    let (a, b) = (database("borrow-a.db"), database("borrow-b.db"));
+    let pool = CachePool::new(PoolConfig {
+        budget: 256 * PAGE,
+        spill_high_water: 200 * PAGE,
+        idle_epochs: 8,
+        writer_min_bytes: 8 * PAGE,
+    });
+    let org = pool
+        .register_org(OrgConfig {
+            floor: 16 * PAGE,
+            cap: 256 * PAGE,
+            weight: 1,
+        })
+        .unwrap();
+    a.use_cache_pool(
+        &org,
+        DbConfig {
+            floor: 0,
+            cap: 256 * PAGE,
+            readers_floor: 0,
+        },
+    )
+    .unwrap();
+    b.use_cache_pool(
+        &org,
+        DbConfig {
+            floor: 16 * PAGE,
+            cap: 256 * PAGE,
+            readers_floor: 16 * PAGE,
+        },
+    )
+    .unwrap();
+    let (aw, ar, bw, br) = (connect(&a), connect(&a), connect(&b), connect(&b));
+    let a_model = fill(&aw, 1..=600, 0, 1000);
+    let b_model = fill(&bw, 1..=1500, 0, 1000);
+    assert_eq!(read(&ar), a_model);
+    assert_eq!(read(&br), b_model);
+    let b_warm = b.shared_page_cache_stats().unwrap().bytes;
+    assert!(
+        b_warm >= 150 * PAGE,
+        "the idle database was not warm: {b_warm}"
+    );
+    aw.execute("BEGIN").unwrap();
+    aw.execute("UPDATE t SET v = 1, body = replace(body, 'a', 'b') WHERE id <= 400")
+        .unwrap();
+    let a_during = a.shared_page_cache_stats().unwrap();
+    let b_during = b.shared_page_cache_stats().unwrap().bytes;
+    assert_eq!(
+        a_during.spill_reservations, 0,
+        "the writer spilled while an idle database's pages could have given it room"
+    );
+    assert!(
+        b_during >= 16 * PAGE,
+        "the idle database fell below its floor: {b_during}"
+    );
+    assert!(
+        b_during < b_warm,
+        "nothing was borrowed from the idle database"
+    );
+    aw.execute("COMMIT").unwrap();
+    assert_eq!(
+        pool.used(),
+        a.shared_page_cache_stats().unwrap().bytes + b.shared_page_cache_stats().unwrap().bytes,
+        "the pool held more than shared pages after the commit"
+    );
+    assert_eq!(read(&br), b_model);
+    drop((aw, ar, bw, br));
+    drop((a, b));
+    assert_eq!(pool.used(), 0);
+}
+
+/// `assert_balanced` for a test that built its own pool and dropped it first: the database and
+/// its connections go, and nothing remains to check but that they close.
+fn assert_balanced_without_pool(db: Arc<Database>, conns: Vec<Arc<Connection>>) {
+    drop(conns);
+    drop(db);
+}
+
 /// A writer reads the pages a reader already brought into the shared cache from it, by copy.
 #[test]
 fn a_writer_copies_the_pages_the_shared_cache_holds() {

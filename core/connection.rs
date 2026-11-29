@@ -2230,6 +2230,9 @@ impl Connection {
             }
             wal.end_write_tx();
             wal.end_read_tx();
+            // A raw WAL session ends its locks here, not through the pager: its private pages
+            // are the pool's again now.
+            pager.clear_private_cache_outside_a_write();
             if let Some(err) = commit_err {
                 return Err(err);
             }

@@ -4578,6 +4578,11 @@ impl Pager {
 
     /// Changes the size of the page cache.
     pub fn change_page_cache_size(&self, capacity: usize) -> Result<CacheResizeResult> {
+        if self.shared.shared_cache().is_some() {
+            // Under a cache pool the pool bounds the cache: the pragma changes nothing, also
+            // before this connection's first transaction has put its cache under the pool.
+            return Ok(CacheResizeResult::Done);
+        }
         let mut page_cache = self.page_cache.write();
         Ok(page_cache.resize(capacity))
     }
@@ -5300,7 +5305,7 @@ impl Pager {
     /// cache is emptied, so the memory is the pool's again at once and no stale private page
     /// reaches the next write. Cursors first: a statement that outlives the transaction takes
     /// its pages again. A page cache with a dirty page is left alone.
-    fn clear_private_cache_outside_a_write(&self) {
+    pub(crate) fn clear_private_cache_outside_a_write(&self) {
         if self.shared.shared_cache().is_none() {
             return;
         }

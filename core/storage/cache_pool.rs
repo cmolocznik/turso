@@ -47,7 +47,10 @@ pub trait PoolMember: Send + Sync {
 pub struct PoolConfig {
     /// The total bytes of cache memory.
     pub budget: u64,
-    /// Above this many bytes in use, a writer holding more than `writer_min_bytes` spills.
+    /// Above this many PRIVATE bytes in the pool (writers' pages and spill buffers: what no
+    /// eviction of shared pages can give back), a writer holding more than `writer_min_bytes`
+    /// spills. Shared pages do not count: a warm pool full of idle databases' cached pages lets
+    /// a writer borrow them (up to its caps) instead of spilling.
     pub spill_high_water: u64,
     /// A Database not touched for this many epochs is idle: its memory is lent first.
     pub idle_epochs: u64,
@@ -223,6 +226,8 @@ pub struct CachePool {
     cfg: PoolConfig,
     /// Every byte committed by every Database, plus the spill buffers.
     used: AtomicU64,
+    /// The private part of `used`: every Database's Tier 2 bytes and the spill buffers.
+    private: AtomicU64,
     epoch: AtomicU64,
     admissions: AtomicU64,
     orgs: RwLock<Vec<Arc<OrgNode>>>,
@@ -255,6 +260,7 @@ impl CachePool {
         Arc::new(Self {
             cfg,
             used: AtomicU64::new(0),
+            private: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
             admissions: AtomicU64::new(0),
             orgs: RwLock::new(Vec::new()),
@@ -314,6 +320,9 @@ impl CachePool {
         db.org.committed.fetch_add(bytes, Ordering::AcqRel);
         db.committed.fetch_add(bytes, Ordering::AcqRel);
         db.tier(kind).fetch_add(bytes, Ordering::AcqRel);
+        if kind == Kind::Tier2 {
+            self.private.fetch_add(bytes, Ordering::AcqRel);
+        }
     }
 
     /// Charges `bytes` with no check at all: the pool, the claims, then the commit.
@@ -328,6 +337,9 @@ impl CachePool {
     /// leaves every counter above it exactly once, whoever takes it out.
     fn uncharge(&self, db: &DbNode, bytes: u64, kind: Kind) {
         let released = sub_saturating(db.tier(kind), bytes);
+        if kind == Kind::Tier2 {
+            sub_exact(&self.private, released);
+        }
         self.settle(db, released);
     }
 
@@ -1007,15 +1019,18 @@ impl DbHandle {
         }
     }
 
-    /// Whether a writer of this Database should spill now: its Database or organization is at
-    /// its cap, or the pool is above its high-water mark and the writer holds more than the
-    /// minimum a writer is allowed to keep (a tiny writer never spills for the pool's sake).
+    /// Whether a writer of this Database should spill now: its Database or organization is past
+    /// its cap, or the pool's private bytes are above its high-water mark and the writer holds
+    /// more than the minimum a writer is allowed to keep (a tiny writer never spills for the
+    /// pool's sake).
     pub fn should_spill(&self) -> bool {
         let db = &*self.node;
-        if db.used() >= db.cap() || db.org.used() >= db.org.cap() {
+        // Strictly past a cap (a lowered limit, a forced charge): only a writer can give that
+        // back. AT the cap an admission still evicts shared pages: that is not a reason to spill.
+        if db.used() > db.cap() || db.org.used() > db.org.cap() {
             return true;
         }
-        self.pool.used() >= self.pool.cfg.spill_high_water
+        self.pool.private.load(Ordering::Acquire) >= self.pool.cfg.spill_high_water
             && db.tier2.load(Ordering::Acquire) > self.pool.cfg.writer_min_bytes
     }
 
@@ -1024,6 +1039,7 @@ impl DbHandle {
     /// drops.
     pub fn reserve_spill(&self, bytes: u64) -> SpillReservation {
         self.pool.used.fetch_add(bytes, Ordering::AcqRel);
+        self.pool.private.fetch_add(bytes, Ordering::AcqRel);
         self.node.reserved.fetch_add(bytes, Ordering::AcqRel);
         SpillReservation {
             pool: self.pool.clone(),
@@ -1048,10 +1064,9 @@ impl Drop for DbHandle {
         let db = &*self.node;
         // Take the held bytes out of their tiers (a concurrent ledger release takes what it
         // finds there; each byte leaves the books once), then out of everything above them.
-        let held = db
-            .tier1
-            .swap(0, Ordering::AcqRel)
-            .saturating_add(db.tier2.swap(0, Ordering::AcqRel));
+        let private = db.tier2.swap(0, Ordering::AcqRel);
+        sub_exact(&self.pool.private, private);
+        let held = db.tier1.swap(0, Ordering::AcqRel).saturating_add(private);
         self.pool.settle(db, held);
         // Unregister: the pool's tree first, then the organization's list.
         let mut orgs = self.pool.orgs.write();
@@ -1082,6 +1097,7 @@ impl std::fmt::Debug for SpillReservation {
 impl Drop for SpillReservation {
     fn drop(&mut self) {
         sub_exact(&self.node.reserved, self.bytes);
+        sub_exact(&self.pool.private, self.bytes);
         sub_exact(&self.pool.used, self.bytes);
     }
 }
@@ -1553,17 +1569,19 @@ mod tests {
         assert_eq!(h.admit(19 * MIB, Kind::Tier2), Admission::Granted);
         assert!(!h.should_spill());
         assert_eq!(h.admit(MIB, Kind::Tier2), Admission::Granted);
-        assert!(h.should_spill(), "at its cap");
+        assert!(
+            !h.should_spill(),
+            "AT its cap an admission still evicts shared pages: no reason to spill"
+        );
+        h.charge_forced(MIB, Kind::Tier2);
+        assert!(h.should_spill(), "past its cap");
         let small = org(&pool, 0, 10 * MIB);
         let e = db(&small, 0, 100 * MIB);
-        assert_eq!(
-            e.handle.get().unwrap().admit(10 * MIB, Kind::Tier2),
-            Admission::Granted
-        );
-        assert!(
-            e.handle.get().unwrap().should_spill(),
-            "its organization is at its cap"
-        );
+        let eh = e.handle.get().unwrap();
+        assert_eq!(eh.admit(10 * MIB, Kind::Tier2), Admission::Granted);
+        assert!(!eh.should_spill(), "its organization is at its cap");
+        eh.charge_forced(MIB, Kind::Tier2);
+        assert!(eh.should_spill(), "its organization is past its cap");
     }
 
     #[test]

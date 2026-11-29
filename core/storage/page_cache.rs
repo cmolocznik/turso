@@ -22,6 +22,9 @@ pub struct PoolCharge {
     /// The bytes one page is charged; the same figure is released. It follows the cache's page
     /// size whenever the private cache is empty (a new database learns its page size late).
     page_bytes: u64,
+    /// The pool refused the last page asked for, and none has been given back or granted since:
+    /// the cache is as large as the pool lets it be.
+    admit_refused: bool,
 }
 
 impl PoolCharge {
@@ -32,6 +35,7 @@ impl PoolCharge {
             cache,
             ledger,
             page_bytes,
+            admit_refused: false,
         }
     }
 
@@ -41,9 +45,13 @@ impl PoolCharge {
         match self.cache.pool_handle().admit(self.page_bytes, Kind::Tier2) {
             Admission::Granted | Admission::GrantedOverBudget => {
                 self.ledger.note_charged(self.page_bytes);
+                self.admit_refused = false;
                 true
             }
-            Admission::Refused(_) => false,
+            Admission::Refused(_) => {
+                self.admit_refused = true;
+                false
+            }
         }
     }
 
@@ -62,12 +70,22 @@ impl PoolCharge {
     fn release(&mut self, pages: usize) {
         self.ledger
             .release(self.page_bytes.saturating_mul(pages as u64));
+        if pages > 0 {
+            self.admit_refused = false;
+        }
     }
 
-    /// Whether this writer should give pages back now: its database or organization is at its
-    /// cap, or the pool is above its high-water mark and the writer holds more than the
-    /// minimum a writer keeps.
+    /// Whether this writer should give pages back now: the pool refused it room (its own
+    /// caches and every other database's shared pages above their floors had none to give), its
+    /// database or organization is past a cap, or the pool's private bytes are above their
+    /// high-water mark and the writer holds more than the minimum a writer keeps.
     fn should_spill(&self) -> bool {
+        self.admit_refused || self.pool_pressure()
+    }
+
+    /// The pool's own call for this writer to give pages back (see `DbHandle::should_spill`),
+    /// as against a refusal of one admission.
+    fn pool_pressure(&self) -> bool {
         self.cache.pool_handle().should_spill()
     }
 
@@ -282,15 +300,20 @@ impl PageCache {
         if self.map.is_empty() {
             self.charge.as_mut().expect("checked").follow_page_size();
         }
-        // The pool is above its high-water mark (or this database at its cap) but still
-        // admits: give a page back before taking one (an UPDATE-only workload never allocates,
-        // so nothing else would ever ask it to).
+        // The pool's private bytes are past their mark (or this database is past a cap): shed a
+        // page of its own before taking one, or, with nothing to shed, report `Full` so the pager
+        // spills (an UPDATE-only workload never allocates a page, so nothing else would ask).
+        // Shared pages never make this true: a warm pool does not make a writer spill.
         if !bypass_capacity
             && !self.map.is_empty()
-            && self.charge.as_ref().expect("checked").should_spill()
+            && self.charge.as_ref().expect("checked").pool_pressure()
         {
             self.evict_one()?;
         }
+        // Ask the pool: it makes room itself among shared pages (this database's above its
+        // readers' floor, its organization's idle databases', the pool's) before it refuses,
+        // so a writer in a warm pool borrows instead of spilling. Only a refusal makes the cache
+        // give back pages of its own.
         loop {
             if self.charge.as_mut().expect("checked").admit() {
                 return Ok(());
@@ -2225,6 +2248,24 @@ mod pool_charge_tests {
         }
     }
 
+    /// `rig` with `shared_pages` pages already in the Database's shared cache.
+    fn rig_with_shared(
+        budget_pages: u64,
+        high_water_pages: u64,
+        db_cap_pages: u64,
+        shared_pages: u32,
+    ) -> Rig {
+        let rig = rig(budget_pages, high_water_pages, db_cap_pages);
+        for page in 0..shared_pages {
+            rig.shared.insert(
+                page + 100,
+                crate::storage::shared_page_cache::Version::db_file(0),
+                vec![0u8; PAGE as usize].into_boxed_slice(),
+            );
+        }
+        rig
+    }
+
     fn page(id: usize) -> PageRef {
         let page = Arc::new(Page::new(id as i64));
         page.get_mut()
@@ -2288,7 +2329,7 @@ mod pool_charge_tests {
                     if next(40) == 0 {
                         let _ = cache.clear(true);
                     } else {
-                        let _ = cache.discard_uncommitted_pages(&RoaringBitmap::new(), 0);
+                        cache.discard_uncommitted_pages(&RoaringBitmap::new(), 0);
                     }
                 }
             }
@@ -2361,21 +2402,11 @@ mod pool_charge_tests {
     }
 
     #[test]
-    fn a_pool_above_its_high_water_mark_makes_a_writer_give_pages_back_before_it_takes_more() {
-        // High-water at 4 pages in a pool of 64: the pool still admits, but the writer
-        // sheds a clean page for each it takes once it is past the mark.
+    fn a_pool_with_private_bytes_above_its_high_water_mark_makes_a_writer_with_nothing_to_shed_spill(
+    ) {
+        // High-water at 4 PRIVATE pages in a pool of 64: clean pages are simply evicted when
+        // the pool refuses; a writer whose pages are all dirty is asked to spill, and not before.
         let rig = rig(64, 4, 64);
-        let mut cache = charged_cache(&rig);
-        for id in 2..40 {
-            cache.insert(key(id), page(id)).unwrap();
-        }
-        assert!(
-            cache.len() <= 5,
-            "{} pages past the high-water mark",
-            cache.len()
-        );
-        assert_books(&cache, "past the mark");
-        // With only dirty pages to shed it asks to spill, and not before.
         let mut cache = charged_cache(&rig);
         for id in 2..8 {
             let page = page(id);
@@ -2386,5 +2417,18 @@ mod pool_charge_tests {
         let mut clean = charged_cache(&rig);
         clean.insert(key(2), page(2)).unwrap();
         assert!(!clean.needs_spill(), "a clean page can simply go");
+        // Shared pages are not private bytes: a pool full of them is no reason to spill.
+        let rig = rig_with_shared(64, 4, 64, 60);
+        let mut dirty = charged_cache(&rig);
+        for id in 2..5 {
+            let page = page(id);
+            page.set_dirty();
+            dirty.insert(key(id), page).unwrap();
+        }
+        assert!(
+            !dirty.needs_spill(),
+            "warm shared pages made a writer spill"
+        );
+        assert_books(&dirty, "borrowed from the shared cache");
     }
 }

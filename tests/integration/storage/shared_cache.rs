@@ -752,6 +752,158 @@ fn a_cache_learns_the_page_size_a_new_database_chooses() {
     assert_balanced(&pool, db, vec![conn]);
 }
 
+/// A writer's private pages are the pool's while it writes and the pool's again at once: outside
+/// a write transaction the pool holds exactly the shared cache's bytes, after a commit, after a
+/// rollback, and while connections only read.
+#[test]
+fn a_writer_holds_pool_memory_only_while_it_writes() {
+    let db = database("tier2-lifecycle.db");
+    let pool = pool_for(&db, 8192, 8192);
+    let (w, r) = (connect(&db), connect(&db));
+    let mut model = fill(&w, 1..=300, 0, 300);
+    assert_eq!(read(&r), model);
+    let shared_bytes = |db: &Arc<Database>| db.shared_page_cache_stats().unwrap().bytes;
+    assert_eq!(
+        pool.pool.used(),
+        shared_bytes(&db),
+        "readers hold nothing private"
+    );
+
+    for rollback in [false, true] {
+        w.execute("BEGIN").unwrap();
+        w.execute("UPDATE t SET v = v + 1").unwrap();
+        assert!(
+            pool.pool.used() > shared_bytes(&db),
+            "a writer's private pages were not the pool's (rollback {rollback})"
+        );
+        if rollback {
+            w.execute("ROLLBACK").unwrap();
+        } else {
+            w.execute("COMMIT").unwrap();
+            for (_, (v, _)) in model.iter_mut() {
+                *v += 1;
+            }
+        }
+        assert_eq!(
+            pool.pool.used(),
+            shared_bytes(&db),
+            "the pool did not get a writer's pages back (rollback {rollback})"
+        );
+    }
+    // Rows now hold v = 1 with bodies of version 0: only the lengths and ids matter here.
+    let seen: Vec<_> = rows(&r, "SELECT id, v FROM t ORDER BY id");
+    assert_eq!(seen.len(), model.len());
+    assert!(seen.iter().all(|row| row[1].as_int() == Some(1)));
+    assert_eq!(pool.pool.used(), shared_bytes(&db));
+    assert_balanced(&pool, db, vec![w, r]);
+}
+
+/// A connection opened before the database had a pool is charged from its first transaction after
+/// it, for what it already held too.
+#[test]
+fn a_connection_opened_before_the_pool_is_charged_from_its_next_transaction() {
+    let db = database("tier2-late-attach.db");
+    let w = connect(&db);
+    let model = fill(&w, 1..=200, 0, 300);
+    let pool = pool_for(&db, 8192, 8192);
+    assert_eq!(pool.pool.used(), 0);
+    w.execute("BEGIN").unwrap();
+    w.execute("UPDATE t SET v = v + 1").unwrap();
+    assert!(
+        pool.pool.used() > 0,
+        "a connection opened before the pool was not charged"
+    );
+    w.execute("COMMIT").unwrap();
+    assert_eq!(
+        pool.pool.used(),
+        db.shared_page_cache_stats().unwrap().bytes
+    );
+    assert_eq!(
+        rows(&w, "SELECT count(*) FROM t")[0][0].as_int(),
+        Some(model.len() as i64)
+    );
+    assert_balanced(&pool, db, vec![w]);
+}
+
+/// A writer in a pool whose cap is a fraction of what its transaction touches stays near the cap
+/// (it gives pages back by spilling) instead of growing with the transaction.
+#[test]
+fn a_writer_under_a_small_cap_spills_and_stays_near_it() {
+    let db = database("tier2-small-cap.db");
+    let cap = 64;
+    let pool = pool_for(&db, 8192, cap);
+    let w = connect(&db);
+    let mut model = fill(&w, 1..=1500, 0, 1000);
+    let pager = w.get_pager();
+    let wal = pager.wal().unwrap();
+    let committed = wal.get_max_frame();
+    w.execute("BEGIN").unwrap();
+    w.execute("UPDATE t SET v = 1, body = replace(body, 'a', 'b')")
+        .unwrap();
+    assert!(
+        wal.get_max_frame() > committed,
+        "the transaction was to spill"
+    );
+    // Forced charges (a read must not fail) may pass the cap by the pages a statement holds.
+    assert!(
+        pool.pool.used() <= (cap + 40) * PAGE,
+        "a writer of a {cap}-page cap holds {} pages",
+        pool.pool.used() / PAGE
+    );
+    w.execute("COMMIT").unwrap();
+    for (_, (v, _)) in model.iter_mut() {
+        *v = 1;
+    }
+    assert_eq!(read(&w), model);
+    drop(pager);
+    assert_balanced(&pool, db, vec![w]);
+}
+
+/// A writer reads the pages a reader already brought into the shared cache from it, by copy.
+#[test]
+fn a_writer_copies_the_pages_the_shared_cache_holds() {
+    let db = database("tier2-copy.db");
+    let pool = pool_for(&db, 8192, 8192);
+    let (w, r) = (connect(&db), connect(&db));
+    let mut model = fill(&w, 1..=400, 0, 200);
+    w.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    assert_eq!(read(&r), model);
+    let before = db.shared_page_cache_stats().unwrap();
+    bump(&w, &mut model, 200..=200, 1, 1);
+    let after = db.shared_page_cache_stats().unwrap();
+    assert!(
+        after.hits >= before.hits + 2,
+        "a write of one row read no page from the shared cache: {before:?} -> {after:?}"
+    );
+    assert_eq!(read(&r), model);
+    assert_balanced(&pool, db, vec![w, r]);
+}
+
+/// The checkpoint writes what the shared cache holds of the frames it backfills (the writer's
+/// private cache is empty after every commit) as it is, without reading the WAL.
+#[test]
+fn a_checkpoint_takes_the_frames_the_shared_cache_holds() {
+    let db = database("tier2-checkpoint-fallback.db");
+    let pool = pool_for(&db, 8192, 8192);
+    let (w, r) = (connect(&db), connect(&db));
+    let mut model = fill(&w, 1..=400, 0, 200);
+    assert_eq!(read(&r), model);
+    bump(&w, &mut model, 1..=400, 3, 1);
+    // The commits donated their pages to the entries the reader holds; the checkpoint finds
+    // them there.
+    let before = db.shared_page_cache_stats().unwrap();
+    w.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let after = db.shared_page_cache_stats().unwrap();
+    assert!(
+        after.hits > before.hits,
+        "the checkpoint read every frame from the WAL: {before:?} -> {after:?}"
+    );
+    assert_eq!(read(&r), model);
+    assert_eq!(read(&w), model);
+    integrity_ok(&r);
+    assert_balanced(&pool, db, vec![w, r]);
+}
+
 /// A commit gives the pages readers already hold their new versions: the next read of the row
 /// it changed finds every page it needs in the cache (no miss), and sees the new row.
 #[test]

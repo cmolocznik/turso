@@ -1709,33 +1709,36 @@ struct SharedCacheRead<'a> {
     wal: &'a Arc<dyn Wal>,
     page_no: u32,
     wal_gen: u64,
+    /// `SharedCache::backfill_seq` when the read was set up (see `publish_file_page`).
+    backfill_seq: u64,
 }
 
 /// Publishes a page a reader just read to the database's shared cache, under the version the
-/// read was issued for, if what it came from is unchanged since: for a database-file version the
-/// file's epoch is still the one the read stamped (a checkpoint that failed after writing, a
-/// VACUUM or a truncation bumped it otherwise), for a frame the WAL is still the same
-/// generation. The bytes are copied: the reader keeps its own private page.
+/// read was issued for, if what it came from is unchanged since: a database-file page only if
+/// neither the file's epoch nor its backfill sequence moved (`SharedCache::publish_file_page`),
+/// a frame only if the WAL is still the same generation. The bytes are copied: the reader keeps
+/// its own private page.
 fn publish_to_shared_cache(
     shared: &SharedCache,
     wal: &Arc<dyn Wal>,
     page_no: u32,
     version: Version,
     wal_gen: u64,
+    backfill_seq: u64,
     page: &PageRef,
 ) {
     if !page.is_loaded() {
         return;
     }
-    let unchanged = match version.db_file_epoch() {
-        Some(epoch) => shared.db_file_epoch.load(Ordering::Acquire) == epoch,
-        None => wal.frame_index_generation() == Some(wal_gen),
-    };
-    if !unchanged {
-        return;
-    }
     let bytes: Box<[u8]> = page.get_contents().as_slice().into();
-    shared.cache.insert(page_no, version, bytes);
+    match version.db_file_epoch() {
+        Some(epoch) => shared.publish_file_page(page_no, epoch, backfill_seq, bytes),
+        None => {
+            if wal.frame_index_generation() == Some(wal_gen) {
+                shared.cache.insert(page_no, version, bytes);
+            }
+        }
+    }
 }
 
 pub struct SharedPagerState {
@@ -1768,6 +1771,15 @@ pub(crate) struct SharedCache {
     pub(crate) retired_wal_gen: AtomicU64,
     /// How many times a retirement scanned the cache (once per new generation).
     retirement_scans: AtomicU64,
+    /// Counts the checkpoints (and truncations) that began updating the cache for pages they
+    /// wrote to the file. A read of a database-file page remembers it when it is set up and
+    /// publishes only if it is unchanged (A-603).
+    backfill_seq: AtomicU64,
+    /// Held shared across a database-file page's publish (check and insert), and exclusively for
+    /// the instant `backfill_seq` or `db_file_epoch` moves: a publish that began before the move
+    /// finished before it (so the backfill's own updates remove what it published), and one that
+    /// begins after it is refused. Hits and publishes of WAL frames never take it.
+    file_publish: crate::sync::RwLock<()>,
 }
 
 impl SharedCache {
@@ -1777,6 +1789,52 @@ impl SharedCache {
             db_file_epoch: AtomicU64::new(0),
             retired_wal_gen: AtomicU64::new(0),
             retirement_scans: AtomicU64::new(0),
+            backfill_seq: AtomicU64::new(0),
+            file_publish: crate::sync::RwLock::new(()),
+        }
+    }
+
+    pub(crate) fn backfill_seq(&self) -> u64 {
+        self.backfill_seq.load(Ordering::Acquire)
+    }
+
+    /// Publishes a database-file page read under file epoch `epoch` when the backfill sequence
+    /// was `seq`, unless either has moved since: a read that started before a checkpoint wrote
+    /// the page may hold the file's old bytes, and must not put them back after the checkpoint
+    /// has replaced or dropped the cache's entry.
+    fn publish_file_page(&self, page_no: u32, epoch: u64, seq: u64, bytes: Box<[u8]>) {
+        let _publishing = self.file_publish.read();
+        if self.db_file_epoch.load(Ordering::Acquire) != epoch
+            || self.backfill_seq.load(Ordering::Acquire) != seq
+        {
+            return;
+        }
+        self.cache.insert(page_no, Version::db_file(epoch), bytes);
+    }
+
+    /// Moves the backfill sequence, with the publishes in flight finished and none begun.
+    fn begin_file_update(&self) {
+        let _exclusive = self.file_publish.write();
+        self.backfill_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// A checkpoint copied `pages` (page, the frame it took the page from) to the database file
+    /// and no reader can still be reading their old content from it: the cache's entry of each
+    /// frame becomes the file's entry too (the same immutable bytes), or the file's old entry is
+    /// dropped when the frame is not cached.
+    fn backfilled(&self, pages: &[(u64, u64)], wal_gen: u64) {
+        self.begin_file_update();
+        let file = Version::db_file(self.db_file_epoch.load(Ordering::Acquire));
+        for &(page, frame) in pages {
+            let Ok(page_no) = u32::try_from(page) else {
+                continue;
+            };
+            if !self
+                .cache
+                .alias(page_no, Version::frame(frame, wal_gen), file)
+            {
+                self.cache.remove(page_no, file);
+            }
         }
     }
 
@@ -1784,7 +1842,10 @@ impl SharedCache {
     /// without the cache being told (a checkpoint that failed after writing, a truncation, a
     /// VACUUM): from here on pages are found under a new file epoch, and the old ones are dropped.
     pub(crate) fn file_changed(&self) {
-        let epoch = self.db_file_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let epoch = {
+            let _exclusive = self.file_publish.write();
+            self.db_file_epoch.fetch_add(1, Ordering::AcqRel) + 1
+        };
         self.cache
             .remove_where(|_, version| version.db_file_epoch().is_some_and(|e| e < epoch));
     }
@@ -1792,6 +1853,7 @@ impl SharedCache {
     /// The database file was cut to `db_size_pages` pages: what the cache holds of the file past
     /// that is dropped (a later growth reuses those page numbers for new content).
     pub(crate) fn file_truncated(&self, db_size_pages: u64) {
+        self.begin_file_update();
         self.cache.remove_where(|page_no, version| {
             version.is_db_file() && u64::from(page_no) > db_size_pages
         });
@@ -1801,13 +1863,11 @@ impl SharedCache {
     /// generation first (a restart, a truncate, a recovery or an external restore bumps it; no
     /// reader of an older generation can exist then, and its keys are never looked up again, so
     /// this only returns their memory).
-    fn retire_wal_generations(&self, wal_gen: u64) {
-        let seen = self.retired_wal_gen.load(Ordering::Acquire);
-        if wal_gen > seen
-            && self
-                .retired_wal_gen
-                .compare_exchange(seen, wal_gen, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
+    pub(crate) fn retire_wal_generations(&self, wal_gen: u64) {
+        // `fetch_max`: threads that see generations 1 and 2 at once each scan for what is older
+        // than the one they saw, and none of the newer scans is lost to the older one.
+        if wal_gen > self.retired_wal_gen.load(Ordering::Acquire)
+            && self.retired_wal_gen.fetch_max(wal_gen, Ordering::AcqRel) < wal_gen
         {
             self.retirement_scans.fetch_add(1, Ordering::Relaxed);
             self.cache
@@ -3637,6 +3697,9 @@ impl Pager {
 
     /// Set the page size. Used internally when page size is determined.
     pub(crate) fn set_page_size(&self, size: PageSize) {
+        if let Some(shared) = self.shared.shared_cache() {
+            shared.cache.set_page_size(u64::from(size.get()));
+        }
         let current = self.shared.page_size.load(Ordering::SeqCst);
         turso_assert!(
             self.encryption_cipher() == CipherMode::None || current == 0 || current == size.get(),
@@ -4247,6 +4310,7 @@ impl Pager {
             wal,
             page_no,
             wal_gen,
+            backfill_seq: shared.backfill_seq(),
         })
     }
 
@@ -4270,7 +4334,7 @@ impl Pager {
         }
         let wal = read.wal.clone();
         let shared = read.shared.clone();
-        let (page_no, wal_gen) = (read.page_no, read.wal_gen);
+        let (page_no, wal_gen, backfill_seq) = (read.page_no, read.wal_gen, read.backfill_seq);
         // The page the read fills is made inside `read_page_no_cache`, after the group; the
         // group's callback finds it here (it runs after `build`, so after `set`).
         let filled: Arc<crate::sync::OnceLock<PageRef>> = Arc::new(crate::sync::OnceLock::new());
@@ -4278,7 +4342,15 @@ impl Pager {
         let mut group = CompletionGroup::new(move |result| {
             if result.is_ok() {
                 if let Some(page) = for_callback.get() {
-                    publish_to_shared_cache(&shared, &wal, page_no, version, wal_gen, page);
+                    publish_to_shared_cache(
+                        &shared,
+                        &wal,
+                        page_no,
+                        version,
+                        wal_gen,
+                        backfill_seq,
+                        page,
+                    );
                 }
             }
         });
@@ -5724,11 +5796,18 @@ impl Pager {
     pub fn cleanup_after_checkpoint_failure(&self) {
         self.reset_checkpoint_state();
         if let Some(wal) = self.wal.as_ref() {
-            if wal.abort_checkpoint() {
-                // Pages reached the database file that the shared cache was not told about.
+            // Pages may have reached the database file that the shared cache was not told about:
+            // tell it while the checkpoint's locks are still held.
+            if wal.take_untold_db_writes(&self.io) {
                 self.shared_cache_file_changed();
             }
+            wal.abort_checkpoint();
         }
+    }
+
+    /// Whether this database's readers use a shared page cache (`Database::use_cache_pool`).
+    pub fn has_shared_page_cache(&self) -> bool {
+        self.shared.shared_cache().is_some()
     }
 
     /// The database file may hold pages the shared page cache was not told about: it forgets
@@ -5752,6 +5831,8 @@ impl Pager {
         let Some(wal_gen) = wal.frame_index_generation() else {
             return;
         };
+        // A workload of writes alone must not keep dead generations' frames either.
+        shared.retire_wal_generations(wal_gen);
         for batch in prepared {
             let appended = batch.metadata.iter().map(|(page, frame, _)| (page, *frame));
             let rewritten = batch.overwritten.iter().map(|(page, frame)| (page, *frame));
@@ -5780,18 +5861,7 @@ impl Pager {
         let (Some(shared), Some(wal_gen)) = (self.shared.shared_cache(), wal_gen) else {
             return;
         };
-        let file = Version::db_file(shared.db_file_epoch.load(Ordering::Acquire));
-        for &(page, frame) in pages {
-            let Ok(page_no) = u32::try_from(page) else {
-                continue;
-            };
-            if !shared
-                .cache
-                .alias(page_no, Version::frame(frame, wal_gen), file)
-            {
-                shared.cache.remove(page_no, file);
-            }
-        }
+        shared.backfilled(pages, wal_gen);
     }
 
     fn next_post_sync_checkpoint_phase(&self, clear_page_cache: bool) -> CheckpointPhase {
@@ -5972,7 +6042,15 @@ impl Pager {
                         return_if_io!(self.with_header(|header| header.database_size)).get();
                     let page_size = self.get_page_size().unwrap_or_default();
                     let expected = db_size as u64 * page_size.get() as u64;
-                    let should_skip_db_truncate = match self.db_file.size() {
+                    let current_size = self.db_file.size();
+                    if current_size.is_err() {
+                        // The file's size is unknown here, so the tail may or may not be cut
+                        // by the platform: the cache must not keep pages past the new end.
+                        if let Some(shared) = self.shared.shared_cache() {
+                            shared.file_truncated(u64::from(db_size));
+                        }
+                    }
+                    let should_skip_db_truncate = match current_size {
                         Ok(current_size) => expected >= current_size,
                         Err(err) => {
                             // e.g. file.size() is not supported in web worker environment, so we should
@@ -7516,6 +7594,45 @@ mod tests {
         shared.retire_wal_generations(3);
         assert!(!held(2, 7));
         assert!(shared.cache.get(1, Version::db_file(0)).is_some());
+    }
+
+    #[test]
+    fn a_file_page_read_before_a_backfill_is_not_published_after_it() {
+        use super::Version;
+        let (shared, _pool) = shared_cache_with(&[]);
+        let bytes = || vec![7u8; 4096].into_boxed_slice();
+        let before = shared.backfill_seq();
+        // A checkpoint copies page 2 to the file after the read was set up, and the cache never
+        // held the frame: the read's old bytes of the file must not come back.
+        shared.backfilled(&[(2, 9)], 0);
+        shared.publish_file_page(2, 0, before, bytes());
+        assert!(shared.cache.get(2, Version::db_file(0)).is_none());
+        // A read set up after the backfill publishes.
+        shared.publish_file_page(2, 0, shared.backfill_seq(), bytes());
+        assert!(shared.cache.get(2, Version::db_file(0)).is_some());
+    }
+
+    #[test]
+    fn a_file_page_read_before_a_change_of_the_file_is_not_published_after_it() {
+        use super::Version;
+        let (shared, _pool) = shared_cache_with(&[]);
+        let seq = shared.backfill_seq();
+        shared.file_changed();
+        shared.publish_file_page(2, 0, seq, vec![7u8; 4096].into_boxed_slice());
+        assert!(shared.cache.get(2, Version::db_file(0)).is_none());
+        // Nor under the new epoch, by a read that started before the change moved it.
+        shared.publish_file_page(2, 1, seq, vec![7u8; 4096].into_boxed_slice());
+        assert!(shared.cache.get(2, Version::db_file(1)).is_some());
+    }
+
+    #[test]
+    fn a_file_page_read_before_a_truncation_is_not_published_after_it() {
+        use super::Version;
+        let (shared, _pool) = shared_cache_with(&[]);
+        let seq = shared.backfill_seq();
+        shared.file_truncated(10);
+        shared.publish_file_page(3, 0, seq, vec![7u8; 4096].into_boxed_slice());
+        assert!(shared.cache.get(3, Version::db_file(0)).is_none());
     }
 
     #[test]

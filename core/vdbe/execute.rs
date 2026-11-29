@@ -19647,6 +19647,15 @@ fn op_journal_mode_inner(
                     ).into());
                 }
                 if matches!(new_mode, journal_mode::JournalMode::Mvcc)
+                    && pager.has_shared_page_cache()
+                {
+                    return Err(LimboError::InvalidArgument(
+                        "journal_mode=mvcc is not supported with a shared page cache (use_cache_pool): the cache serves WAL reads"
+                            .to_string(),
+                    )
+                    .into());
+                }
+                if matches!(new_mode, journal_mode::JournalMode::Mvcc)
                     && pager.has_external_page_codec()
                 {
                     return Err(LimboError::InvalidArgument(
@@ -19772,6 +19781,9 @@ fn op_journal_mode_inner(
 
                 // Clear page cache
                 pager.clear_page_cache(true);
+                // Page 1 was written to the file directly: what the shared cache holds of it
+                // is the file's old page.
+                pager.shared_cache_file_changed();
 
                 // Setup new mode
                 if matches!(new_mode, journal_mode::JournalMode::Mvcc) {

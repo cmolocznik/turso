@@ -200,6 +200,8 @@ pub struct CacheStats {
     pub pinned_skipped: u64,
     pub bytes: u64,
     pub entries: u64,
+    /// The page size the cache frees in units of (the Database's).
+    pub page_size: u64,
 }
 
 struct Slot {
@@ -369,7 +371,9 @@ pub struct SharedPageCache {
     shards: Box<[Shard]>,
     mask: usize,
     handle: OnceLock<DbHandle>,
-    page_size: u64,
+    /// The page size the Database uses (one page's bytes: the unit a sweep frees in). It is
+    /// learned when the Database's page size is, if the cache was opened before.
+    page_size: AtomicU64,
     wipe: bool,
     /// Rotates the shard an eviction starts at, so no shard is always the one that gives.
     cursor: AtomicU64,
@@ -401,7 +405,7 @@ impl SharedPageCache {
                 .collect(),
             mask: count - 1,
             handle: OnceLock::new(),
-            page_size: page_size as u64,
+            page_size: AtomicU64::new(page_size as u64),
             wipe,
             cursor: AtomicU64::new(0),
             hits: AtomicU64::new(0),
@@ -419,6 +423,16 @@ impl SharedPageCache {
         handle.set_evictable(u64::MAX);
         assert!(cache.handle.set(handle).is_ok());
         Ok(cache)
+    }
+
+    fn page_size(&self) -> u64 {
+        self.page_size.load(Ordering::Relaxed)
+    }
+
+    /// The Database's page size became known or changed (a new database takes its size from its
+    /// first page): sweeps free in units of it from now on.
+    pub fn set_page_size(&self, bytes: u64) {
+        self.page_size.store(bytes, Ordering::Relaxed);
     }
 
     fn handle(&self) -> &DbHandle {
@@ -698,6 +712,7 @@ impl SharedPageCache {
             pinned_skipped: self.pinned_skipped.load(Ordering::Relaxed),
             bytes,
             entries,
+            page_size: self.page_size(),
         }
     }
 
@@ -776,7 +791,7 @@ impl SharedPageCache {
             let mut progress = false;
             let slots = guard.slots.len();
             for _ in 0..slots {
-                if freed >= want || limit - freed < self.page_size {
+                if freed >= want || limit - freed < self.page_size() {
                     break 'revolutions;
                 }
                 let at = guard.hand % slots;
@@ -844,11 +859,11 @@ impl PoolMember for SharedPageCache {
         let start = self.cursor.fetch_add(1, Ordering::Relaxed) as usize;
         let mut freed = 0;
         // Nothing smaller than a page can be freed: stop when the limit has no room for one.
-        let room = |freed: u64| limit - freed >= self.page_size;
+        let room = |freed: u64| limit - freed >= self.page_size();
         // Cold pages first, from every shard: an even share from each, then whatever is still
         // needed from whichever has more. Only then, if the cold ones were not enough, a
         // cooling sweep (GClock) that takes colder-than-hot pages and lowers the rest.
-        let quota = want.div_ceil(shards as u64).max(self.page_size);
+        let quota = want.div_ceil(shards as u64).max(self.page_size());
         for pass in 0..2 {
             for i in 0..shards {
                 if freed >= want || !room(freed) {
@@ -1456,6 +1471,23 @@ mod tests {
         let freed = cache.evict_bytes(40 * PAGE as u64, limit);
         assert_eq!(freed, 2 * PAGE as u64);
         assert_eq!(pool.used(), 30 * PAGE as u64);
+    }
+
+    #[test]
+    fn a_cache_opened_before_its_page_size_is_known_frees_in_the_size_it_learns() {
+        // Opened for 4 KiB pages (the default of a database with no page yet); the database
+        // then takes 512-byte pages: a limit of 600 bytes holds one of them, and a sweep that
+        // still thought a page was 4 KiB would stop before freeing it.
+        let (pool, _org, cache) = solo(MIB);
+        cache.set_page_size(512);
+        let v = Version::frame(1, 1);
+        for page in 0..8u32 {
+            cache.insert(page, v, vec![page as u8; 512].into_boxed_slice());
+        }
+        assert_eq!(cache.stats().page_size, 512);
+        let freed = cache.evict_bytes(4096, 600);
+        assert_eq!(freed, 512);
+        assert_eq!(pool.used(), 7 * 512);
     }
 
     #[test]

@@ -606,7 +606,12 @@ fn an_external_restore_leaves_no_page_of_the_old_file_in_the_cache() {
         .expect("a row's body is in the file");
     bytes[at] = b'z';
     std::fs::write(&path, &bytes).unwrap();
+    let retired_before = db.shared_page_cache_retired_generation().unwrap();
     db.reload_wal_after_external_restore().unwrap();
+    assert!(
+        db.shared_page_cache_retired_generation().unwrap() > retired_before,
+        "the restored WAL's new generation did not retire the old one's frames"
+    );
     // One row's body now starts with 'z' (cells fill a page from its end, so not the first row).
     let changed = rows(&r, "SELECT count(*) FROM t WHERE substr(body, 1, 1) = 'z'");
     assert_eq!(
@@ -615,6 +620,122 @@ fn an_external_restore_leaves_no_page_of_the_old_file_in_the_cache() {
         "a page of the old file was served"
     );
     assert_balanced(&pool, db, vec![w, r]);
+}
+
+/// A workload of writes alone (no reader to notice the WAL restarted) still drops the frames of
+/// the dead generation: the commit that follows the restart retires them.
+#[test]
+fn a_commit_after_a_wal_restart_retires_the_dead_generation_without_a_reader() {
+    let db = database("retire-by-commit.db");
+    let pool = pool_for(&db, 8192, 8192);
+    let (w, r) = (connect(&db), connect(&db));
+    let mut model = fill(&w, 1..=100, 0, 100);
+    assert_eq!(read(&r), model);
+    w.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    assert_eq!(
+        db.shared_page_cache_retired_generation(),
+        Some(0),
+        "nothing has seen the new generation yet"
+    );
+    bump(&w, &mut model, 1..=1, 1, 1);
+    assert!(
+        db.shared_page_cache_retired_generation().unwrap() > 0,
+        "the commit left the dead generation's frames in the cache"
+    );
+    assert_eq!(read(&r), model);
+    assert_balanced(&pool, db, vec![w, r]);
+}
+
+/// MVCC mode is refused for a database with a shared page cache, at the pragma as at
+/// `use_cache_pool`: the cache serves WAL reads only.
+#[test]
+fn a_database_with_a_shared_cache_refuses_mvcc_and_a_second_cache() {
+    let db = database("refuse-mvcc.db");
+    let pool = pool_for(&db, 8192, 8192);
+    let w = connect(&db);
+    let refused = w.execute("PRAGMA journal_mode = 'mvcc'");
+    assert!(
+        matches!(&refused, Err(turso_core::LimboError::InvalidArgument(message)) if message.contains("shared page cache")),
+        "{refused:?}"
+    );
+    // Still in WAL mode, still correct.
+    let mode = rows(&w, "PRAGMA journal_mode");
+    assert_eq!(mode[0][0].to_string(), "wal");
+    let model = fill(&w, 1..=10, 0, 50);
+    assert_eq!(read(&w), model);
+    // A second cache is refused, and takes nothing from the pool.
+    let used = pool.pool.used();
+    let again = turso_core::storage::cache_pool::OrgConfig {
+        floor: 0,
+        cap: 8192 * PAGE,
+        weight: 1,
+    };
+    let org = pool.pool.register_org(again).unwrap();
+    let second = db.use_cache_pool(
+        &org,
+        DbConfig {
+            floor: 0,
+            cap: 8192 * PAGE,
+            readers_floor: 0,
+        },
+    );
+    assert!(second.is_err());
+    assert_eq!(pool.pool.used(), used);
+    drop(org);
+    assert_balanced(&pool, db, vec![w]);
+}
+
+/// A database whose WAL other processes change is refused: its frames are not all ours.
+#[test]
+fn a_database_with_a_multiprocess_wal_refuses_a_shared_cache() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("multiprocess.db");
+    let io: Arc<dyn IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+    let db = database_with(
+        io,
+        path.to_str().unwrap(),
+        DatabaseOpts::new().with_multiprocess_wal(true),
+    );
+    let pool = CachePool::new(PoolConfig {
+        budget: 64 * PAGE,
+        spill_high_water: 64 * PAGE,
+        idle_epochs: 8,
+        writer_min_bytes: 0,
+    });
+    let org = pool
+        .register_org(OrgConfig {
+            floor: 0,
+            cap: 64 * PAGE,
+            weight: 1,
+        })
+        .unwrap();
+    let refused = db.use_cache_pool(
+        &org,
+        DbConfig {
+            floor: 0,
+            cap: 64 * PAGE,
+            readers_floor: 0,
+        },
+    );
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(pool.used(), 0);
+}
+
+/// A cache opened before the database has a page size takes the size the database chooses.
+#[test]
+fn a_cache_learns_the_page_size_a_new_database_chooses() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = Database::open_file(io, "late-page-size.db", Arc::new(SqliteDialect)).unwrap();
+    let pool = pool_for(&db, 8192, 8192);
+    let conn = connect(&db);
+    assert_eq!(db.shared_page_cache_stats().unwrap().page_size, 4096);
+    conn.execute("PRAGMA page_size = 16384").unwrap();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER NOT NULL, body TEXT NOT NULL)")
+        .unwrap();
+    let model = fill(&conn, 1..=50, 0, 500);
+    assert_eq!(read(&conn), model);
+    assert_eq!(db.shared_page_cache_stats().unwrap().page_size, 16384);
+    assert_balanced(&pool, db, vec![conn]);
 }
 
 /// A commit gives the pages readers already hold their new versions: the next read of the row

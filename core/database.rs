@@ -2948,6 +2948,9 @@ impl Database {
         // and what the cache holds of the database file is of the old one.
         if let Some(shared) = self.pager_state.shared_cache() {
             shared.file_changed();
+            // The restored WAL is a new generation: what the old one's frames left is dead.
+            let generation = self.shared_wal.read().runtime.frame_index.wal_generation();
+            shared.retire_wal_generations(generation);
         }
         drop(new_shared_wal);
         self.mv_store.store(new_mv_store.clone());
@@ -4464,9 +4467,21 @@ impl Database {
         org: &crate::storage::cache_pool::OrgHandle,
         config: crate::storage::cache_pool::DbConfig,
     ) -> Result<()> {
+        if self.pager_state.shared_cache().is_some() {
+            // Before anything is reserved in the pool.
+            return Err(LimboError::InvalidArgument(
+                "this database has a shared page cache already".to_string(),
+            ));
+        }
         if self.mvcc_enabled() {
             return Err(LimboError::InvalidArgument(
                 "the shared page cache serves WAL reads, and this database is in MVCC mode"
+                    .to_string(),
+            ));
+        }
+        if self.experimental_multiprocess_wal_enabled() {
+            return Err(LimboError::InvalidArgument(
+                "the shared page cache serves a WAL this process alone changes, and this database's WAL is shared with other processes"
                     .to_string(),
             ));
         }

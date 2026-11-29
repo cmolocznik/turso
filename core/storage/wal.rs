@@ -975,10 +975,15 @@ pub trait Wal: Debug + Send + Sync {
     /// reader pinned at the boundary). Used as the passive-checkpoint version-store GC floor.
     fn backfill_frame(&self) -> u64;
     fn rollback(&self, rollback_to: Option<RollbackTo>);
-    /// Gives up the checkpoint in progress. Returns whether it may have written pages to the
-    /// database file that the shared page cache was not told about (see
-    /// `Pager::shared_cache_backfilled`).
-    fn abort_checkpoint(&self) -> bool;
+    /// Gives up the checkpoint in progress and releases its locks. A caller with a shared page
+    /// cache first asks `take_untold_db_writes`: the cache must be told before the locks go.
+    fn abort_checkpoint(&self);
+
+    /// Whether the checkpoint in progress may have written pages to the database file that the
+    /// shared page cache was not told about (see `Pager::shared_cache_backfilled`); clears the
+    /// answer. Writes still in flight are waited for first: they land in the file whether or not
+    /// the checkpoint went on, and the cache must be told after they have.
+    fn take_untold_db_writes(&self, io: &Arc<dyn IO>) -> bool;
     fn get_last_checksum(&self) -> (u32, u32);
 
     /// Return unique set of pages changed **after** frame_watermark position and until current WAL session max_frame_no
@@ -5319,11 +5324,27 @@ impl Wal for WalFile {
         }
     }
 
-    fn abort_checkpoint(&self) -> bool {
+    fn abort_checkpoint(&self) {
         let _ = self.checkpoint_guard.write().take();
-        let untold = self.ongoing_checkpoint.read().db_pages_untold;
         self.reset_internal_states();
-        untold
+    }
+
+    fn take_untold_db_writes(&self, io: &Arc<dyn IO>) -> bool {
+        let batches: Vec<_> = self
+            .ongoing_checkpoint
+            .read()
+            .inflight_writes
+            .iter()
+            .map(|write| write.done.clone())
+            .collect();
+        for done in batches {
+            while !done.load(Ordering::Acquire) {
+                if io.step().is_err() {
+                    break;
+                }
+            }
+        }
+        std::mem::take(&mut self.ongoing_checkpoint.write().db_pages_untold)
     }
 
     fn try_begin_vacuum_checkpoint_lock(&self) -> Result<()> {
@@ -5931,15 +5952,13 @@ impl WalFile {
     /// holds of the file.
     fn checkpoint_failed(&self, pager: &Pager, error: &impl std::fmt::Display) {
         tracing::debug!("WAL checkpoint failed: {error}");
-        let _ = self.checkpoint_guard.write().take();
-        let untold = {
-            let mut oc = self.ongoing_checkpoint.write();
-            oc.state = CheckpointState::Start;
-            std::mem::take(&mut oc.db_pages_untold)
-        };
-        if untold {
+        // The cache is told while the checkpoint still holds read mark 0 and its lock, and after
+        // the writes still in flight have landed: nobody reads or checkpoints the file between.
+        if self.take_untold_db_writes(&pager.io) {
             pager.shared_cache_file_changed();
         }
+        let _ = self.checkpoint_guard.write().take();
+        self.ongoing_checkpoint.write().state = CheckpointState::Start;
     }
 
     fn reset_internal_states(&self) {

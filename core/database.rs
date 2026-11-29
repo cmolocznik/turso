@@ -4477,16 +4477,20 @@ impl Database {
         .map_err(|error| {
             LimboError::InvalidArgument(format!("the cache pool refused this database: {error:?}"))
         })?;
-        let shared = Arc::new(pager::SharedCache {
-            cache,
-            db_file_epoch: std::sync::atomic::AtomicU64::new(0),
-        });
+        let shared = Arc::new(pager::SharedCache::new(cache));
         if !self.pager_state.install_shared_cache(shared) {
             return Err(LimboError::InvalidArgument(
                 "this database has a shared page cache already".to_string(),
             ));
         }
         Ok(())
+    }
+
+    /// The counters of this database's shared page cache (`use_cache_pool`), if it has one.
+    pub fn shared_page_cache_stats(&self) -> Option<crate::storage::shared_page_cache::CacheStats> {
+        self.pager_state
+            .shared_cache()
+            .map(|shared| shared.cache.stats())
     }
 
     /// Installs `replicator` to receive each committed transaction's

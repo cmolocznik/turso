@@ -975,7 +975,10 @@ pub trait Wal: Debug + Send + Sync {
     /// reader pinned at the boundary). Used as the passive-checkpoint version-store GC floor.
     fn backfill_frame(&self) -> u64;
     fn rollback(&self, rollback_to: Option<RollbackTo>);
-    fn abort_checkpoint(&self);
+    /// Gives up the checkpoint in progress. Returns whether it may have written pages to the
+    /// database file that the shared page cache was not told about (see
+    /// `Pager::shared_cache_backfilled`).
+    fn abort_checkpoint(&self) -> bool;
     fn get_last_checksum(&self) -> (u32, u32);
 
     /// Return unique set of pages changed **after** frame_watermark position and until current WAL session max_frame_no
@@ -2919,6 +2922,10 @@ struct OngoingCheckpoint {
     inflight_writes: Vec<InflightWriteBatch>,
     /// List of all page_id + frame_id combinations to be backfilled
     pages_to_checkpoint: Vec<(u64, u64)>,
+    /// Whether a write to the database file was submitted that the shared page cache was not
+    /// told about yet: set with the first write, cleared once `DetermineResult` has updated the
+    /// cache for every backfilled page.
+    db_pages_untold: bool,
 }
 
 struct InflightWriteBatch {
@@ -2935,6 +2942,7 @@ impl OngoingCheckpoint {
         self.pending_writes.clear();
         self.inflight_reads.clear();
         self.inflight_writes.clear();
+        self.db_pages_untold = false;
         self.state = CheckpointState::Start;
     }
 
@@ -5323,9 +5331,11 @@ impl Wal for WalFile {
         }
     }
 
-    fn abort_checkpoint(&self) {
+    fn abort_checkpoint(&self) -> bool {
         let _ = self.checkpoint_guard.write().take();
+        let untold = self.ongoing_checkpoint.read().db_pages_untold;
         self.reset_internal_states();
+        untold
     }
 
     fn try_begin_vacuum_checkpoint_lock(&self) -> Result<()> {
@@ -5854,6 +5864,7 @@ impl WalFile {
                 max_frame: 0,
                 current_page: 0,
                 pages_to_checkpoint: Vec::new(),
+                db_pages_untold: false,
                 inflight_reads: Vec::with_capacity(MAX_INFLIGHT_READS),
             }),
             buffer_pool,
@@ -6182,6 +6193,7 @@ impl WalFile {
                                 &mut group,
                             )?;
                             ongoing_chkpt.inflight_writes.push(new_write);
+                            ongoing_chkpt.db_pages_untold = true;
                         }
                     }
                     if nr_completions > 0 {
@@ -6207,6 +6219,17 @@ impl WalFile {
                     );
                     let wal_max_frame = self.load_coordination_snapshot().max_frame;
                     let wal_total_backfilled = ongoing_chkpt.max_frame;
+                    // Every page copied to the database file is now what the file holds, and no
+                    // reader can still be reading its old content from the file (the checkpoint
+                    // holds read mark 0 and copies only frames every reader's mark covers): tell
+                    // the shared page cache here, once, before anything can end the checkpoint
+                    // (an error, `Busy`, a restart of the log, a missing `PublishBackfill` under
+                    // `SyncMode::Off`).
+                    pager.shared_cache_backfilled(
+                        &ongoing_chkpt.pages_to_checkpoint,
+                        self.coordination.frame_index_generation(),
+                    );
+                    ongoing_chkpt.db_pages_untold = false;
                     // Record two num pages fields to return as checkpoint result to caller.
                     // Ref: pnLog, pnCkpt on https://www.sqlite.org/c3ref/wal_checkpoint_v2.html
 

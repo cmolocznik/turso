@@ -476,5 +476,20 @@ mod read_changes_tests {
             reads > 50,
             "mvcc {mvcc}, seed {seed}: only {reads} reads were checked"
         );
+        if let Some(pages) = shared_pages {
+            // The workload went through the shared cache: a test that passed with the cache
+            // idle would prove nothing.
+            let stats = db.shared_page_cache_stats().expect("a cache pool was given");
+            assert!(
+                stats.inserts > 0 && stats.hits > 0,
+                "seed {seed}, pool of {pages} pages: the shared cache was not used: {stats:?}"
+            );
+            if pages >= 8192 {
+                assert!(
+                    stats.aliases > 0,
+                    "seed {seed}: no checkpoint reached the shared cache: {stats:?}"
+                );
+            }
+        }
     }
 }

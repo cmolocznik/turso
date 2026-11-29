@@ -1764,6 +1764,44 @@ pub(crate) struct SharedCache {
     /// a page of the old contents in the cache without the checkpoint's own update having reached
     /// it (a checkpoint that failed after writing, a VACUUM, a truncation).
     pub(crate) db_file_epoch: AtomicU64,
+    /// The newest WAL generation whose older frame versions were retired from the cache.
+    pub(crate) retired_wal_gen: AtomicU64,
+}
+
+impl SharedCache {
+    pub(crate) fn new(cache: Arc<SharedPageCache>) -> Self {
+        Self {
+            cache,
+            db_file_epoch: AtomicU64::new(0),
+            retired_wal_gen: AtomicU64::new(0),
+        }
+    }
+
+    /// A write to the database file may have left a page of its old contents in the cache
+    /// without the cache being told (a checkpoint that failed after writing, a truncation, a
+    /// VACUUM): from here on pages are found under a new file epoch, and the old ones are dropped.
+    pub(crate) fn file_changed(&self) {
+        let epoch = self.db_file_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.cache
+            .remove_where(|_, version| version.db_file_epoch().is_some_and(|e| e < epoch));
+    }
+
+    /// Drops the frame versions of WAL generations before `wal_gen` once, whoever sees the new
+    /// generation first (a restart, a truncate, a recovery or an external restore bumps it; no
+    /// reader of an older generation can exist then, and its keys are never looked up again, so
+    /// this only returns their memory).
+    fn retire_wal_generations(&self, wal_gen: u64) {
+        let seen = self.retired_wal_gen.load(Ordering::Acquire);
+        if wal_gen > seen
+            && self
+                .retired_wal_gen
+                .compare_exchange(seen, wal_gen, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.cache
+                .remove_where(|_, version| version.wal_generation().is_some_and(|g| g < wal_gen));
+        }
+    }
 }
 
 /// What a freed page keeps. The bytes a delete frees inside a page are zeroed whatever this says.
@@ -4191,6 +4229,7 @@ impl Pager {
         }
         let page_no = u32::try_from(page_idx).ok().filter(|page| *page != 0)?;
         let wal_gen = wal.frame_index_generation()?;
+        shared.retire_wal_generations(wal_gen);
         Some(SharedCacheRead {
             shared,
             wal,
@@ -5670,7 +5709,36 @@ impl Pager {
     pub fn cleanup_after_checkpoint_failure(&self) {
         self.reset_checkpoint_state();
         if let Some(wal) = self.wal.as_ref() {
-            wal.abort_checkpoint();
+            if wal.abort_checkpoint() {
+                // Pages reached the database file that the shared cache was not told about.
+                if let Some(shared) = self.shared.shared_cache() {
+                    shared.file_changed();
+                }
+            }
+        }
+    }
+
+    /// A checkpoint has copied `pages` (page number, the frame it took the page from) to the
+    /// database file and no reader can still be reading their old content from it. For each page
+    /// the shared cache's entry of that frame becomes the database file's entry too (the same
+    /// immutable bytes), or, when the frame is not cached, the database file's old entry is
+    /// dropped. Called once from the WAL's checkpoint before it can end for any reason
+    /// (`Wal::checkpoint`'s `DetermineResult`).
+    pub(crate) fn shared_cache_backfilled(&self, pages: &[(u64, u64)], wal_gen: Option<u64>) {
+        let (Some(shared), Some(wal_gen)) = (self.shared.shared_cache(), wal_gen) else {
+            return;
+        };
+        let file = Version::db_file(shared.db_file_epoch.load(Ordering::Acquire));
+        for &(page, frame) in pages {
+            let Ok(page_no) = u32::try_from(page) else {
+                continue;
+            };
+            if !shared
+                .cache
+                .alias(page_no, Version::frame(frame, wal_gen), file)
+            {
+                shared.cache.remove(page_no, file);
+            }
         }
     }
 
@@ -5884,6 +5952,10 @@ impl Pager {
                             );
                         }),
                     )?;
+                    // Pages past the new end are gone from the file.
+                    if let Some(shared) = self.shared.shared_cache() {
+                        shared.file_changed();
+                    }
                     self.checkpoint_state
                         .write()
                         .result

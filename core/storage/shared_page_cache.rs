@@ -74,6 +74,11 @@ impl Version {
     pub fn db_file_epoch(&self) -> Option<u64> {
         self.is_db_file().then_some(self.epoch)
     }
+
+    /// The WAL generation of a frame version, `None` for the database file.
+    pub fn wal_generation(&self) -> Option<u64> {
+        (!self.is_db_file()).then_some(self.epoch)
+    }
 }
 
 /// A committed page, immutable once built: its bytes (shared with every `Page` made over them),
@@ -187,6 +192,8 @@ pub struct CacheStats {
     pub hits: u64,
     pub misses: u64,
     pub inserts: u64,
+    /// Entries a checkpoint made reachable as the database file's page as well.
+    pub aliases: u64,
     pub evictions: u64,
     pub pinned_skipped: u64,
     pub bytes: u64,
@@ -367,6 +374,7 @@ pub struct SharedPageCache {
     hits: AtomicU64,
     misses: AtomicU64,
     inserts: AtomicU64,
+    aliases: AtomicU64,
     evictions: AtomicU64,
     pinned_skipped: AtomicU64,
 }
@@ -396,6 +404,7 @@ impl SharedPageCache {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             inserts: AtomicU64::new(0),
+            aliases: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
             pinned_skipped: AtomicU64::new(0),
         });
@@ -600,6 +609,7 @@ impl SharedPageCache {
         };
         if from_id_has(&guard, from_id, to) {
             finish(guard);
+            self.aliases.fetch_add(1, Ordering::Relaxed);
             return true;
         }
         let has_room = guard.slots[from_id as usize]
@@ -622,6 +632,7 @@ impl SharedPageCache {
         guard.attach(page_no, to, from_id);
         finish(guard);
         self.give_back(freed);
+        self.aliases.fetch_add(1, Ordering::Relaxed);
         true
     }
 
@@ -676,6 +687,7 @@ impl SharedPageCache {
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
             inserts: self.inserts.load(Ordering::Relaxed),
+            aliases: self.aliases.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),
             pinned_skipped: self.pinned_skipped.load(Ordering::Relaxed),
             bytes,

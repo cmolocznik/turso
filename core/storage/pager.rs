@@ -2108,6 +2108,10 @@ pub struct Pager {
     /// Whether this pager holds an ephemeral table or index, whose file no
     /// other pager reads.
     ephemeral: AtomicBool,
+    /// Whether this connection's private page cache is charged to the database's cache pool
+    /// (attached at the first transaction after the database was given one).
+    #[cfg(feature = "shared_cache")]
+    pool_charge_attached: AtomicBool,
     shared: Arc<SharedPagerState>,
     /// Sync type for durability. FullFsync uses F_FULLFSYNC on macOS (PRAGMA fullfsync).
     /// Only stored on Apple platforms; on others, always returns Fsync.
@@ -2286,6 +2290,13 @@ enum FreePageState {
 
 /// State machine for async cache spilling.
 /// Tracks progress of writing dirty pages to WAL or disk.
+/// The bytes of a spill's frame buffers as the cache pool counts them while the write is in
+/// flight (nothing without a pool).
+#[cfg(feature = "shared_cache")]
+type SpillBytes = Option<Arc<crate::storage::cache_pool::SpillReservation>>;
+#[cfg(not(feature = "shared_cache"))]
+type SpillBytes = Option<()>;
+
 #[derive(Debug, Default, Clone)]
 enum SpillState {
     #[default]
@@ -2310,6 +2321,9 @@ enum SpillState {
         pages: Vec<PinGuard>,
         /// Completions to wait for
         completions: Vec<Completion>,
+        /// The pool's count of the frames' buffers, held until the write has completed (and
+        /// returned when the state is reset).
+        _reserved: SpillBytes,
     },
     /// Writing ephemeral tables pages directly to disk
     WritingToDisk {
@@ -2420,6 +2434,8 @@ impl Pager {
             encryption_verified: AtomicBool::new(false),
             enable_encryption: AtomicBool::new(false),
             ephemeral: AtomicBool::new(false),
+            #[cfg(feature = "shared_cache")]
+            pool_charge_attached: AtomicBool::new(false),
             shared,
             #[cfg(target_vendor = "apple")]
             sync_type: AtomicFileSyncType::new(FileSyncType::Fsync),
@@ -3796,6 +3812,7 @@ impl Pager {
         let Some(wal) = self.wal.as_ref() else {
             return Ok(());
         };
+        self.attach_pool_charge();
         let changes = wal.begin_read_tx()?;
         self.forget_changes(changes);
         Ok(())
@@ -3872,6 +3889,7 @@ impl Pager {
         let Some(wal) = self.wal.as_ref() else {
             return Ok(IOResult::Done(()));
         };
+        self.attach_pool_charge();
         wal.begin_write_tx(allowed_auto_actions)?;
         if self.shared.shared_cache().is_some() {
             // A deferred read-to-write upgrade: a cursor of this connection may hold pages of the
@@ -3979,8 +3997,10 @@ impl Pager {
                         Ok(IOResult::Done(_)) => complete_commit(),
                         Err(err) => {
                             tracing::debug!("auto-checkpoint failed: {err}");
-                            complete_commit();
+                            // First, so the checkpoint's writes in flight are drained or aborted
+                            // before the commit's end empties the private cache.
                             self.cleanup_after_auto_checkpoint_failure();
+                            complete_commit();
                         }
                     }
                     self.clear_savepoints()?;
@@ -4055,6 +4075,7 @@ impl Pager {
             self.rollback(schema_did_change, connection, is_write);
         }
         wal.end_read_tx();
+        self.clear_private_cache_outside_a_write();
     }
 
     pub(crate) fn cleanup_read_tx(&self) {
@@ -4065,6 +4086,7 @@ impl Pager {
         if wal.holds_read_lock() {
             wal.end_read_tx();
         }
+        self.clear_private_cache_outside_a_write();
     }
 
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
@@ -4073,6 +4095,9 @@ impl Pager {
             return;
         };
         wal.end_read_tx();
+        // A connection that only reads holds nothing private (page 1 from its pre-transaction
+        // header read, a page the pool refused): the pool has it back.
+        self.clear_private_cache_outside_a_write();
     }
 
     /// End just the write transaction on the WAL, without affecting the read lock.
@@ -4130,6 +4155,7 @@ impl Pager {
         self.reset_internal_states();
         self.set_schema_cookie(None);
         wal.end_write_tx();
+        self.clear_private_cache_outside_a_write();
     }
 
     /// Reads a page from disk (either WAL or DB file) bypassing page-cache
@@ -4947,7 +4973,9 @@ impl Pager {
                     // WAL is now initialized; append the spill frames.
                     return self.spill_append_frames_to_wal(pages);
                 }
-                SpillState::WritingToWal { pages, completions } => {
+                SpillState::WritingToWal {
+                    pages, completions, ..
+                } => {
                     for c in &completions {
                         if !c.succeeded() {
                             io_yield_one!(c.clone());
@@ -5031,6 +5059,8 @@ impl Pager {
                 Ok(p.to_page())
             })
             .collect::<Result<Vec<_>>>()?;
+        // The frames' buffers are the pool's to count while they are written.
+        let reserved = self.reserve_spill_bytes(wal_pages.len(), page_sz.get() as usize);
         let c = wal.append_frames_vectored(wal_pages, page_sz)?;
 
         if c.succeeded() {
@@ -5051,6 +5081,7 @@ impl Pager {
         *self.spill_state.write() = SpillState::WritingToWal {
             pages,
             completions: vec![c.clone()],
+            _reserved: reserved,
         };
         io_yield_one!(c);
     }
@@ -5175,6 +5206,69 @@ impl Pager {
 
     pub fn commit_wal_end(&self) {
         self.commit_info.write().reset();
+        // Every exit of a commit comes through here, after its auto-checkpoint (which holds
+        // buffers of the pages it backfills) has finished or been cleaned up.
+        self.clear_private_cache_outside_a_write();
+    }
+
+    /// Puts this connection's private page cache under the database's cache pool, if it has one
+    /// and the cache is not there yet (a connection opened before the pool was given attaches
+    /// here, charging what it holds). The cheap check is one atomic load.
+    #[cfg(feature = "shared_cache")]
+    fn attach_pool_charge(&self) {
+        if self.pool_charge_attached.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(shared) = self.shared.shared_cache() else {
+            return;
+        };
+        if self.pool_charge_attached.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.page_cache
+            .write()
+            .attach_charge(crate::storage::page_cache::PoolCharge::new(
+                shared.cache.clone(),
+            ));
+    }
+
+    #[cfg(not(feature = "shared_cache"))]
+    fn attach_pool_charge(&self) {}
+
+    /// With a shared page cache a connection holds private pages only while it writes (readers
+    /// read the shared cache; a write copies what it changes): outside a write transaction its
+    /// cache is emptied, so the memory is the pool's again at once and no stale private page
+    /// reaches the next write. Cursors first: a statement that outlives the transaction takes
+    /// its pages again. A page cache with a dirty page is left alone.
+    fn clear_private_cache_outside_a_write(&self) {
+        if self.shared.shared_cache().is_none() {
+            return;
+        }
+        if self.wal.as_ref().is_some_and(|wal| wal.holds_write_lock()) {
+            return;
+        }
+        if self.page_cache.read().len() == 0 {
+            return;
+        }
+        self.invalidate_all_cursors();
+        let _ = self.page_cache.write().clear(false);
+    }
+
+    /// The pool's count of `pages` frame buffers (page and frame header) while they are written.
+    fn reserve_spill_bytes(&self, pages: usize, page_size: usize) -> SpillBytes {
+        #[cfg(feature = "shared_cache")]
+        {
+            let shared = self.shared.shared_cache()?;
+            let bytes = pages * (page_size + crate::storage::sqlite3_ondisk::WAL_FRAME_HEADER_SIZE);
+            Some(Arc::new(
+                shared.cache.pool_handle().reserve_spill(bytes as u64),
+            ))
+        }
+        #[cfg(not(feature = "shared_cache"))]
+        {
+            let _ = (pages, page_size);
+            None
+        }
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
@@ -5791,6 +5885,9 @@ impl Pager {
     /// Auto-checkpoint executed outside of the main transaction - so WAL transaction was already finalized
     pub fn cleanup_after_auto_checkpoint_failure(&self) {
         self.cleanup_after_checkpoint_failure();
+        // An abort that comes here without a commit's end behind it still lets the pool have
+        // the private pages back.
+        self.clear_private_cache_outside_a_write();
     }
 
     pub fn cleanup_after_checkpoint_failure(&self) {

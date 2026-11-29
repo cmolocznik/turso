@@ -1071,6 +1071,14 @@ pub struct SpillReservation {
     bytes: u64,
 }
 
+impl std::fmt::Debug for SpillReservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpillReservation")
+            .field("bytes", &self.bytes)
+            .finish()
+    }
+}
+
 impl Drop for SpillReservation {
     fn drop(&mut self) {
         sub_exact(&self.node.reserved, self.bytes);

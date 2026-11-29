@@ -7432,7 +7432,10 @@ mod tests {
     /// version in `versions`.
     fn shared_cache_with(
         versions: &[super::Version],
-    ) -> (super::SharedCache, std::sync::Arc<crate::storage::cache_pool::CachePool>) {
+    ) -> (
+        super::SharedCache,
+        std::sync::Arc<crate::storage::cache_pool::CachePool>,
+    ) {
         use crate::storage::cache_pool::{CachePool, DbConfig, OrgConfig, PoolConfig};
         let bytes = 64 * 4096;
         let pool = CachePool::new(PoolConfig {
@@ -7484,7 +7487,10 @@ mod tests {
         shared.retire_wal_generations(2);
         assert!(!held(0, 5) && !held(1, 6), "older generations are retired");
         assert!(held(2, 7), "the current generation stays");
-        assert!(shared.cache.get(1, Version::db_file(0)).is_some(), "file versions stay");
+        assert!(
+            shared.cache.get(1, Version::db_file(0)).is_some(),
+            "file versions stay"
+        );
         // Once: an older generation seen later retires nothing, and a repeat does nothing.
         let stats = shared.cache.stats();
         shared.retire_wal_generations(2);
@@ -7501,14 +7507,21 @@ mod tests {
         use super::Version;
         let (shared, _pool) = shared_cache_with(&[Version::db_file(0), Version::frame(5, 0)]);
         shared.file_changed();
-        assert_eq!(shared.db_file_epoch.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            shared
+                .db_file_epoch
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
         for page in 1..=4 {
             assert!(shared.cache.get(page, Version::db_file(0)).is_none());
             assert!(shared.cache.get(page, Version::frame(5, 0)).is_some());
         }
         // A page cached under the new epoch survives the next change of the file only if no
         // change came: here one does, and it goes.
-        shared.cache.insert(1, Version::db_file(1), vec![9; 4096].into_boxed_slice());
+        shared
+            .cache
+            .insert(1, Version::db_file(1), vec![9; 4096].into_boxed_slice());
         assert!(shared.cache.get(1, Version::db_file(1)).is_some());
         shared.file_changed();
         assert!(shared.cache.get(1, Version::db_file(1)).is_none());

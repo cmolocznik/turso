@@ -8,8 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use turso_core::io::{Buffer, Clock, Completion, File, FileSyncType, OpenFlags, IO};
 use turso_core::storage::cache_pool::{CachePool, DbConfig, OrgConfig, OrgHandle, PoolConfig};
 use turso_core::sync::Arc;
-use turso_core::{ConnectOpts, Connection, Database, DatabaseOpts, MemoryIO, MonotonicInstant, Value};
-use turso_core::{WallClockInstant, SessionRole};
+use turso_core::{
+    ConnectOpts, Connection, Database, DatabaseOpts, MemoryIO, MonotonicInstant, Value,
+};
+use turso_core::{SessionRole, WallClockInstant};
 use turso_sqlite::SqliteDialect;
 
 /// Each row's version and its body's length, by id.
@@ -76,7 +78,8 @@ fn database(name: &str) -> Arc<Database> {
 }
 
 fn connect(db: &Arc<Database>) -> Arc<Connection> {
-    db.connect(ConnectOpts::new(SessionRole::Superuser)).unwrap()
+    db.connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap()
 }
 
 fn try_rows(conn: &Arc<Connection>, sql: &str) -> turso_core::Result<Vec<Vec<Value>>> {
@@ -119,7 +122,11 @@ fn try_read(conn: &Arc<Connection>) -> turso_core::Result<Rows> {
         let length = row[2].as_int().unwrap() as usize;
         let letter = body(v, 1);
         for end in [&row[3], &row[4]] {
-            assert_eq!(end.to_string(), letter, "row {id} at version {v} has a body of another version");
+            assert_eq!(
+                end.to_string(),
+                letter,
+                "row {id} at version {v} has a body of another version"
+            );
         }
         (id, (v, length))
     })
@@ -146,7 +153,13 @@ fn fill(conn: &Arc<Connection>, ids: std::ops::RangeInclusive<i64>, v: i64, leng
 }
 
 /// A statement `UPDATE`ing every `step`th row of `ids` to version `v`.
-fn bump(conn: &Arc<Connection>, model: &mut Rows, ids: std::ops::RangeInclusive<i64>, step: usize, v: i64) {
+fn bump(
+    conn: &Arc<Connection>,
+    model: &mut Rows,
+    ids: std::ops::RangeInclusive<i64>,
+    step: usize,
+    v: i64,
+) {
     for id in ids.step_by(step) {
         let (_, length) = model[&id];
         write(conn, id, v, length);
@@ -158,7 +171,11 @@ fn bump(conn: &Arc<Connection>, model: &mut Rows, ids: std::ops::RangeInclusive<
 fn assert_balanced(pool: &Pooled, db: Arc<Database>, conns: Vec<Arc<Connection>>) {
     drop(conns);
     drop(db);
-    assert_eq!(pool.pool.used(), 0, "the pool still holds bytes after the database closed");
+    assert_eq!(
+        pool.pool.used(),
+        0,
+        "the pool still holds bytes after the database closed"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -175,14 +192,21 @@ fn a_read_that_becomes_a_write_keeps_what_it_read_and_what_it_wrote() {
         let mut model = fill(&a, 1..=300, 0, 200);
         assert_eq!(read(&b), model);
         let stats = db.shared_page_cache_stats().unwrap();
-        assert!(stats.inserts > 0, "the first scan did not reach the cache: {stats:?}");
+        assert!(
+            stats.inserts > 0,
+            "the first scan did not reach the cache: {stats:?}"
+        );
 
         a.execute("BEGIN").unwrap();
         assert_eq!(read(&a), model);
         let mut changed = model.clone();
         bump(&a, &mut changed, 1..=300, 3, 1);
         assert_eq!(read(&a), changed, "a transaction reads its own writes");
-        assert_eq!(read(&b), model, "another connection reads the commit before it");
+        assert_eq!(
+            read(&b),
+            model,
+            "another connection reads the commit before it"
+        );
         if rollback {
             a.execute("ROLLBACK").unwrap();
             assert_eq!(read(&a), model);
@@ -210,7 +234,8 @@ fn ddl_by_another_connection_then_a_read_then_a_write() {
     let (a, b) = (connect(&db), connect(&db));
     let mut model = fill(&a, 1..=200, 0, 150);
     assert_eq!(read(&b), model);
-    b.execute("ALTER TABLE t ADD COLUMN extra INTEGER DEFAULT 7").unwrap();
+    b.execute("ALTER TABLE t ADD COLUMN extra INTEGER DEFAULT 7")
+        .unwrap();
     b.execute("CREATE INDEX t_v ON t(v)").unwrap();
     assert_eq!(read(&a), model);
     let extra = rows(&a, "SELECT sum(extra) FROM t");
@@ -219,7 +244,10 @@ fn ddl_by_another_connection_then_a_read_then_a_write() {
     assert_eq!(read(&b), model);
     let indexed = rows(&b, "SELECT count(*) FROM t WHERE v = 1");
     assert_eq!(indexed[0][0].as_int(), Some(100));
-    assert_eq!(rows(&a, "SELECT count(*) FROM t WHERE v = 1")[0][0].as_int(), Some(100));
+    assert_eq!(
+        rows(&a, "SELECT count(*) FROM t WHERE v = 1")[0][0].as_int(),
+        Some(100)
+    );
     integrity_ok(&a);
     integrity_ok(&b);
     assert_balanced(&pool, db, vec![a, b]);
@@ -239,26 +267,45 @@ fn every_checkpoint_mode_and_synchronous_off_beside_readers() {
             let mut model = fill(&w, 1..=400, 0, 300);
             w.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
             // The file's pages are now what the cache holds (under the file's version).
-            assert_eq!(read(&r1), model, "{mode}/{sync}: after the first checkpoint");
+            assert_eq!(
+                read(&r1),
+                model,
+                "{mode}/{sync}: after the first checkpoint"
+            );
             bump(&w, &mut model, 1..=400, 2, 1);
             r2.execute("BEGIN").unwrap();
             let held = model.clone();
             assert_eq!(read(&r2), held);
             bump(&w, &mut model, 1..=400, 3, 2);
             let _ = w.execute(format!("PRAGMA wal_checkpoint({mode})"));
-            assert_eq!(read(&r2), held, "{mode}/{sync}: the reader's snapshot moved");
-            assert_eq!(read(&r1), model, "{mode}/{sync}: a new read missed a commit");
+            assert_eq!(
+                read(&r2),
+                held,
+                "{mode}/{sync}: the reader's snapshot moved"
+            );
+            assert_eq!(
+                read(&r1),
+                model,
+                "{mode}/{sync}: a new read missed a commit"
+            );
             r2.execute("COMMIT").unwrap();
             w.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
             let r3 = connect(&db);
             for conn in [&w, &r1, &r2, &r3] {
-                assert_eq!(read(conn), model, "{mode}/{sync}: after the final checkpoint");
+                assert_eq!(
+                    read(conn),
+                    model,
+                    "{mode}/{sync}: after the final checkpoint"
+                );
             }
             bump(&w, &mut model, 1..=400, 5, 3);
             assert_eq!(read(&r1), model);
             integrity_ok(&r1);
             let stats = db.shared_page_cache_stats().unwrap();
-            assert!(stats.aliases > 0, "{mode}/{sync}: no checkpoint reached the cache: {stats:?}");
+            assert!(
+                stats.aliases > 0,
+                "{mode}/{sync}: no checkpoint reached the cache: {stats:?}"
+            );
             assert_balanced(&pool, db, vec![w, r1, r2, r3]);
         }
     }
@@ -307,13 +354,23 @@ impl File for FaultFile {
     fn pread(&self, pos: u64, c: Completion) -> turso_core::Result<Completion> {
         self.inner.pread(pos, c)
     }
-    fn pwrite(&self, pos: u64, buffer: Arc<Buffer>, c: Completion) -> turso_core::Result<Completion> {
+    fn pwrite(
+        &self,
+        pos: u64,
+        buffer: Arc<Buffer>,
+        c: Completion,
+    ) -> turso_core::Result<Completion> {
         if self.allow("pwrite", &c)? {
             return Ok(c);
         }
         self.inner.pwrite(pos, buffer, c)
     }
-    fn pwritev(&self, pos: u64, buffers: Vec<Arc<Buffer>>, c: Completion) -> turso_core::Result<Completion> {
+    fn pwritev(
+        &self,
+        pos: u64,
+        buffers: Vec<Arc<Buffer>>,
+        c: Completion,
+    ) -> turso_core::Result<Completion> {
         if self.allow("pwritev", &c)? {
             return Ok(c);
         }
@@ -340,7 +397,12 @@ impl Clock for FaultIo {
 }
 
 impl IO for FaultIo {
-    fn open_file(&self, path: &str, flags: OpenFlags, direct: bool) -> turso_core::Result<Arc<dyn File>> {
+    fn open_file(
+        &self,
+        path: &str,
+        flags: OpenFlags,
+        direct: bool,
+    ) -> turso_core::Result<Arc<dyn File>> {
         let file = self.inner.open_file(path, flags, direct)?;
         if path.ends_with(".db") {
             Ok(Arc::new(FaultFile {
@@ -416,11 +478,19 @@ fn a_checkpoint_that_fails_after_writing_leaves_every_read_correct() {
             "later {later}: the file's old pages stayed in the cache: {pre:?} -> {after:?}"
         );
         for conn in [&w, &r, &connect(&db)] {
-            assert_eq!(read(conn), model, "later {later}: after the failed checkpoint");
+            assert_eq!(
+                read(conn),
+                model,
+                "later {later}: after the failed checkpoint"
+            );
         }
         w.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
         for conn in [&w, &r, &connect(&db)] {
-            assert_eq!(read(conn), model, "later {later}: after the next checkpoint");
+            assert_eq!(
+                read(conn),
+                model,
+                "later {later}: after the next checkpoint"
+            );
         }
         integrity_ok(&r);
         assert_balanced(&pool, db, vec![w, r]);
@@ -440,14 +510,20 @@ fn a_spilling_write_and_a_savepoint_rollback_beside_a_reader() {
     assert_eq!(read(&r), model);
     w.execute("PRAGMA cache_size = 20").unwrap();
     w.execute("BEGIN").unwrap();
-    w.execute("UPDATE t SET v = 1, body = replace(body, 'a', 'b')").unwrap();
+    w.execute("UPDATE t SET v = 1, body = replace(body, 'a', 'b')")
+        .unwrap();
     assert_eq!(read(&r), model, "a reader sees an uncommitted spill");
     w.execute("SAVEPOINT s").unwrap();
-    w.execute("UPDATE t SET v = 2, body = replace(body, 'b', 'c') WHERE id % 2 = 0").unwrap();
+    w.execute("UPDATE t SET v = 2, body = replace(body, 'b', 'c') WHERE id % 2 = 0")
+        .unwrap();
     assert_eq!(read(&r), model);
     w.execute("ROLLBACK TO s").unwrap();
     let in_progress: Rows = model.keys().map(|id| (*id, (1, 1000))).collect();
-    assert_eq!(read(&w), in_progress, "the savepoint's rollback left the transaction's own changes");
+    assert_eq!(
+        read(&w),
+        in_progress,
+        "the savepoint's rollback left the transaction's own changes"
+    );
     assert_eq!(read(&r), model);
     w.execute("COMMIT").unwrap();
     model = in_progress;
@@ -476,7 +552,10 @@ fn a_refused_admission_during_a_query_reads_a_private_page() {
     w.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
     assert_eq!(read(&r), model);
     let stats = db.shared_page_cache_stats().unwrap();
-    assert!(stats.bytes <= 2 * PAGE, "the cache holds more than its cap: {stats:?}");
+    assert!(
+        stats.bytes <= 2 * PAGE,
+        "the cache holds more than its cap: {stats:?}"
+    );
     integrity_ok(&r);
     assert_balanced(&pool, db, vec![w, r]);
 }
@@ -504,7 +583,8 @@ fn many_readers_on_hot_pages_under_eviction_pressure_beside_a_writer() {
                     // Page 1 and the table's root, then the whole table in one snapshot.
                     let schema = retry(|| try_rows(reader, "SELECT count(*) FROM sqlite_schema"));
                     assert_eq!(schema[0][0].as_int(), Some(1));
-                    let spread = retry(|| try_rows(reader, "SELECT min(v), max(v), count(*) FROM t"));
+                    let spread =
+                        retry(|| try_rows(reader, "SELECT min(v), max(v), count(*) FROM t"));
                     assert_eq!(
                         spread[0][0].as_int(),
                         spread[0][1].as_int(),
@@ -512,14 +592,24 @@ fn many_readers_on_hot_pages_under_eviction_pressure_beside_a_writer() {
                     );
                     assert_eq!(spread[0][2].as_int(), Some(300));
                     let seen = retry(|| try_read(reader));
-                    let versions: std::collections::BTreeSet<_> = seen.values().map(|(v, _)| *v).collect();
-                    assert_eq!(versions.len(), 1, "a scan saw more than one version: {versions:?}");
+                    let versions: std::collections::BTreeSet<_> =
+                        seen.values().map(|(v, _)| *v).collect();
+                    assert_eq!(
+                        versions.len(),
+                        1,
+                        "a scan saw more than one version: {versions:?}"
+                    );
                     reads += 1;
                 }
             });
         }
         for version in 1..=versions {
-            retry(|| writer.execute(format!("UPDATE t SET v = {version}, body = '{}'", body(version, 600))));
+            retry(|| {
+                writer.execute(format!(
+                    "UPDATE t SET v = {version}, body = '{}'",
+                    body(version, 600)
+                ))
+            });
             for (_, row) in model.iter_mut() {
                 *row = (version, 600);
             }
@@ -536,7 +626,10 @@ fn many_readers_on_hot_pages_under_eviction_pressure_beside_a_writer() {
         assert_eq!(read(conn), model);
     }
     let stats = db.shared_page_cache_stats().unwrap();
-    assert!(stats.hits > 0 && stats.evictions > 0, "no pressure on the cache: {stats:?}");
+    assert!(
+        stats.hits > 0 && stats.evictions > 0,
+        "no pressure on the cache: {stats:?}"
+    );
     assert!(stats.bytes <= 16 * PAGE, "{stats:?}");
     integrity_ok(&writer);
     let mut conns = readers;
@@ -569,7 +662,10 @@ fn results_match_byte_for_byte_with_and_without_the_pool() {
         let plain = database(&format!("plain-{seed}.db"));
         let pooled = database(&format!("pooled-{seed}.db"));
         let pool = pool_for(&pooled, if seed % 2 == 0 { 24 } else { 4096 }, 4096);
-        let sides = [(connect(&plain), connect(&plain)), (connect(&pooled), connect(&pooled))];
+        let sides = [
+            (connect(&plain), connect(&plain)),
+            (connect(&pooled), connect(&pooled)),
+        ];
         let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ seed.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1;
         let mut next = move |below: u64| {
             state ^= state << 13;
@@ -578,14 +674,20 @@ fn results_match_byte_for_byte_with_and_without_the_pool() {
             state % below
         };
         for step in 0..250 {
-            let (id, v, length) = (1 + next(300) as i64, next(20) as i64, 1 + next(6000) as usize);
+            let (id, v, length) = (
+                1 + next(300) as i64,
+                next(20) as i64,
+                1 + next(6000) as usize,
+            );
             let action = next(10);
             let mut answers = Vec::new();
             for (writer, reader) in &sides {
                 match action {
                     0..=4 => write(writer, id, v, length),
                     5 => {
-                        writer.execute(format!("DELETE FROM t WHERE id % 13 = {}", id % 13)).unwrap();
+                        writer
+                            .execute(format!("DELETE FROM t WHERE id % 13 = {}", id % 13))
+                            .unwrap();
                     }
                     6 => {
                         let _ = writer.execute("PRAGMA wal_checkpoint(PASSIVE)");
@@ -600,8 +702,14 @@ fn results_match_byte_for_byte_with_and_without_the_pool() {
                 let page_count = rows(reader, "PRAGMA page_count");
                 answers.push(format!("{page_count:?}"));
             }
-            assert_eq!(answers[0], answers[2], "seed {seed}, step {step}: the rows differ");
-            assert_eq!(answers[1], answers[3], "seed {seed}, step {step}: the page counts differ");
+            assert_eq!(
+                answers[0], answers[2],
+                "seed {seed}, step {step}: the rows differ"
+            );
+            assert_eq!(
+                answers[1], answers[3],
+                "seed {seed}, step {step}: the page counts differ"
+            );
         }
         let [(pw, pr), (cw, cr)] = sides;
         assert_balanced(&pool, pooled, vec![cw, cr]);

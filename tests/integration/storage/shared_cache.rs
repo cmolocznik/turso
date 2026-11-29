@@ -1,0 +1,626 @@
+//! The shared page cache's oracle (design section 16, A-595): a database whose readers go
+//! through the cache must answer every query as one without it, whatever the writers,
+//! checkpoints, restarts and evictions around them do, and the pool must balance at the end.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+
+use turso_core::io::{Buffer, Clock, Completion, File, FileSyncType, OpenFlags, IO};
+use turso_core::storage::cache_pool::{CachePool, DbConfig, OrgConfig, OrgHandle, PoolConfig};
+use turso_core::sync::Arc;
+use turso_core::{ConnectOpts, Connection, Database, DatabaseOpts, MemoryIO, MonotonicInstant, Value};
+use turso_core::{WallClockInstant, SessionRole};
+use turso_sqlite::SqliteDialect;
+
+/// Each row's version and its body's length, by id.
+type Rows = BTreeMap<i64, (i64, usize)>;
+
+const PAGE: u64 = 4096;
+
+/// A pool of `budget_pages` pages with one organization holding all of it, and the database's
+/// cache in it. The pool and the organization must outlive the database's connections.
+struct Pooled {
+    pool: Arc<CachePool>,
+    _org: OrgHandle,
+}
+
+fn pool_for(db: &Arc<Database>, budget_pages: u64, db_cap_pages: u64) -> Pooled {
+    let bytes = budget_pages * PAGE;
+    let pool = CachePool::new(PoolConfig {
+        budget: bytes,
+        spill_high_water: bytes,
+        idle_epochs: 8,
+        writer_min_bytes: 0,
+    });
+    let org = pool
+        .register_org(OrgConfig {
+            floor: 0,
+            cap: bytes,
+            weight: 1,
+        })
+        .unwrap();
+    db.use_cache_pool(
+        &org,
+        DbConfig {
+            floor: 0,
+            cap: db_cap_pages * PAGE,
+            readers_floor: 0,
+        },
+    )
+    .unwrap();
+    Pooled { pool, _org: org }
+}
+
+fn database_on(io: Arc<dyn IO>, name: &str) -> Arc<Database> {
+    database_with(io, name, DatabaseOpts::new())
+}
+
+fn database_with(io: Arc<dyn IO>, name: &str, opts: DatabaseOpts) -> Arc<Database> {
+    let db = Database::open_file_with_flags(
+        io,
+        name,
+        OpenFlags::default(),
+        opts,
+        None,
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = connect(&db);
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER NOT NULL, body TEXT NOT NULL)")
+        .unwrap();
+    db
+}
+
+fn database(name: &str) -> Arc<Database> {
+    database_on(Arc::new(MemoryIO::new()), name)
+}
+
+fn connect(db: &Arc<Database>) -> Arc<Connection> {
+    db.connect(ConnectOpts::new(SessionRole::Superuser)).unwrap()
+}
+
+fn try_rows(conn: &Arc<Connection>, sql: &str) -> turso_core::Result<Vec<Vec<Value>>> {
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        rows.push(row.get_values().cloned().collect());
+        Ok(())
+    })?;
+    Ok(rows)
+}
+
+fn rows(conn: &Arc<Connection>, sql: &str) -> Vec<Vec<Value>> {
+    try_rows(conn, sql).unwrap()
+}
+
+fn body(v: i64, length: usize) -> String {
+    let letter = char::from(b'a' + (v % 26) as u8);
+    std::iter::repeat_n(letter, length).collect()
+}
+
+fn write(conn: &Arc<Connection>, id: i64, v: i64, length: usize) {
+    conn.execute(format!(
+        "INSERT INTO t(id, v, body) VALUES ({id}, {v}, '{}') ON CONFLICT(id) DO UPDATE SET v = excluded.v, body = excluded.body",
+        body(v, length)
+    ))
+    .unwrap();
+}
+
+/// Every row as the connection reads it; a body of another version than its row's is a stale page.
+fn try_read(conn: &Arc<Connection>) -> turso_core::Result<Rows> {
+    Ok(try_rows(
+        conn,
+        "SELECT id, v, length(body), substr(body, 1, 1), substr(body, -1, 1) FROM t ORDER BY id",
+    )?
+    .into_iter()
+    .map(|row| {
+        let id = row[0].as_int().unwrap();
+        let v = row[1].as_int().unwrap();
+        let length = row[2].as_int().unwrap() as usize;
+        let letter = body(v, 1);
+        for end in [&row[3], &row[4]] {
+            assert_eq!(end.to_string(), letter, "row {id} at version {v} has a body of another version");
+        }
+        (id, (v, length))
+    })
+    .collect())
+}
+
+fn read(conn: &Arc<Connection>) -> Rows {
+    try_read(conn).unwrap()
+}
+
+fn integrity_ok(conn: &Arc<Connection>) {
+    assert_eq!(
+        rows(conn, "PRAGMA integrity_check"),
+        vec![vec![Value::build_text("ok")]]
+    );
+}
+
+fn fill(conn: &Arc<Connection>, ids: std::ops::RangeInclusive<i64>, v: i64, length: usize) -> Rows {
+    ids.map(|id| {
+        write(conn, id, v, length);
+        (id, (v, length))
+    })
+    .collect()
+}
+
+/// A statement `UPDATE`ing every `step`th row of `ids` to version `v`.
+fn bump(conn: &Arc<Connection>, model: &mut Rows, ids: std::ops::RangeInclusive<i64>, step: usize, v: i64) {
+    for id in ids.step_by(step) {
+        let (_, length) = model[&id];
+        write(conn, id, v, length);
+        model.insert(id, (v, length));
+    }
+}
+
+/// The pool holds nothing once the database and every connection are gone.
+fn assert_balanced(pool: &Pooled, db: Arc<Database>, conns: Vec<Arc<Connection>>) {
+    drop(conns);
+    drop(db);
+    assert_eq!(pool.pool.used(), 0, "the pool still holds bytes after the database closed");
+}
+
+// ---------------------------------------------------------------------------------------------
+
+/// A deferred transaction that reads, then writes the pages it read: its own reads before the
+/// upgrade, its own writes after, other connections' reads throughout, and the same after a
+/// rollback.
+#[test]
+fn a_read_that_becomes_a_write_keeps_what_it_read_and_what_it_wrote() {
+    for rollback in [false, true] {
+        let db = database(&format!("upgrade-{rollback}.db"));
+        let pool = pool_for(&db, 8192, 8192);
+        let (a, b) = (connect(&db), connect(&db));
+        let mut model = fill(&a, 1..=300, 0, 200);
+        assert_eq!(read(&b), model);
+        let stats = db.shared_page_cache_stats().unwrap();
+        assert!(stats.inserts > 0, "the first scan did not reach the cache: {stats:?}");
+
+        a.execute("BEGIN").unwrap();
+        assert_eq!(read(&a), model);
+        let mut changed = model.clone();
+        bump(&a, &mut changed, 1..=300, 3, 1);
+        assert_eq!(read(&a), changed, "a transaction reads its own writes");
+        assert_eq!(read(&b), model, "another connection reads the commit before it");
+        if rollback {
+            a.execute("ROLLBACK").unwrap();
+            assert_eq!(read(&a), model);
+        } else {
+            a.execute("COMMIT").unwrap();
+            model = changed;
+            assert_eq!(read(&b), model);
+            assert_eq!(read(&a), model);
+        }
+        bump(&a, &mut model, 5..=5, 1, 2);
+        assert_eq!(read(&b), model);
+        assert_eq!(read(&a), model);
+        integrity_ok(&a);
+        integrity_ok(&b);
+        assert_balanced(&pool, db, vec![a, b]);
+    }
+}
+
+/// One connection's DDL between another's write and its read: the reader reloads the schema and
+/// the writer writes again with no page left over from before.
+#[test]
+fn ddl_by_another_connection_then_a_read_then_a_write() {
+    let db = database("ddl.db");
+    let pool = pool_for(&db, 8192, 8192);
+    let (a, b) = (connect(&db), connect(&db));
+    let mut model = fill(&a, 1..=200, 0, 150);
+    assert_eq!(read(&b), model);
+    b.execute("ALTER TABLE t ADD COLUMN extra INTEGER DEFAULT 7").unwrap();
+    b.execute("CREATE INDEX t_v ON t(v)").unwrap();
+    assert_eq!(read(&a), model);
+    let extra = rows(&a, "SELECT sum(extra) FROM t");
+    assert_eq!(extra[0][0].as_int(), Some(7 * 200));
+    bump(&a, &mut model, 1..=200, 2, 1);
+    assert_eq!(read(&b), model);
+    let indexed = rows(&b, "SELECT count(*) FROM t WHERE v = 1");
+    assert_eq!(indexed[0][0].as_int(), Some(100));
+    assert_eq!(rows(&a, "SELECT count(*) FROM t WHERE v = 1")[0][0].as_int(), Some(100));
+    integrity_ok(&a);
+    integrity_ok(&b);
+    assert_balanced(&pool, db, vec![a, b]);
+}
+
+/// Every checkpoint mode, with the database file's pages already in the cache and a reader
+/// holding an older snapshot: nobody reads a page of the wrong version, and once the reader
+/// ends a truncating checkpoint leaves every connection reading the newest.
+#[test]
+fn every_checkpoint_mode_and_synchronous_off_beside_readers() {
+    for mode in ["PASSIVE", "FULL", "RESTART", "TRUNCATE"] {
+        for sync in ["FULL", "OFF"] {
+            let db = database(&format!("modes-{mode}-{sync}.db"));
+            let pool = pool_for(&db, 8192, 8192);
+            let (w, r1, r2) = (connect(&db), connect(&db), connect(&db));
+            w.execute(format!("PRAGMA synchronous = {sync}")).unwrap();
+            let mut model = fill(&w, 1..=400, 0, 300);
+            w.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            // The file's pages are now what the cache holds (under the file's version).
+            assert_eq!(read(&r1), model, "{mode}/{sync}: after the first checkpoint");
+            bump(&w, &mut model, 1..=400, 2, 1);
+            r2.execute("BEGIN").unwrap();
+            let held = model.clone();
+            assert_eq!(read(&r2), held);
+            bump(&w, &mut model, 1..=400, 3, 2);
+            let _ = w.execute(format!("PRAGMA wal_checkpoint({mode})"));
+            assert_eq!(read(&r2), held, "{mode}/{sync}: the reader's snapshot moved");
+            assert_eq!(read(&r1), model, "{mode}/{sync}: a new read missed a commit");
+            r2.execute("COMMIT").unwrap();
+            w.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            let r3 = connect(&db);
+            for conn in [&w, &r1, &r2, &r3] {
+                assert_eq!(read(conn), model, "{mode}/{sync}: after the final checkpoint");
+            }
+            bump(&w, &mut model, 1..=400, 5, 3);
+            assert_eq!(read(&r1), model);
+            integrity_ok(&r1);
+            let stats = db.shared_page_cache_stats().unwrap();
+            assert!(stats.aliases > 0, "{mode}/{sync}: no checkpoint reached the cache: {stats:?}");
+            assert_balanced(&pool, db, vec![w, r1, r2, r3]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+
+/// An IO whose database-file writes start failing after a number of them, for a checkpoint that
+/// fails after it wrote some pages.
+struct FaultIo {
+    inner: Arc<MemoryIO>,
+    db_writes_left: Arc<AtomicI64>,
+}
+
+struct FaultFile {
+    inner: Arc<dyn File>,
+    db_writes_left: Arc<AtomicI64>,
+}
+
+impl FaultFile {
+    fn allow(&self, what: &'static str) -> turso_core::Result<()> {
+        if self.db_writes_left.fetch_sub(1, Ordering::SeqCst) == 0 {
+            self.db_writes_left.store(0, Ordering::SeqCst);
+            return Err(turso_core::LimboError::CompletionError(
+                turso_core::CompletionError::IOError(std::io::ErrorKind::StorageFull, what),
+            ));
+        }
+        if self.db_writes_left.load(Ordering::SeqCst) < 0 {
+            self.db_writes_left.store(i64::MAX / 2, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+impl File for FaultFile {
+    fn lock_file(&self, exclusive: bool) -> turso_core::Result<()> {
+        self.inner.lock_file(exclusive)
+    }
+    fn unlock_file(&self) -> turso_core::Result<()> {
+        self.inner.unlock_file()
+    }
+    fn pread(&self, pos: u64, c: Completion) -> turso_core::Result<Completion> {
+        self.inner.pread(pos, c)
+    }
+    fn pwrite(&self, pos: u64, buffer: Arc<Buffer>, c: Completion) -> turso_core::Result<Completion> {
+        self.allow("pwrite")?;
+        self.inner.pwrite(pos, buffer, c)
+    }
+    fn pwritev(&self, pos: u64, buffers: Vec<Arc<Buffer>>, c: Completion) -> turso_core::Result<Completion> {
+        self.allow("pwritev")?;
+        self.inner.pwritev(pos, buffers, c)
+    }
+    fn sync(&self, c: Completion, sync_type: FileSyncType) -> turso_core::Result<Completion> {
+        self.inner.sync(c, sync_type)
+    }
+    fn size(&self) -> turso_core::Result<u64> {
+        self.inner.size()
+    }
+    fn truncate(&self, len: u64, c: Completion) -> turso_core::Result<Completion> {
+        self.inner.truncate(len, c)
+    }
+}
+
+impl Clock for FaultIo {
+    fn current_time_monotonic(&self) -> MonotonicInstant {
+        self.inner.current_time_monotonic()
+    }
+    fn current_time_wall_clock(&self) -> WallClockInstant {
+        self.inner.current_time_wall_clock()
+    }
+}
+
+impl IO for FaultIo {
+    fn open_file(&self, path: &str, flags: OpenFlags, direct: bool) -> turso_core::Result<Arc<dyn File>> {
+        let file = self.inner.open_file(path, flags, direct)?;
+        if path.ends_with(".db") {
+            Ok(Arc::new(FaultFile {
+                inner: file,
+                db_writes_left: self.db_writes_left.clone(),
+            }))
+        } else {
+            Ok(file)
+        }
+    }
+    fn remove_file(&self, path: &str) -> turso_core::Result<()> {
+        self.inner.remove_file(path)
+    }
+    fn is_memory(&self) -> bool {
+        true
+    }
+    fn step(&self) -> turso_core::Result<()> {
+        self.inner.step()
+    }
+    fn cancel(&self, c: &[Completion]) -> turso_core::Result<()> {
+        self.inner.cancel(c)
+    }
+    fn drain_completions(&self, completions: &[Completion]) -> turso_core::Result<()> {
+        self.inner.drain_completions(completions)
+    }
+    fn wait_for_completion(&self, c: Completion) -> turso_core::Result<()> {
+        self.inner.wait_for_completion(c)
+    }
+    fn file_id(&self, path: &str) -> turso_core::Result<turso_core::io::FileId> {
+        self.inner.file_id(path)
+    }
+}
+
+/// A checkpoint that fails after it wrote some pages to the database file: what the cache holds
+/// of the file is dropped (the file is not what it held), and every connection still reads the
+/// newest commit before, through the next checkpoint, and after.
+#[test]
+fn a_checkpoint_that_fails_after_writing_leaves_every_read_correct() {
+    let writes_left = Arc::new(AtomicI64::new(i64::MAX / 2));
+    let io = Arc::new(FaultIo {
+        inner: Arc::new(MemoryIO::new()),
+        db_writes_left: writes_left.clone(),
+    });
+    let db = database_on(io, "failing-checkpoint.db");
+    let pool = pool_for(&db, 8192, 8192);
+    let (w, r) = (connect(&db), connect(&db));
+    let mut model = fill(&w, 1..=400, 0, 300);
+    w.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    assert_eq!(read(&r), model);
+    assert!(db.shared_page_cache_stats().unwrap().entries > 0);
+    // A few rows far apart: the checkpoint writes them as several runs of pages.
+    bump(&w, &mut model, 1..=400, 45, 1);
+    assert_eq!(read(&r), model);
+
+    // One write of pages goes through, then the file refuses.
+    writes_left.store(1, Ordering::SeqCst);
+    let pre = db.shared_page_cache_stats().unwrap();
+    let failed = rows(&w, "PRAGMA wal_checkpoint(PASSIVE)");
+    assert_eq!(
+        failed[0][0].as_int(),
+        Some(1),
+        "the checkpoint was to fail: {failed:?}"
+    );
+    writes_left.store(i64::MAX / 2, Ordering::SeqCst);
+    let after = db.shared_page_cache_stats().unwrap();
+    assert!(
+        after.entries < pre.entries && after.bytes < pre.bytes,
+        "the file's old pages stayed in the cache: {pre:?} -> {after:?}"
+    );
+    for conn in [&w, &r, &connect(&db)] {
+        assert_eq!(read(conn), model, "after the failed checkpoint");
+    }
+    w.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    for conn in [&w, &r, &connect(&db)] {
+        assert_eq!(read(conn), model, "after the next checkpoint");
+    }
+    integrity_ok(&r);
+    assert_balanced(&pool, db, vec![w, r]);
+}
+
+// ---------------------------------------------------------------------------------------------
+
+/// A transaction too big for its private cache spills pages to the WAL, savepoints roll back,
+/// and a reader beside it reads only what is committed.
+#[test]
+fn a_spilling_write_and_a_savepoint_rollback_beside_a_reader() {
+    let db = database("spill.db");
+    let pool = pool_for(&db, 8192, 8192);
+    let (w, r) = (connect(&db), connect(&db));
+    let mut model = fill(&w, 1..=600, 0, 1000);
+    assert_eq!(read(&r), model);
+    w.execute("PRAGMA cache_size = 20").unwrap();
+    w.execute("BEGIN").unwrap();
+    w.execute("UPDATE t SET v = 1, body = replace(body, 'a', 'b')").unwrap();
+    assert_eq!(read(&r), model, "a reader sees an uncommitted spill");
+    w.execute("SAVEPOINT s").unwrap();
+    w.execute("UPDATE t SET v = 2, body = replace(body, 'b', 'c') WHERE id % 2 = 0").unwrap();
+    assert_eq!(read(&r), model);
+    w.execute("ROLLBACK TO s").unwrap();
+    let in_progress: Rows = model.keys().map(|id| (*id, (1, 1000))).collect();
+    assert_eq!(read(&w), in_progress, "the savepoint's rollback left the transaction's own changes");
+    assert_eq!(read(&r), model);
+    w.execute("COMMIT").unwrap();
+    model = in_progress;
+    assert_eq!(read(&r), model);
+    assert_eq!(read(&w), model);
+    w.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    assert_eq!(read(&r), model);
+    integrity_ok(&r);
+    assert_balanced(&pool, db, vec![w, r]);
+}
+
+/// Pages the pool refuses to cache are read privately and the answers are the same; the pool
+/// books exactly.
+#[test]
+fn a_refused_admission_during_a_query_reads_a_private_page() {
+    let db = database("refused.db");
+    // The cache may hold two pages of a table of hundreds.
+    let pool = pool_for(&db, 8192, 2);
+    let (w, r) = (connect(&db), connect(&db));
+    let mut model = fill(&w, 1..=500, 0, 400);
+    for round in 1..4 {
+        assert_eq!(read(&r), model);
+        bump(&w, &mut model, 1..=500, 7, round);
+        assert_eq!(read(&r), model);
+    }
+    w.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    assert_eq!(read(&r), model);
+    let stats = db.shared_page_cache_stats().unwrap();
+    assert!(stats.bytes <= 2 * PAGE, "the cache holds more than its cap: {stats:?}");
+    integrity_ok(&r);
+    assert_balanced(&pool, db, vec![w, r]);
+}
+
+// ---------------------------------------------------------------------------------------------
+
+/// Readers of page 1 and of a hot table, in a pool far smaller than the database, beside a
+/// writer that commits whole-table versions and checkpoints: every snapshot is one version
+/// (no mixture of pages), nothing panics, and the pool balances when it ends.
+#[test]
+fn many_readers_on_hot_pages_under_eviction_pressure_beside_a_writer() {
+    let db = database("hammer.db");
+    let pool = pool_for(&db, 16, 16);
+    let writer = connect(&db);
+    let mut model = fill(&writer, 1..=300, 0, 600);
+    let stop = Arc::new(AtomicBool::new(false));
+    let readers: Vec<_> = (0..6).map(|_| connect(&db)).collect();
+    let versions = 60;
+    std::thread::scope(|scope| {
+        for reader in &readers {
+            let stop = stop.clone();
+            scope.spawn(move || {
+                let mut reads = 0;
+                while !stop.load(Ordering::Acquire) || reads < 5 {
+                    // Page 1 and the table's root, then the whole table in one snapshot.
+                    let schema = retry(|| try_rows(reader, "SELECT count(*) FROM sqlite_schema"));
+                    assert_eq!(schema[0][0].as_int(), Some(1));
+                    let spread = retry(|| try_rows(reader, "SELECT min(v), max(v), count(*) FROM t"));
+                    assert_eq!(
+                        spread[0][0].as_int(),
+                        spread[0][1].as_int(),
+                        "a snapshot saw two versions of the table"
+                    );
+                    assert_eq!(spread[0][2].as_int(), Some(300));
+                    let seen = retry(|| try_read(reader));
+                    let versions: std::collections::BTreeSet<_> = seen.values().map(|(v, _)| *v).collect();
+                    assert_eq!(versions.len(), 1, "a scan saw more than one version: {versions:?}");
+                    reads += 1;
+                }
+            });
+        }
+        for version in 1..=versions {
+            retry(|| writer.execute(format!("UPDATE t SET v = {version}, body = '{}'", body(version, 600))));
+            for (_, row) in model.iter_mut() {
+                *row = (version, 600);
+            }
+            if version % 4 == 0 {
+                let _ = writer.execute("PRAGMA wal_checkpoint(PASSIVE)");
+            }
+            if version % 20 == 0 {
+                let _ = writer.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+            }
+        }
+        stop.store(true, Ordering::Release);
+    });
+    for conn in readers.iter().chain([&writer]) {
+        assert_eq!(read(conn), model);
+    }
+    let stats = db.shared_page_cache_stats().unwrap();
+    assert!(stats.hits > 0 && stats.evictions > 0, "no pressure on the cache: {stats:?}");
+    assert!(stats.bytes <= 16 * PAGE, "{stats:?}");
+    integrity_ok(&writer);
+    let mut conns = readers;
+    conns.push(writer);
+    assert_balanced(&pool, db, conns);
+}
+
+/// A statement that meets a busy database tries again (the readers and writer above share the
+/// database with checkpoints).
+fn retry<T>(mut op: impl FnMut() -> turso_core::Result<T>) -> T {
+    for _ in 0..1000 {
+        match op() {
+            Ok(value) => return value,
+            Err(turso_core::LimboError::Busy | turso_core::LimboError::BusySnapshot) => {
+                std::thread::yield_now();
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+    panic!("the database stayed busy");
+}
+
+// ---------------------------------------------------------------------------------------------
+
+/// The same statements against a database with a cache pool and one without give the same
+/// answers, byte for byte, at every step of a random workload.
+#[test]
+fn results_match_byte_for_byte_with_and_without_the_pool() {
+    for seed in 0..6u64 {
+        let plain = database(&format!("plain-{seed}.db"));
+        let pooled = database(&format!("pooled-{seed}.db"));
+        let pool = pool_for(&pooled, if seed % 2 == 0 { 24 } else { 4096 }, 4096);
+        let sides = [(connect(&plain), connect(&plain)), (connect(&pooled), connect(&pooled))];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ seed.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1;
+        let mut next = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        for step in 0..250 {
+            let (id, v, length) = (1 + next(300) as i64, next(20) as i64, 1 + next(6000) as usize);
+            let action = next(10);
+            let mut answers = Vec::new();
+            for (writer, reader) in &sides {
+                match action {
+                    0..=4 => write(writer, id, v, length),
+                    5 => {
+                        writer.execute(format!("DELETE FROM t WHERE id % 13 = {}", id % 13)).unwrap();
+                    }
+                    6 => {
+                        let _ = writer.execute("PRAGMA wal_checkpoint(PASSIVE)");
+                    }
+                    7 => {
+                        let _ = writer.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+                    }
+                    _ => {}
+                }
+                let dump = rows(reader, "SELECT id, v, body FROM t ORDER BY id");
+                answers.push(format!("{dump:?}"));
+                let page_count = rows(reader, "PRAGMA page_count");
+                answers.push(format!("{page_count:?}"));
+            }
+            assert_eq!(answers[0], answers[2], "seed {seed}, step {step}: the rows differ");
+            assert_eq!(answers[1], answers[3], "seed {seed}, step {step}: the page counts differ");
+        }
+        let [(pw, pr), (cw, cr)] = sides;
+        assert_balanced(&pool, pooled, vec![cw, cr]);
+        drop((plain, pw, pr));
+    }
+}
+
+/// VACUUM rewrites every page and shrinks the file, and growth afterwards reuses page numbers
+/// the cache held an older page under: every read is the newest, none a leftover.
+#[test]
+fn vacuum_and_regrowth_beside_a_cached_reader() {
+    let db = database_with(
+        Arc::new(MemoryIO::new()),
+        "vacuum.db",
+        DatabaseOpts::new().with_vacuum(true),
+    );
+    let pool = pool_for(&db, 8192, 8192);
+    let (w, r) = (connect(&db), connect(&db));
+    let mut model = fill(&w, 1..=800, 0, 900);
+    w.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    assert_eq!(read(&r), model);
+    w.execute("DELETE FROM t WHERE id % 10 != 0").unwrap();
+    model.retain(|id, _| id % 10 == 0);
+    assert_eq!(read(&r), model);
+    w.execute("VACUUM").unwrap();
+    assert_eq!(read(&r), model, "after VACUUM");
+    assert_eq!(read(&w), model);
+    integrity_ok(&r);
+    model.extend(fill(&w, 1000..=1600, 3, 700));
+    assert_eq!(read(&r), model, "after regrowth");
+    w.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    assert_eq!(read(&r), model);
+    assert_eq!(read(&connect(&db)), model);
+    integrity_ok(&w);
+    assert_balanced(&pool, db, vec![w, r]);
+}

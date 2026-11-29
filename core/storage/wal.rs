@@ -5067,11 +5067,7 @@ impl Wal for WalFile {
         sync_mode: SyncMode,
     ) -> IOResultOr<CheckpointResult> {
         self.checkpoint_inner(pager, mode, CheckpointLockSource::Acquire, sync_mode, false)
-            .inspect_err(|e| {
-                tracing::debug!("WAL checkpoint failed: {e}");
-                let _ = self.checkpoint_guard.write().take();
-                self.ongoing_checkpoint.write().state = CheckpointState::Start;
-            })
+            .inspect_err(|e| self.checkpoint_failed(pager, e))
     }
 
     fn checkpoint_parking(
@@ -5081,11 +5077,7 @@ impl Wal for WalFile {
         sync_mode: SyncMode,
     ) -> IOResultOr<CheckpointResult> {
         self.checkpoint_inner(pager, mode, CheckpointLockSource::Acquire, sync_mode, true)
-            .inspect_err(|e| {
-                tracing::debug!("WAL checkpoint failed: {e}");
-                let _ = self.checkpoint_guard.write().take();
-                self.ongoing_checkpoint.write().state = CheckpointState::Start;
-            })
+            .inspect_err(|e| self.checkpoint_failed(pager, e))
     }
 
     fn restart_and_truncate(
@@ -5164,11 +5156,7 @@ impl Wal for WalFile {
             sync_mode,
             false,
         )
-        .inspect_err(|e| {
-            tracing::debug!("WAL checkpoint failed: {e}");
-            let _ = self.checkpoint_guard.write().take();
-            self.ongoing_checkpoint.write().state = CheckpointState::Start;
-        })
+        .inspect_err(|e| self.checkpoint_failed(pager, e))
     }
 
     fn install_durable_backfill_proof(
@@ -5938,6 +5926,22 @@ impl WalFile {
     }
 
     /// Reset connection-private WAL state.
+    /// A checkpoint ended in an error: its locks go, and if it had submitted writes to the
+    /// database file that the shared page cache was not told about, the cache drops what it
+    /// holds of the file.
+    fn checkpoint_failed(&self, pager: &Pager, error: &impl std::fmt::Display) {
+        tracing::debug!("WAL checkpoint failed: {error}");
+        let _ = self.checkpoint_guard.write().take();
+        let untold = {
+            let mut oc = self.ongoing_checkpoint.write();
+            oc.state = CheckpointState::Start;
+            std::mem::take(&mut oc.db_pages_untold)
+        };
+        if untold {
+            pager.shared_cache_file_changed();
+        }
+    }
+
     fn reset_internal_states(&self) {
         self.ongoing_checkpoint.write().reset();
         self.syncing.store(false, Ordering::Release);
@@ -6185,6 +6189,9 @@ impl WalFile {
                         let batch_map = ongoing_chkpt.pending_writes.take();
                         if !batch_map.is_empty() {
                             let new_write = InflightWriteBatch::new();
+                            // Marked before the submit: a batch of several runs that fails at
+                            // a later one has written the earlier ones.
+                            ongoing_chkpt.db_pages_untold = true;
                             nr_completions += write_pages_vectored(
                                 pager,
                                 batch_map,
@@ -6193,7 +6200,6 @@ impl WalFile {
                                 &mut group,
                             )?;
                             ongoing_chkpt.inflight_writes.push(new_write);
-                            ongoing_chkpt.db_pages_untold = true;
                         }
                     }
                     if nr_completions > 0 {

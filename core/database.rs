@@ -2944,6 +2944,11 @@ impl Database {
         self.shared_wal
             .write()
             .replace_after_external_restore(restored);
+        // The files were replaced from outside: the WAL's frames got a new generation above,
+        // and what the cache holds of the database file is of the old one.
+        if let Some(shared) = self.pager_state.shared_cache() {
+            shared.file_changed();
+        }
         drop(new_shared_wal);
         self.mv_store.store(new_mv_store.clone());
         if let Some(mv_store) = new_mv_store {

@@ -5714,10 +5714,16 @@ impl Pager {
         if let Some(wal) = self.wal.as_ref() {
             if wal.abort_checkpoint() {
                 // Pages reached the database file that the shared cache was not told about.
-                if let Some(shared) = self.shared.shared_cache() {
-                    shared.file_changed();
-                }
+                self.shared_cache_file_changed();
             }
+        }
+    }
+
+    /// The database file may hold pages the shared page cache was not told about: it forgets
+    /// what it holds of the file (see `SharedCache::file_changed`).
+    pub(crate) fn shared_cache_file_changed(&self) {
+        if let Some(shared) = self.shared.shared_cache() {
+            shared.file_changed();
         }
     }
 

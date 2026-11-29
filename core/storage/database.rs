@@ -379,9 +379,56 @@ fn encode_buffer(
 }
 
 fn checksum_buffer(page_idx: usize, buffer: Arc<Buffer>, ctx: &ChecksumContext) -> Arc<Buffer> {
+    // A shared buffer (a page of the shared page cache, which a checkpoint writes as it is) is
+    // read-only and read by others: the checksum goes into a copy, as `encode_buffer` does.
+    let buffer = if matches!(&*buffer, Buffer::Shared(_)) {
+        let copy = Arc::new(Buffer::new_temporary(buffer.len()));
+        copy.as_mut_slice().copy_from_slice(buffer.as_slice());
+        copy
+    } else {
+        buffer
+    };
     ctx.add_checksum_to_page(buffer.as_mut_slice(), page_idx)
         .unwrap();
     buffer
+}
+
+#[cfg(all(test, feature = "checksum"))]
+mod checksum_buffer_tests {
+    use super::*;
+
+    /// A page of the shared page cache is a `Buffer::Shared` that other readers hold: a
+    /// checkpoint that writes it under checksums gets a checksummed copy, and the original is
+    /// untouched (and no panic: a shared buffer has no mutable bytes).
+    #[test]
+    fn a_shared_buffer_is_checksummed_in_a_copy() {
+        let bytes: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        let data = <crate::alloc::DynVec<u8> as crate::alloc::TursoVecInExt<
+            u8,
+            crate::alloc::DynAllocator,
+        >>::try_with_capacity_in(bytes.len(), crate::alloc::DynAllocator::default())
+        .map(|mut data| {
+            data.extend_from_slice(&bytes);
+            data
+        })
+        .expect("failed to allocate test data");
+        let shared = Arc::new(Buffer::new_shared(Arc::new(data.into_boxed_slice())));
+        let out = checksum_buffer(3, shared.clone(), &ChecksumContext::new());
+        assert_eq!(shared.as_slice(), &bytes[..], "the shared bytes were written");
+        assert!(!matches!(&*out, Buffer::Shared(_)));
+        assert_eq!(&out.as_slice()[..4088], &bytes[..4088]);
+        assert_ne!(&out.as_slice()[4088..], &bytes[4088..], "no checksum was added");
+    }
+
+    /// A buffer nobody else holds is checksummed in place, as before.
+    #[test]
+    fn a_private_buffer_is_checksummed_in_place() {
+        let buffer = Arc::new(Buffer::new_temporary(4096));
+        buffer.as_mut_slice().fill(7);
+        let out = checksum_buffer(3, buffer.clone(), &ChecksumContext::new());
+        assert!(Arc::ptr_eq(&buffer, &out));
+        assert_ne!(&out.as_slice()[4088..], &[7u8; 8][..]);
+    }
 }
 
 #[cfg(test)]

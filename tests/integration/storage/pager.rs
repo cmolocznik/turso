@@ -486,8 +486,8 @@ mod read_changes_tests {
             );
             if pages >= 8192 {
                 assert!(
-                    stats.aliases > 0,
-                    "seed {seed}: no checkpoint reached the shared cache: {stats:?}"
+                    stats.aliases > 0 && stats.donations > 0,
+                    "seed {seed}: no checkpoint or commit reached the shared cache: {stats:?}"
                 );
             }
         }

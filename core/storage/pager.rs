@@ -5419,6 +5419,9 @@ impl Pager {
                     // all I/O complete, NOW it's safe to advance WAL state
                     let mut commit_info = self.commit_info.write();
                     wal.commit_prepared_frames(&commit_info.prepared_frames);
+                    // Before the commit is visible: a reader that sees it finds the pages the
+                    // shared cache held (the hot ones) already at their new version.
+                    self.donate_commit_to_shared_cache(&commit_info.prepared_frames, wal);
                     wal.finalize_committed_pages(&commit_info.prepared_frames);
                     wal.finish_append_frames_commit()?;
                     self.dirty_pages.write().clear();
@@ -5714,6 +5717,37 @@ impl Pager {
                 if let Some(shared) = self.shared.shared_cache() {
                     shared.file_changed();
                 }
+            }
+        }
+    }
+
+    /// Offers the pages a commit wrote to the shared cache, each as its new frame's version, for
+    /// the pages the cache already holds (a page it does not hold is read from the WAL when a
+    /// reader wants it). Between `commit_prepared_frames` and `finish_append_frames_commit`:
+    /// the frames are durable and indexed, and no reader's snapshot reaches them yet. The pages
+    /// are in their final state (the transaction has ended its changes), and the cache takes its
+    /// own copy of the bytes.
+    fn donate_commit_to_shared_cache(&self, prepared: &[PreparedFrames], wal: &Arc<dyn Wal>) {
+        let Some(shared) = self.shared.shared_cache() else {
+            return;
+        };
+        let Some(wal_gen) = wal.frame_index_generation() else {
+            return;
+        };
+        for batch in prepared {
+            let appended = batch.metadata.iter().map(|(page, frame, _)| (page, *frame));
+            let rewritten = batch.overwritten.iter().map(|(page, frame)| (page, *frame));
+            for (page, frame) in appended.chain(rewritten) {
+                let Ok(page_no) = u32::try_from(page.get().id()) else {
+                    continue;
+                };
+                if !shared.cache.holds(page_no) {
+                    continue;
+                }
+                let bytes: Box<[u8]> = page.get_contents().as_slice().into();
+                shared
+                    .cache
+                    .donate(page_no, Version::frame(frame, wal_gen), bytes);
             }
         }
     }

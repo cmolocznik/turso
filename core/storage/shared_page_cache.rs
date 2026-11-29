@@ -194,6 +194,8 @@ pub struct CacheStats {
     pub inserts: u64,
     /// Entries a checkpoint made reachable as the database file's page as well.
     pub aliases: u64,
+    /// Commit pages that replaced an older version of a page the cache held.
+    pub donations: u64,
     pub evictions: u64,
     pub pinned_skipped: u64,
     pub bytes: u64,
@@ -375,6 +377,7 @@ pub struct SharedPageCache {
     misses: AtomicU64,
     inserts: AtomicU64,
     aliases: AtomicU64,
+    donations: AtomicU64,
     evictions: AtomicU64,
     pinned_skipped: AtomicU64,
 }
@@ -405,6 +408,7 @@ impl SharedPageCache {
             misses: AtomicU64::new(0),
             inserts: AtomicU64::new(0),
             aliases: AtomicU64::new(0),
+            donations: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
             pinned_skipped: AtomicU64::new(0),
         });
@@ -574,6 +578,7 @@ impl SharedPageCache {
                 let surplus = freed + admitted - bytes;
                 self.give_back(surplus);
                 self.inserts.fetch_add(1, Ordering::Relaxed);
+                self.donations.fetch_add(1, Ordering::Relaxed);
                 return Donation::Donated;
             }
             finish(guard);
@@ -688,6 +693,7 @@ impl SharedPageCache {
             misses: self.misses.load(Ordering::Relaxed),
             inserts: self.inserts.load(Ordering::Relaxed),
             aliases: self.aliases.load(Ordering::Relaxed),
+            donations: self.donations.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),
             pinned_skipped: self.pinned_skipped.load(Ordering::Relaxed),
             bytes,

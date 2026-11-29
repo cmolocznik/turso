@@ -235,8 +235,8 @@ impl CachePool {
         // Detached organizations still count: their Databases are alive and guaranteed.
         let floors = orgs
             .iter()
-            .fold(0u64, |sum, org| sum.saturating_add(org.cfg.floor));
-        if floors.saturating_add(cfg.floor) > self.cfg.budget {
+            .try_fold(cfg.floor, |sum, org| sum.checked_add(org.cfg.floor));
+        if floors.is_none_or(|floors| floors > self.cfg.budget) {
             return Err(PoolError::FloorsExceedPool);
         }
         let node = Arc::new(OrgNode {
@@ -386,12 +386,16 @@ impl CachePool {
 /// The bytes a Database could give right now beyond what concurrent evictions already count on:
 /// its shared pages, the cache's hint, its excess over its floor, less what is in flight.
 fn victim_room(db: &DbNode) -> u64 {
-    let evicting = db.evicting.load(Ordering::Acquire);
+    victim_room_raw(db).saturating_sub(db.evicting.load(Ordering::Acquire))
+}
+
+/// The same before the bytes in flight are subtracted: all a Database has above its floor that
+/// it could give.
+fn victim_room_raw(db: &DbNode) -> u64 {
     db.tier1
         .load(Ordering::Acquire)
         .min(db.evictable.load(Ordering::Acquire))
         .min(db.used().saturating_sub(db.cfg.floor))
-        .saturating_sub(evicting)
 }
 
 /// Bytes set aside to be evicted from a Database (and, from another organization, from its
@@ -410,7 +414,12 @@ impl Reservation {
     /// `protect_org`, for another organization) of its organization's excess over the
     /// organization's floor. `None` when nothing can be reserved.
     fn victim(victim: &Arc<DbNode>, want: u64, protect_org: bool) -> Option<Self> {
-        let db_take = Self::reserve(&victim.evicting, want, || victim_room_free(victim))?;
+        let db_take = Self::reserve(
+            &victim.evicting,
+            want,
+            || victim_room(victim),
+            || victim_room_raw(victim),
+        )?;
         let org = &victim.org;
         if !protect_org {
             return Some(Self {
@@ -421,12 +430,9 @@ impl Reservation {
                 take: db_take,
             });
         }
-        let org_free = || {
-            org.used()
-                .saturating_sub(org.cfg.floor)
-                .saturating_sub(org.evicting.load(Ordering::Acquire))
-        };
-        match Self::reserve(&org.evicting, db_take, org_free) {
+        let org_room = || org.used().saturating_sub(org.cfg.floor);
+        let org_free = || org_room().saturating_sub(org.evicting.load(Ordering::Acquire));
+        match Self::reserve(&org.evicting, db_take, org_free, org_room) {
             Some(org_take) => {
                 // The Database's reservation shrinks to what the organization allows.
                 if org_take < db_take {
@@ -447,31 +453,52 @@ impl Reservation {
         }
     }
 
-    /// Reserves up to `want` of the `free` bytes on `counter` in one atomic step.
-    fn reserve(counter: &AtomicU64, want: u64, free: impl Fn() -> u64) -> Option<u64> {
-        let mut current = counter.load(Ordering::Acquire);
-        loop {
-            let take = want.min(free());
-            if take == 0 {
-                return None;
+    /// Reserves up to `want` bytes on `counter`, never more than the `room` there is in all.
+    ///
+    /// `free` is the room net of what is reserved already, read first to size the claim; the
+    /// claim is then added with one atomic step and checked against `room` AFTER it: a
+    /// concurrent eviction that finished in between lowered the room (its bytes left the books
+    /// before its reservation did, and this addition synchronizes with that release), so the
+    /// excess is handed back. Checking before a compare-and-swap would let a stale view of
+    /// `free` pass (the counter is back to where it was: an ABA).
+    fn reserve(
+        counter: &AtomicU64,
+        want: u64,
+        free: impl Fn() -> u64,
+        room: impl Fn() -> u64,
+    ) -> Option<u64> {
+        let take = want.min(free());
+        if take == 0 {
+            return None;
+        }
+        let before = counter.fetch_add(take, Ordering::AcqRel);
+        let total = before.saturating_add(take);
+        let room_now = room();
+        if total <= room_now {
+            return Some(take);
+        }
+        let refund = (total - room_now).min(take);
+        sub_exact(counter, refund);
+        let kept = take - refund;
+        (kept > 0).then_some(kept)
+    }
+
+    /// Reserves exactly `want` or nothing.
+    fn reserve_exact(
+        counter: &AtomicU64,
+        want: u64,
+        free: impl Fn() -> u64,
+        room: impl Fn() -> u64,
+    ) -> bool {
+        match Self::reserve(counter, want, free, room) {
+            Some(taken) if taken == want => true,
+            Some(taken) => {
+                sub_exact(counter, taken);
+                false
             }
-            match counter.compare_exchange_weak(
-                current,
-                current.saturating_add(take),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(take),
-                Err(seen) => current = seen,
-            }
+            None => false,
         }
     }
-}
-
-/// What `Reservation::victim` may still reserve of a Database: `victim_room` already subtracts
-/// the bytes in flight.
-fn victim_room_free(db: &DbNode) -> u64 {
-    victim_room(db)
 }
 
 impl Drop for Reservation {
@@ -537,8 +564,8 @@ impl OrgHandle {
         let mut dbs = self.node.dbs.write();
         let floors = dbs
             .iter()
-            .fold(0u64, |sum, db| sum.saturating_add(db.cfg.floor));
-        if floors.saturating_add(cfg.floor) > self.node.cfg.floor {
+            .try_fold(cfg.floor, |sum, db| sum.checked_add(db.cfg.floor));
+        if floors.is_none_or(|floors| floors > self.node.cfg.floor) {
             return Err(PoolError::FloorsExceedOrganization);
         }
         let node = Arc::new(DbNode {
@@ -636,8 +663,19 @@ impl DbHandle {
         // claimed against it) is admitted whatever the caps and the budget say.
         let guaranteed = add_within(&db.claimed, bytes, db.cfg.floor);
         let claim = if guaranteed {
-            // A guaranteed claim may pass the organization's cap: floors nest inside it.
-            org.claimed.fetch_add(bytes, Ordering::AcqRel);
+            // A guaranteed claim passes the organization's cap only when its siblings have no
+            // clean pages to give back first (floors nest inside the cap).
+            if !add_within(&org.claimed, bytes, org.cfg.cap) {
+                let over = org
+                    .claimed
+                    .load(Ordering::Acquire)
+                    .saturating_add(bytes)
+                    .saturating_sub(org.cfg.cap);
+                pool.make_room(db, over, Scope::OwnOrganization);
+                if !add_within(&org.claimed, bytes, org.cfg.cap) {
+                    org.claimed.fetch_add(bytes, Ordering::AcqRel);
+                }
+            }
             Claim::new(db, bytes)
         } else {
             match self.claim_under_caps(bytes, kind) {
@@ -721,24 +759,20 @@ impl DbHandle {
             Kind::Tier1 => 0,
             Kind::Tier2 => db.cfg.readers_floor,
         };
-        let free = || {
-            db.tier1
-                .load(Ordering::Acquire)
-                .saturating_sub(protect)
-                .saturating_sub(db.evicting.load(Ordering::Acquire))
-        };
+        let room = || db.tier1.load(Ordering::Acquire).saturating_sub(protect);
+        let free = || room().saturating_sub(db.evicting.load(Ordering::Acquire));
         if over == 0 || free() < over {
             return;
         }
-        let Some(taken) = Reservation::reserve(&db.evicting, over, free) else {
+        if !Reservation::reserve_exact(&db.evicting, over, free, room) {
             return;
-        };
+        }
         let reservation = Reservation {
             db: self.node.clone(),
             org: None,
-            db_take: taken,
+            db_take: over,
             org_take: 0,
-            take: taken,
+            take: over,
         };
         if let Some(member) = db.member.upgrade() {
             member.evict_bytes(reservation.take, reservation.take);
@@ -758,9 +792,12 @@ impl DbHandle {
 
     /// Notes that this Database was used just now (it is not idle).
     pub fn touch(&self) {
-        self.node
-            .last_access
-            .store(self.pool.now(), Ordering::Release);
+        // Hot read paths call this: store only when the epoch moved, so a hit does not dirty
+        // the Database's cache line more than once an epoch.
+        let now = self.pool.now();
+        if self.node.last_access.load(Ordering::Relaxed) != now {
+            self.node.last_access.store(now, Ordering::Release);
+        }
     }
 
     /// The cache's count of clean, unpinned bytes it could give up.
@@ -1970,6 +2007,120 @@ mod tests {
         ledger.note_charged(u64::MAX);
         assert_eq!(ledger.charged(), u64::MAX);
         ledger.release(u64::MAX);
+    }
+
+    #[test]
+    fn a_stale_view_of_the_room_cannot_reserve_bytes_a_finished_eviction_already_took() {
+        // A-575 (the ABA): thread 1 sized its claim from `free() == 20` and was suspended before
+        // it added it; meanwhile another reservation took the 20, evicted them (the room fell to
+        // zero), and ended (the counter is back at 0). Thread 1 must not then evict from below the
+        // floor. `free` simulates that interleaving on its first call.
+        let counter = AtomicU64::new(0);
+        let room = AtomicU64::new(20);
+        let first = std::cell::Cell::new(true);
+        let taken = Reservation::reserve(
+            &counter,
+            20,
+            || {
+                let stale = room.load(Ordering::Acquire);
+                if first.replace(false) {
+                    counter.fetch_add(20, Ordering::AcqRel); // the other reservation
+                    room.store(0, Ordering::Release); // its eviction finished: nothing is left
+                    counter.fetch_sub(20, Ordering::AcqRel); // and it ended
+                }
+                stale
+            },
+            || room.load(Ordering::Acquire),
+        );
+        assert_eq!(taken, None, "the room was gone: nothing may be reserved");
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            0,
+            "and nothing stays reserved"
+        );
+    }
+
+    #[test]
+    fn reservations_share_the_room_between_them_and_hand_back_the_excess() {
+        let counter = AtomicU64::new(5);
+        // The room is 10 in all, 5 of it reserved already; a stale view says 20 are free.
+        let taken = Reservation::reserve(&counter, 20, || 20, || 10);
+        assert_eq!(taken, Some(5));
+        assert_eq!(counter.load(Ordering::Acquire), 10);
+        assert_eq!(Reservation::reserve(&counter, 1, || 1, || 10), None);
+        assert_eq!(counter.load(Ordering::Acquire), 10);
+        // An exact reservation takes all of what it wants or nothing.
+        let counter = AtomicU64::new(0);
+        assert!(!Reservation::reserve_exact(&counter, 30, || 30, || 20));
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            0,
+            "the partial was handed back"
+        );
+        assert!(Reservation::reserve_exact(&counter, 20, || 20, || 20));
+        assert_eq!(counter.load(Ordering::Acquire), 20);
+    }
+
+    #[test]
+    fn a_guaranteed_request_takes_back_from_its_siblings_before_it_passes_the_organization_cap() {
+        // A-576: an organization with floor = cap = 20 MiB and ten Databases of floor 2 MiB.
+        let pool = pool(200 * MIB);
+        let x = org(&pool, 20 * MIB, 20 * MIB);
+        let dbs: Vec<Arc<Mock>> = (0..10).map(|_| db(&x, 2 * MIB, 20 * MIB)).collect();
+        assert_eq!(dbs[0].load(20 * MIB), Admission::Granted); // the organization is at its cap
+        for d in &dbs[1..] {
+            assert_eq!(d.load(2 * MIB), Admission::Granted, "its own floor");
+        }
+        assert_eq!(
+            x.used(),
+            20 * MIB,
+            "the first Database gave back what the others' floors took"
+        );
+        assert_eq!(dbs[0].handle.get().unwrap().tier1(), 2 * MIB);
+        for d in &dbs[1..] {
+            assert_eq!(d.handle.get().unwrap().tier1(), 2 * MIB);
+        }
+    }
+
+    #[test]
+    fn floors_that_overflow_a_u64_are_refused() {
+        let pool = CachePool::new(PoolConfig {
+            budget: u64::MAX,
+            spill_high_water: u64::MAX,
+            idle_epochs: 2,
+            writer_min_bytes: 0,
+        });
+        let a = pool
+            .register_org(OrgConfig {
+                floor: u64::MAX,
+                cap: u64::MAX,
+                weight: 1,
+            })
+            .unwrap();
+        assert_eq!(
+            pool.register_org(OrgConfig {
+                floor: 1,
+                cap: 1,
+                weight: 1
+            })
+            .err(),
+            Some(PoolError::FloorsExceedPool),
+            "u64::MAX + 1 is not below u64::MAX"
+        );
+        let _first = db(&a, u64::MAX, u64::MAX);
+        let member: Weak<dyn PoolMember> = Weak::<Mock>::new() as Weak<dyn PoolMember>;
+        assert_eq!(
+            a.register_db(
+                DbConfig {
+                    floor: 1,
+                    cap: 1,
+                    readers_floor: 0
+                },
+                member
+            )
+            .err(),
+            Some(PoolError::FloorsExceedOrganization)
+        );
     }
 
     /// The oracle: random admissions, releases, idleness and Database churn across organizations,

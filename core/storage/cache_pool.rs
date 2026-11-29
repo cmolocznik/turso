@@ -30,7 +30,7 @@
 //!   whichever of a release, a ledger or a drop takes it out of its tier first;
 //! - a claim or a reservation is a guard: a panic in a member's eviction leaks nothing.
 
-use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::sync::{Arc, RwLock, Weak};
 
 /// A Database's cache, as the pool sees it.
@@ -119,7 +119,10 @@ pub enum Admission {
 
 /// An organization: a level of the budget tree.
 struct OrgNode {
-    cfg: OrgConfig,
+    /// The limits, which `OrgHandle::set_limits` may change while admissions run.
+    floor: AtomicU64,
+    cap: AtomicU64,
+    weight: AtomicU32,
     /// The bytes its Databases hold.
     committed: AtomicU64,
     /// `committed` plus admissions in flight: what the cap is measured against.
@@ -133,7 +136,10 @@ struct OrgNode {
 
 /// A Database: a leaf of the budget tree.
 struct DbNode {
-    cfg: DbConfig,
+    /// The limits, which `DbHandle::set_limits` may change while admissions run.
+    floor: AtomicU64,
+    cap: AtomicU64,
+    readers_floor: AtomicU64,
     org: Arc<OrgNode>,
     /// The bytes this Database holds (`tier1 + tier2`): what a floor is measured against.
     committed: AtomicU64,
@@ -154,6 +160,26 @@ struct DbNode {
 }
 
 impl DbNode {
+    fn floor(&self) -> u64 {
+        self.floor.load(Ordering::Acquire)
+    }
+
+    fn cap(&self) -> u64 {
+        self.cap.load(Ordering::Acquire)
+    }
+
+    fn readers_floor(&self) -> u64 {
+        self.readers_floor.load(Ordering::Acquire)
+    }
+
+    fn limits(&self) -> DbConfig {
+        DbConfig {
+            floor: self.floor(),
+            cap: self.cap(),
+            readers_floor: self.readers_floor(),
+        }
+    }
+
     fn used(&self) -> u64 {
         self.committed.load(Ordering::Acquire)
     }
@@ -167,6 +193,26 @@ impl DbNode {
 }
 
 impl OrgNode {
+    fn floor(&self) -> u64 {
+        self.floor.load(Ordering::Acquire)
+    }
+
+    fn cap(&self) -> u64 {
+        self.cap.load(Ordering::Acquire)
+    }
+
+    fn weight(&self) -> u32 {
+        self.weight.load(Ordering::Acquire)
+    }
+
+    fn limits(&self) -> OrgConfig {
+        OrgConfig {
+            floor: self.floor(),
+            cap: self.cap(),
+            weight: self.weight(),
+        }
+    }
+
     fn used(&self) -> u64 {
         self.committed.load(Ordering::Acquire)
     }
@@ -189,12 +235,14 @@ struct Candidate {
 }
 
 /// Where a request for room may look.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Scope {
+#[derive(Clone, Copy)]
+enum Scope<'a> {
     /// Any organization above its floor, and any Database above its floor.
     Anywhere,
     /// Only the requester's own organization's other Databases, above their floors.
     OwnOrganization,
+    /// Only this organization's Databases above their floors (no requester: a limit was lowered).
+    Organization(&'a Arc<OrgNode>),
 }
 
 /// How many admissions make an epoch (the pool's coarse clock for idleness).
@@ -235,12 +283,14 @@ impl CachePool {
         // Detached organizations still count: their Databases are alive and guaranteed.
         let floors = orgs
             .iter()
-            .try_fold(cfg.floor, |sum, org| sum.checked_add(org.cfg.floor));
+            .try_fold(cfg.floor, |sum, org| sum.checked_add(org.floor()));
         if floors.is_none_or(|floors| floors > self.cfg.budget) {
             return Err(PoolError::FloorsExceedPool);
         }
         let node = Arc::new(OrgNode {
-            cfg,
+            floor: AtomicU64::new(cfg.floor),
+            cap: AtomicU64::new(cfg.cap),
+            weight: AtomicU32::new(cfg.weight),
             committed: AtomicU64::new(0),
             claimed: AtomicU64::new(0),
             evicting: AtomicU64::new(0),
@@ -298,33 +348,37 @@ impl CachePool {
     /// first, then by distance above the floor. Looks at committed bytes only.
     fn pick_victim(
         &self,
-        requester: &DbNode,
-        scope: Scope,
+        requester: Option<&DbNode>,
+        scope: Scope<'_>,
         asked_in_vain: &[Arc<DbNode>],
     ) -> Option<Arc<DbNode>> {
         let now = self.now();
         let orgs = self.orgs.read();
         let mut best: Option<Candidate> = None;
+        let home: Option<&Arc<OrgNode>> = match scope {
+            Scope::Organization(org) => Some(org),
+            _ => requester.map(|r| &r.org),
+        };
         for org in orgs.iter() {
-            let same_org = Arc::ptr_eq(org, &requester.org);
-            if scope == Scope::OwnOrganization && !same_org {
+            let same_org = home.is_some_and(|home| Arc::ptr_eq(org, home));
+            if matches!(scope, Scope::OwnOrganization | Scope::Organization(_)) && !same_org {
                 continue;
             }
             let org_used = org.used();
             // Another organization keeps its floor; the requester's own may rebalance.
-            if !same_org && org_used <= org.cfg.floor {
+            if !same_org && org_used <= org.floor() {
                 continue;
             }
-            let org_excess = org_used.saturating_sub(org.cfg.floor) as u128;
+            let org_excess = org_used.saturating_sub(org.floor()) as u128;
             let dbs = org.dbs.read();
             for db in dbs.iter() {
-                if std::ptr::eq(Arc::as_ptr(db), requester as *const DbNode)
+                if requester.is_some_and(|r| std::ptr::eq(Arc::as_ptr(db), r as *const DbNode))
                     || asked_in_vain.iter().any(|asked| Arc::ptr_eq(asked, db))
                 {
                     continue;
                 }
                 let used = db.used();
-                if used <= db.cfg.floor || victim_room(db) == 0 {
+                if used <= db.floor() || victim_room(db) == 0 {
                     continue;
                 }
                 let idle = now.saturating_sub(db.last_access.load(Ordering::Acquire))
@@ -335,8 +389,8 @@ impl CachePool {
                 let score = if idle {
                     (1u8, victim_room(db) as u128, 0, 0)
                 } else {
-                    let scaled = org_excess * (u32::MAX as u128) / org.cfg.weight as u128;
-                    (0u8, 0, scaled, (used - db.cfg.floor) as u128)
+                    let scaled = org_excess * (u32::MAX as u128) / org.weight() as u128;
+                    (0u8, 0, scaled, (used - db.floor()) as u128)
                 };
                 if best.as_ref().is_none_or(|current| score > current.score) {
                     best = Some(Candidate {
@@ -350,7 +404,7 @@ impl CachePool {
     }
 
     /// Takes `need` bytes back from others for `requester`; returns the bytes freed.
-    fn make_room(&self, requester: &DbNode, need: u64, scope: Scope) -> u64 {
+    fn make_room(&self, requester: Option<&DbNode>, need: u64, scope: Scope<'_>) -> u64 {
         let mut freed = 0;
         // Members that had nothing to give when asked (or whose share was taken by others'
         // reservations): not asked again in this admission; their hint is theirs to keep.
@@ -363,7 +417,10 @@ impl CachePool {
             let Some(victim) = self.pick_victim(requester, scope, &asked_in_vain) else {
                 break;
             };
-            let same_org = Arc::ptr_eq(&victim.org, &requester.org);
+            let same_org = match scope {
+                Scope::Organization(org) => Arc::ptr_eq(&victim.org, org),
+                _ => requester.is_some_and(|r| Arc::ptr_eq(&victim.org, &r.org)),
+            };
             let Some(reservation) = Reservation::victim(&victim, need - freed, !same_org) else {
                 asked_in_vain.push(victim);
                 continue;
@@ -395,7 +452,7 @@ fn victim_room_raw(db: &DbNode) -> u64 {
     db.tier1
         .load(Ordering::Acquire)
         .min(db.evictable.load(Ordering::Acquire))
-        .min(db.used().saturating_sub(db.cfg.floor))
+        .min(db.used().saturating_sub(db.floor()))
 }
 
 /// Bytes set aside to be evicted from a Database (and, from another organization, from its
@@ -430,7 +487,7 @@ impl Reservation {
                 take: db_take,
             });
         }
-        let org_room = || org.used().saturating_sub(org.cfg.floor);
+        let org_room = || org.used().saturating_sub(org.floor());
         let org_free = || org_room().saturating_sub(org.evicting.load(Ordering::Acquire));
         match Self::reserve(&org.evicting, db_take, org_free, org_room) {
             Some(org_take) => {
@@ -564,12 +621,14 @@ impl OrgHandle {
         let mut dbs = self.node.dbs.write();
         let floors = dbs
             .iter()
-            .try_fold(cfg.floor, |sum, db| sum.checked_add(db.cfg.floor));
-        if floors.is_none_or(|floors| floors > self.node.cfg.floor) {
+            .try_fold(cfg.floor, |sum, db| sum.checked_add(db.floor()));
+        if floors.is_none_or(|floors| floors > self.node.floor()) {
             return Err(PoolError::FloorsExceedOrganization);
         }
         let node = Arc::new(DbNode {
-            cfg,
+            floor: AtomicU64::new(cfg.floor),
+            cap: AtomicU64::new(cfg.cap),
+            readers_floor: AtomicU64::new(cfg.readers_floor),
             org: self.node.clone(),
             committed: AtomicU64::new(0),
             claimed: AtomicU64::new(0),
@@ -591,6 +650,54 @@ impl OrgHandle {
     /// The bytes this organization holds now.
     pub fn used(&self) -> u64 {
         self.node.used()
+    }
+
+    /// The limits now in force.
+    pub fn limits(&self) -> OrgConfig {
+        self.node.limits()
+    }
+
+    /// Changes this organization's floor, cap and weight while it is in use. Validated exactly as
+    /// registration is, and all or nothing: a refusal (`BadConfig`, `FloorsExceedPool`,
+    /// `FloorsExceedOrganization` when the new floor is below its open Databases' floors) leaves
+    /// the old limits in force and changes nothing else.
+    ///
+    /// Lowering the cap below the bytes held does not fail: the clean, unpinned shared pages of
+    /// its Databases above their floors are evicted down to it before this returns, and the rest
+    /// (a writer's private pages, pages a reader still holds) drain as writers spill and readers
+    /// let go; admissions above the cap are refused until then. Raising a floor guarantees the
+    /// bytes from then on (it does not fetch them); lowering one ends the guarantee at once.
+    pub fn set_limits(&self, cfg: OrgConfig) -> Result<(), PoolError> {
+        if cfg.cap < cfg.floor || cfg.weight == 0 {
+            return Err(PoolError::BadConfig);
+        }
+        {
+            // The same locks, in the same order, as registering and dropping.
+            let orgs = self.pool.orgs.write();
+            let dbs = self.node.dbs.write();
+            let floors = orgs
+                .iter()
+                .filter(|org| !Arc::ptr_eq(org, &self.node))
+                .try_fold(cfg.floor, |sum, org| sum.checked_add(org.floor()));
+            if floors.is_none_or(|floors| floors > self.pool.cfg.budget) {
+                return Err(PoolError::FloorsExceedPool);
+            }
+            let children = dbs
+                .iter()
+                .try_fold(0u64, |sum, db| sum.checked_add(db.floor()));
+            if children.is_none_or(|children| children > cfg.floor) {
+                return Err(PoolError::FloorsExceedOrganization);
+            }
+            self.node.floor.store(cfg.floor, Ordering::Release);
+            self.node.cap.store(cfg.cap, Ordering::Release);
+            self.node.weight.store(cfg.weight, Ordering::Release);
+        }
+        let over = self.node.used().saturating_sub(cfg.cap);
+        if over > 0 {
+            self.pool
+                .make_room(None, over, Scope::Organization(&self.node));
+        }
+        Ok(())
     }
 }
 
@@ -656,23 +763,23 @@ impl DbHandle {
             pool.advance_epoch();
         }
         // A request no state of the tree could satisfy is refused before anything is evicted.
-        if bytes > db.cfg.cap || bytes > org.cfg.cap {
+        if bytes > db.cap() || bytes > org.cap() {
             return Admission::Refused(Refusal::AtCap);
         }
         // The guarantee first: a request that fits the Database's floor (counting everything
         // claimed against it) is admitted whatever the caps and the budget say.
-        let guaranteed = add_within(&db.claimed, bytes, db.cfg.floor);
+        let guaranteed = add_within(&db.claimed, bytes, db.floor());
         let claim = if guaranteed {
             // A guaranteed claim passes the organization's cap only when its siblings have no
             // clean pages to give back first (floors nest inside the cap).
-            if !add_within(&org.claimed, bytes, org.cfg.cap) {
+            if !add_within(&org.claimed, bytes, org.cap()) {
                 let over = org
                     .claimed
                     .load(Ordering::Acquire)
                     .saturating_add(bytes)
-                    .saturating_sub(org.cfg.cap);
-                pool.make_room(db, over, Scope::OwnOrganization);
-                if !add_within(&org.claimed, bytes, org.cfg.cap) {
+                    .saturating_sub(org.cap());
+                pool.make_room(Some(db), over, Scope::OwnOrganization);
+                if !add_within(&org.claimed, bytes, org.cap()) {
                     org.claimed.fetch_add(bytes, Ordering::AcqRel);
                 }
             }
@@ -691,7 +798,7 @@ impl DbHandle {
                 return Admission::Refused(Refusal::PoolFull);
             }
             let need = pool.used().saturating_add(bytes).saturating_sub(budget);
-            pool.make_room(db, need, Scope::Anywhere);
+            pool.make_room(Some(db), need, Scope::Anywhere);
             if !add_within(&pool.used, bytes, budget) {
                 if !guaranteed {
                     return Admission::Refused(Refusal::PoolFull);
@@ -716,7 +823,7 @@ impl DbHandle {
         let db = &*self.node;
         let org = &*db.org;
         for attempt in 0..2 {
-            if !add_within(&db.claimed, bytes, db.cfg.cap) {
+            if !add_within(&db.claimed, bytes, db.cap()) {
                 if attempt == 1 {
                     return Err(Refusal::AtCap);
                 }
@@ -724,11 +831,11 @@ impl DbHandle {
                     .claimed
                     .load(Ordering::Acquire)
                     .saturating_add(bytes)
-                    .saturating_sub(db.cfg.cap);
+                    .saturating_sub(db.cap());
                 self.make_room_in_own_cache(over, kind);
                 continue;
             }
-            if add_within(&org.claimed, bytes, org.cfg.cap) {
+            if add_within(&org.claimed, bytes, org.cap()) {
                 return Ok(Claim::new(db, bytes));
             }
             // The organization is at its cap: undo the Database's claim, rebalance among the
@@ -741,8 +848,8 @@ impl DbHandle {
                 .claimed
                 .load(Ordering::Acquire)
                 .saturating_add(bytes)
-                .saturating_sub(org.cfg.cap);
-            let freed = self.pool.make_room(db, over, Scope::OwnOrganization);
+                .saturating_sub(org.cap());
+            let freed = self.pool.make_room(Some(db), over, Scope::OwnOrganization);
             if freed < over {
                 self.make_room_in_own_cache(over - freed, kind);
             }
@@ -757,7 +864,7 @@ impl DbHandle {
         let db = &*self.node;
         let protect = match kind {
             Kind::Tier1 => 0,
-            Kind::Tier2 => db.cfg.readers_floor,
+            Kind::Tier2 => db.readers_floor(),
         };
         let room = || db.tier1.load(Ordering::Acquire).saturating_sub(protect);
         let free = || room().saturating_sub(db.evicting.load(Ordering::Acquire));
@@ -817,12 +924,74 @@ impl DbHandle {
         self.node.used()
     }
 
+    /// The limits now in force.
+    pub fn limits(&self) -> DbConfig {
+        self.node.limits()
+    }
+
+    /// Changes this Database's floor, cap and readers' floor while it is in use. Validated as
+    /// registration is, and all or nothing: a refusal (`BadConfig`, or `FloorsExceedOrganization`
+    /// when its organization's floor cannot hold the new floor beside its siblings') leaves the
+    /// old limits in force and changes nothing else.
+    ///
+    /// Lowering the cap below the bytes held does not fail: its clean, unpinned shared pages are
+    /// evicted down to it before this returns, and the rest (private pages, pages a reader
+    /// holds) drain as the writer spills (`should_spill` says so while it is over) and readers
+    /// let go; admissions above the cap are refused until then. Raising the floor guarantees the
+    /// bytes from then on (it does not fetch them); lowering it ends the guarantee at once.
+    pub fn set_limits(&self, cfg: DbConfig) -> Result<(), PoolError> {
+        if cfg.cap < cfg.floor || cfg.readers_floor > cfg.floor {
+            return Err(PoolError::BadConfig);
+        }
+        {
+            let dbs = self.node.org.dbs.write();
+            let floors = dbs
+                .iter()
+                .filter(|db| !Arc::ptr_eq(db, &self.node))
+                .try_fold(cfg.floor, |sum, db| sum.checked_add(db.floor()));
+            if floors.is_none_or(|floors| floors > self.node.org.floor()) {
+                return Err(PoolError::FloorsExceedOrganization);
+            }
+            self.node.floor.store(cfg.floor, Ordering::Release);
+            self.node.cap.store(cfg.cap, Ordering::Release);
+            self.node
+                .readers_floor
+                .store(cfg.readers_floor, Ordering::Release);
+        }
+        let over = self.node.used().saturating_sub(cfg.cap);
+        if over > 0 {
+            self.evict_own_up_to(over);
+        }
+        Ok(())
+    }
+
+    /// Evicts up to `want` bytes of this Database's own clean shared pages (all it can, not all
+    /// or nothing), reserved like any other eviction.
+    fn evict_own_up_to(&self, want: u64) {
+        let db = &*self.node;
+        let room = || db.tier1.load(Ordering::Acquire);
+        let free = || room().saturating_sub(db.evicting.load(Ordering::Acquire));
+        let Some(taken) = Reservation::reserve(&db.evicting, want, free, room) else {
+            return;
+        };
+        let reservation = Reservation {
+            db: self.node.clone(),
+            org: None,
+            db_take: taken,
+            org_take: 0,
+            take: taken,
+        };
+        if let Some(member) = db.member.upgrade() {
+            member.evict_bytes(reservation.take, reservation.take);
+        }
+    }
+
     /// Whether a writer of this Database should spill now: its Database or organization is at
     /// its cap, or the pool is above its high-water mark and the writer holds more than the
     /// minimum a writer is allowed to keep (a tiny writer never spills for the pool's sake).
     pub fn should_spill(&self) -> bool {
         let db = &*self.node;
-        if db.used() >= db.cfg.cap || db.org.used() >= db.org.cfg.cap {
+        if db.used() >= db.cap() || db.org.used() >= db.org.cap() {
             return true;
         }
         self.pool.used() >= self.pool.cfg.spill_high_water
@@ -2121,6 +2290,279 @@ mod tests {
             .err(),
             Some(PoolError::FloorsExceedOrganization)
         );
+    }
+
+    fn org_cfg(floor: u64, cap: u64) -> OrgConfig {
+        OrgConfig {
+            floor,
+            cap,
+            weight: 1,
+        }
+    }
+
+    fn db_cfg(floor: u64, cap: u64) -> DbConfig {
+        DbConfig {
+            floor,
+            cap,
+            readers_floor: floor / 2,
+        }
+    }
+
+    #[test]
+    fn an_organization_floor_follows_the_brains_that_open_and_close() {
+        // WorkReef's rule: raise the organization floor before opening a brain, lower it after
+        // closing one; a refusal is by name and changes nothing.
+        let pool = pool(100 * MIB);
+        let a = org(&pool, 10 * MIB, 100 * MIB);
+        let first = db(&a, 10 * MIB, 100 * MIB);
+        let member: Weak<dyn PoolMember> = Weak::<Mock>::new() as Weak<dyn PoolMember>;
+        assert_eq!(
+            a.register_db(db_cfg(5 * MIB, 50 * MIB), member.clone())
+                .err(),
+            Some(PoolError::FloorsExceedOrganization)
+        );
+        a.set_limits(org_cfg(15 * MIB, 100 * MIB)).unwrap();
+        assert_eq!(a.limits().floor, 15 * MIB);
+        let second = a.register_db(db_cfg(5 * MIB, 50 * MIB), member).unwrap();
+        // Lowering below its open Databases' floors is refused, whole.
+        assert_eq!(
+            a.set_limits(org_cfg(10 * MIB, 90 * MIB)),
+            Err(PoolError::FloorsExceedOrganization)
+        );
+        assert_eq!(a.limits().floor, 15 * MIB, "the old floor stands");
+        assert_eq!(a.limits().cap, 100 * MIB, "and the old cap with it");
+        drop(second);
+        a.set_limits(org_cfg(10 * MIB, 90 * MIB)).unwrap();
+        assert_eq!(a.limits().cap, 90 * MIB);
+        drop(first);
+    }
+
+    #[test]
+    fn an_organization_floor_cannot_be_raised_past_the_pool_and_lowering_frees_room_for_others() {
+        let pool = pool(100 * MIB);
+        let a = org(&pool, 60 * MIB, 100 * MIB);
+        let b = org(&pool, 30 * MIB, 100 * MIB);
+        assert_eq!(
+            a.set_limits(org_cfg(80 * MIB, 100 * MIB)),
+            Err(PoolError::FloorsExceedPool)
+        );
+        assert_eq!(a.limits().floor, 60 * MIB);
+        assert_eq!(
+            a.set_limits(org_cfg(10 * MIB, 5 * MIB)),
+            Err(PoolError::BadConfig)
+        );
+        assert_eq!(
+            a.set_limits(OrgConfig {
+                floor: 1,
+                cap: 2,
+                weight: 0
+            }),
+            Err(PoolError::BadConfig)
+        );
+        assert_eq!(
+            pool.register_org(org_cfg(20 * MIB, 50 * MIB)).err(),
+            Some(PoolError::FloorsExceedPool)
+        );
+        a.set_limits(org_cfg(40 * MIB, 100 * MIB)).unwrap();
+        let c = pool.register_org(org_cfg(20 * MIB, 50 * MIB)).unwrap();
+        // u64 overflow is a refusal, not a wrap.
+        assert_eq!(
+            b.set_limits(org_cfg(u64::MAX, u64::MAX)),
+            Err(PoolError::FloorsExceedPool)
+        );
+        drop(c);
+    }
+
+    #[test]
+    fn a_database_floor_grows_within_its_organization_and_the_guarantee_follows() {
+        let pool = pool(100 * MIB);
+        let a = org(&pool, 30 * MIB, 100 * MIB);
+        let other = org(&pool, 0, 200 * MIB);
+        let one = db(&a, 5 * MIB, 100 * MIB);
+        let two = db(&a, 5 * MIB, 100 * MIB);
+        let hog = db(&other, 0, 200 * MIB);
+        hog.handle
+            .get()
+            .unwrap()
+            .charge_forced(150 * MIB, Kind::Tier2); // the pool is over budget
+        let h = one.handle.get().unwrap();
+        assert_eq!(one.load(5 * MIB), Admission::GrantedOverBudget);
+        assert_eq!(
+            one.load(1),
+            Admission::Refused(Refusal::PoolFull),
+            "beyond its floor, nothing"
+        );
+        // Past what the organization can hold beside its sibling: refused, nothing changed.
+        assert_eq!(
+            h.set_limits(db_cfg(30 * MIB, 100 * MIB)),
+            Err(PoolError::FloorsExceedOrganization)
+        );
+        assert_eq!(h.limits().floor, 5 * MIB);
+        assert_eq!(one.load(1), Admission::Refused(Refusal::PoolFull));
+        // Within it: from then on the larger floor is guaranteed.
+        h.set_limits(db_cfg(25 * MIB, 100 * MIB)).unwrap();
+        assert_eq!(one.load(20 * MIB), Admission::GrantedOverBudget);
+        assert_eq!(h.tier1(), 25 * MIB);
+        assert_eq!(
+            h.set_limits(DbConfig {
+                floor: 9,
+                cap: 5,
+                readers_floor: 1
+            }),
+            Err(PoolError::BadConfig)
+        );
+        assert_eq!(
+            h.set_limits(DbConfig {
+                floor: 5,
+                cap: 9,
+                readers_floor: 6
+            }),
+            Err(PoolError::BadConfig)
+        );
+        drop(two);
+    }
+
+    #[test]
+    fn lowering_a_floor_ends_the_guarantee_at_once() {
+        let pool = pool(100 * MIB);
+        let a = org(&pool, 20 * MIB, 100 * MIB);
+        let b = org(&pool, 0, 100 * MIB);
+        let held = db(&a, 20 * MIB, 100 * MIB);
+        let asker = db(&b, 0, 100 * MIB);
+        assert_eq!(held.load(100 * MIB), Admission::Granted);
+        assert_eq!(asker.load(10 * MIB), Admission::Granted); // from its excess over 20 MiB
+        assert_eq!(held.handle.get().unwrap().tier1(), 90 * MIB);
+        held.handle
+            .get()
+            .unwrap()
+            .set_limits(db_cfg(0, 100 * MIB))
+            .unwrap();
+        a.set_limits(org_cfg(0, 100 * MIB)).unwrap();
+        assert_eq!(
+            asker.load(80 * MIB),
+            Admission::Granted,
+            "nothing is guaranteed to it now"
+        );
+        assert_eq!(held.handle.get().unwrap().tier1(), 10 * MIB);
+    }
+
+    #[test]
+    fn lowering_a_database_cap_evicts_what_it_can_before_returning_and_the_rest_drains() {
+        let pool = pool(100 * MIB);
+        let a = org(&pool, 0, 100 * MIB);
+        let d = db(&a, 0, 100 * MIB);
+        let h = d.handle.get().unwrap();
+        assert_eq!(d.load(40 * MIB), Admission::Granted); // clean shared pages
+        assert_eq!(h.admit(30 * MIB, Kind::Tier2), Admission::Granted); // a writer's private bytes
+        h.set_limits(db_cfg(0, 50 * MIB)).unwrap();
+        assert_eq!(
+            h.tier1(),
+            20 * MIB,
+            "evicted down to the new cap before it returned"
+        );
+        assert_eq!(h.tier2(), 30 * MIB, "private bytes are not touched");
+        assert_eq!(pool.used(), 50 * MIB);
+        // Lower again, below what private bytes alone hold: it evicts all it can and no more.
+        h.set_limits(db_cfg(0, 10 * MIB)).unwrap();
+        assert_eq!(h.tier1(), 0);
+        assert_eq!(h.tier2(), 30 * MIB);
+        assert!(h.should_spill(), "the writer is told to spill");
+        assert_eq!(
+            h.admit(MIB, Kind::Tier2),
+            Admission::Refused(Refusal::AtCap)
+        );
+        assert_eq!(d.load(MIB), Admission::Refused(Refusal::AtCap));
+        // The writer spills: the limit is met again, and admissions resume.
+        h.release(25 * MIB, Kind::Tier2);
+        assert!(!h.should_spill());
+        assert_eq!(d.load(MIB), Admission::Granted);
+    }
+
+    #[test]
+    fn lowering_an_organization_cap_evicts_from_its_databases_above_their_floors_only() {
+        let pool = pool(200 * MIB);
+        let x = org(&pool, 20 * MIB, 100 * MIB);
+        let y = org(&pool, 0, 100 * MIB);
+        let x1 = db(&x, 10 * MIB, 100 * MIB);
+        let x2 = db(&x, 10 * MIB, 100 * MIB);
+        let y1 = db(&y, 0, 100 * MIB);
+        assert_eq!(x1.load(40 * MIB), Admission::Granted);
+        assert_eq!(x2.load(30 * MIB), Admission::Granted);
+        assert_eq!(y1.load(60 * MIB), Admission::Granted);
+        x.set_limits(org_cfg(20 * MIB, 40 * MIB)).unwrap();
+        assert_eq!(x.used(), 40 * MIB, "shed down to the new cap");
+        assert!(x1.handle.get().unwrap().tier1() >= 10 * MIB);
+        assert!(x2.handle.get().unwrap().tier1() >= 10 * MIB);
+        assert_eq!(
+            y1.handle.get().unwrap().tier1(),
+            60 * MIB,
+            "another organization is untouched"
+        );
+        // Below what its Databases' floors allow it to shed: it stops at the floors.
+        x.set_limits(org_cfg(20 * MIB, 20 * MIB)).unwrap();
+        assert_eq!(x.used(), 20 * MIB);
+        assert_eq!(x1.handle.get().unwrap().tier1(), 10 * MIB);
+        assert_eq!(x2.handle.get().unwrap().tier1(), 10 * MIB);
+    }
+
+    #[test]
+    fn changing_limits_while_admissions_run_keeps_the_books_exact() {
+        let pool = pool(64 * MIB);
+        let a = org(&pool, 8 * MIB, 64 * MIB);
+        let b = org(&pool, 8 * MIB, 64 * MIB);
+        let dbs: Vec<Arc<Mock>> = vec![
+            db(&a, 4 * MIB, 64 * MIB),
+            db(&a, 4 * MIB, 64 * MIB),
+            db(&b, 8 * MIB, 64 * MIB),
+        ];
+        let stop = crate::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for t in 0..4u64 {
+                let (dbs, stop) = (&dbs, &stop);
+                scope.spawn(move || {
+                    let mut x = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(t + 1);
+                    while !stop.load(Ordering::Acquire) {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        let d = &dbs[(x % 3) as usize];
+                        if (x >> 8) % 3 == 0 {
+                            let h = d.handle.get().unwrap();
+                            let give = d.clean.load(Ordering::Acquire).min(MIB);
+                            let taken = d
+                                .clean
+                                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                                    Some(c.saturating_sub(give))
+                                })
+                                .unwrap()
+                                .min(give);
+                            h.release(taken, Kind::Tier1);
+                        } else {
+                            d.load(MIB);
+                        }
+                    }
+                });
+            }
+            for round in 0..300u64 {
+                let cap = if round % 2 == 0 { 64 * MIB } else { 12 * MIB };
+                let _ = dbs[0]
+                    .handle
+                    .get()
+                    .unwrap()
+                    .set_limits(db_cfg(4 * MIB, cap));
+                let _ = a.set_limits(org_cfg(
+                    8 * MIB,
+                    if round % 3 == 0 { 20 * MIB } else { 64 * MIB },
+                ));
+                let _ = b.set_limits(org_cfg(8 * MIB + (round % 4) * MIB, 64 * MIB));
+            }
+            stop.store(true, Ordering::Release);
+        });
+        let sum: u64 = dbs.iter().map(|d| d.handle.get().unwrap().used()).sum();
+        assert_eq!(sum, pool.used(), "the books balance");
+        assert_eq!(a.used() + b.used(), pool.used());
+        drop(dbs);
+        assert_eq!(pool.used(), 0);
     }
 
     /// The oracle: random admissions, releases, idleness and Database churn across organizations,

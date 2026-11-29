@@ -75,6 +75,11 @@ impl Version {
         self.is_db_file().then_some(self.epoch)
     }
 
+    /// The WAL frame of a frame version, `None` for the database file.
+    pub fn frame_number(&self) -> Option<u64> {
+        (!self.is_db_file()).then_some(self.frame)
+    }
+
     /// The WAL generation of a frame version, `None` for the database file.
     pub fn wal_generation(&self) -> Option<u64> {
         (!self.is_db_file()).then_some(self.epoch)
@@ -104,6 +109,12 @@ impl SharedPage {
 
     pub fn bytes(&self) -> &[u8] {
         self.bytes.as_slice()
+    }
+
+    /// The immutable bytes as a buffer, to hand to a write that only reads them (a checkpoint
+    /// backfilling this page). Whoever holds it keeps the allocation alive.
+    pub fn buffer(&self) -> &Arc<Buffer> {
+        &self.bytes
     }
 
     /// The read-only page over these bytes, made on first use. Every caller gets a clone of the

@@ -15,7 +15,6 @@ use super::pager::PageRef;
 /// (`Pager::attach_pool_charge`): the writer's private bytes (Tier 2) are counted in the pool, so
 /// that a brain that needs memory for one capture takes it from idle ones and gives it back.
 /// The pool, not the capacity, then decides how many pages the cache holds.
-#[cfg(feature = "shared_cache")]
 pub struct PoolCharge {
     cache: Arc<super::shared_page_cache::SharedPageCache>,
     /// Returns whatever is still charged when the cache goes away.
@@ -25,7 +24,6 @@ pub struct PoolCharge {
     page_bytes: u64,
 }
 
-#[cfg(feature = "shared_cache")]
 impl PoolCharge {
     pub fn new(cache: Arc<super::shared_page_cache::SharedPageCache>) -> Self {
         let ledger = cache.pool_handle().tier2_ledger();
@@ -40,11 +38,7 @@ impl PoolCharge {
     /// Asks the pool for one page; true if it was charged.
     fn admit(&mut self) -> bool {
         use super::cache_pool::{Admission, Kind};
-        match self
-            .cache
-            .pool_handle()
-            .admit(self.page_bytes, Kind::Tier2)
-        {
+        match self.cache.pool_handle().admit(self.page_bytes, Kind::Tier2) {
             Admission::Granted | Admission::GrantedOverBudget => {
                 self.ledger.note_charged(self.page_bytes);
                 true
@@ -84,29 +78,6 @@ impl PoolCharge {
     #[cfg(test)]
     pub fn charged(&self) -> u64 {
         self.ledger.charged()
-    }
-}
-
-/// Without a pool there is nothing to charge: the type exists so the cache has one shape.
-#[cfg(not(feature = "shared_cache"))]
-pub enum PoolCharge {}
-
-#[cfg(not(feature = "shared_cache"))]
-impl PoolCharge {
-    fn admit(&mut self) -> bool {
-        match *self {}
-    }
-    fn force(&mut self, _pages: usize) {
-        match *self {}
-    }
-    fn release(&mut self, _pages: usize) {
-        match *self {}
-    }
-    fn should_spill(&self) -> bool {
-        match *self {}
-    }
-    fn follow_page_size(&mut self) {
-        match *self {}
     }
 }
 
@@ -277,7 +248,6 @@ impl PageCache {
     /// Puts the cache under a cache pool: what it holds is charged now, and from here on every
     /// page it takes is admitted by the pool (which, not the capacity, bounds the cache) and
     /// every page it gives up is released. `PRAGMA cache_size` no longer applies.
-    #[cfg(feature = "shared_cache")]
     pub fn attach_charge(&mut self, mut charge: PoolCharge) {
         if self.charge.is_some() {
             return;
@@ -291,21 +261,13 @@ impl PageCache {
         self.charge = Some(charge);
     }
 
-    #[cfg(feature = "shared_cache")]
     pub fn has_charge(&self) -> bool {
         self.charge.is_some()
     }
 
     #[cfg(test)]
     pub fn charged(&self) -> Option<u64> {
-        #[cfg(feature = "shared_cache")]
-        {
-            self.charge.as_ref().map(|charge| charge.charged())
-        }
-        #[cfg(not(feature = "shared_cache"))]
-        {
-            None
-        }
+        self.charge.as_ref().map(|charge| charge.charged())
     }
 
     /// The pool's say before a new page is taken: charge it, making room among this cache's own
@@ -2213,7 +2175,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "shared_cache"))]
+#[cfg(test)]
 mod pool_charge_tests {
     use super::*;
     use crate::storage::cache_pool::{CachePool, DbConfig, OrgConfig, OrgHandle, PoolConfig};
@@ -2407,7 +2369,11 @@ mod pool_charge_tests {
         for id in 2..40 {
             cache.insert(key(id), page(id)).unwrap();
         }
-        assert!(cache.len() <= 5, "{} pages past the high-water mark", cache.len());
+        assert!(
+            cache.len() <= 5,
+            "{} pages past the high-water mark",
+            cache.len()
+        );
         assert_books(&cache, "past the mark");
         // With only dirty pages to shed it asks to spill, and not before.
         let mut cache = charged_cache(&rig);

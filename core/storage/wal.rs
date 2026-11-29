@@ -6169,6 +6169,18 @@ impl WalFile {
                         let (page_id, target_frame) = {
                             ongoing_chkpt.pages_to_checkpoint[ongoing_chkpt.current_page as usize]
                         };
+                        // The pool's immutable copy of the frame, where the shared cache holds one
+                        // and this connection's private cache does not (it is emptied at every
+                        // commit): written as it is, no read of the WAL.
+                        if let Some(buffer) =
+                            pager.shared_cache_buffer_for_checkpoint(page_id as usize, target_frame)
+                        {
+                            ongoing_chkpt
+                                .pending_writes
+                                .insert(page_id as usize, buffer);
+                            ongoing_chkpt.current_page += 1;
+                            continue 'inner;
+                        }
                         if let Some(cached_page) =
                             pager.cache_get_for_checkpoint(page_id as usize, target_frame, epoch)?
                         {

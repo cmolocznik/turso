@@ -27,10 +27,21 @@ struct Pooled {
 }
 
 fn pool_for(db: &Arc<Database>, budget_pages: u64, db_cap_pages: u64) -> Pooled {
+    pool_with(db, budget_pages, budget_pages, db_cap_pages)
+}
+
+/// `pool_for` with the pool's high-water mark (the use above which a writer gives pages back)
+/// set apart from its budget.
+fn pool_with(
+    db: &Arc<Database>,
+    budget_pages: u64,
+    high_water_pages: u64,
+    db_cap_pages: u64,
+) -> Pooled {
     let bytes = budget_pages * PAGE;
     let pool = CachePool::new(PoolConfig {
         budget: bytes,
-        spill_high_water: bytes,
+        spill_high_water: high_water_pages * PAGE,
         idle_epochs: 8,
         writer_min_bytes: 0,
     });
@@ -508,7 +519,10 @@ fn a_checkpoint_that_fails_after_writing_leaves_every_read_correct() {
 #[test]
 fn a_spilling_write_and_a_savepoint_rollback_beside_a_reader() {
     let db = database("spill.db");
-    let pool = pool_for(&db, 8192, 8192);
+    // The pool is far from its budget, but past its high-water mark: the writer gives its
+    // pages back (spills) while the shared cache keeps its own. (PRAGMA cache_size, which used
+    // to force a spill here, changes nothing under a pool.)
+    let pool = pool_with(&db, 8192, 100, 8192);
     let (w, r) = (connect(&db), connect(&db));
     let mut model = fill(&w, 1..=1500, 0, 1000);
     assert_eq!(read(&r), model);

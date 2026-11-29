@@ -2110,7 +2110,6 @@ pub struct Pager {
     ephemeral: AtomicBool,
     /// Whether this connection's private page cache is charged to the database's cache pool
     /// (attached at the first transaction after the database was given one).
-    #[cfg(feature = "shared_cache")]
     pool_charge_attached: AtomicBool,
     shared: Arc<SharedPagerState>,
     /// Sync type for durability. FullFsync uses F_FULLFSYNC on macOS (PRAGMA fullfsync).
@@ -2292,10 +2291,7 @@ enum FreePageState {
 /// Tracks progress of writing dirty pages to WAL or disk.
 /// The bytes of a spill's frame buffers as the cache pool counts them while the write is in
 /// flight (nothing without a pool).
-#[cfg(feature = "shared_cache")]
 type SpillBytes = Option<Arc<crate::storage::cache_pool::SpillReservation>>;
-#[cfg(not(feature = "shared_cache"))]
-type SpillBytes = Option<()>;
 
 #[derive(Debug, Default, Clone)]
 enum SpillState {
@@ -2434,7 +2430,6 @@ impl Pager {
             encryption_verified: AtomicBool::new(false),
             enable_encryption: AtomicBool::new(false),
             ephemeral: AtomicBool::new(false),
-            #[cfg(feature = "shared_cache")]
             pool_charge_attached: AtomicBool::new(false),
             shared,
             #[cfg(target_vendor = "apple")]
@@ -4288,16 +4283,29 @@ impl Pager {
                 }
             }
 
-            tracing::debug!("read_page(page_idx = {page_idx}) = reading page from disk");
-            let (page, c) = self.read_page_no_cache(page_idx, None, false, group)?;
+            // A writer's miss for a page of a committed version the shared cache holds is a copy
+            // of its bytes, not a read.
+            let copied = if group.is_none() {
+                self.copy_clean_page_from_shared_cache(page_idx)
+            } else {
+                None
+            };
+            let (page, disk_read) = match copied {
+                Some(page) => (page, None),
+                None => {
+                    tracing::debug!("read_page(page_idx = {page_idx}) = reading page from disk");
+                    let (page, c) = self.read_page_no_cache(page_idx, None, false, group)?;
+                    (page, Some(c))
+                }
+            };
             self.insert_pending_read(
                 page_idx,
                 PendingRead {
                     page: page.clone(),
-                    disk_read: Some(c.clone()),
+                    disk_read: disk_read.clone(),
                 },
             );
-            (page, Some(c))
+            (page, disk_read)
         };
 
         match self.cache_insert(page_idx as usize, page.clone())? {
@@ -4312,6 +4320,62 @@ impl Pager {
                 io_yield_one!(spill_c);
             }
         }
+    }
+
+    /// A writer's private copy of a clean page of a COMMITTED version the shared cache holds, or
+    /// `None` (the caller reads the page). The version the writer sees is found over the WAL's
+    /// whole range, its own uncommitted frames (a spill of this transaction) included: a page
+    /// whose newest frame is above the committed mark is the writer's own and is read from the
+    /// WAL, never replaced by an older committed version. The shard lock is gone when the bytes
+    /// have been copied, before the private cache is touched.
+    fn copy_clean_page_from_shared_cache(&self, page_idx: i64) -> Option<PageRef> {
+        let shared = self.shared.shared_cache()?;
+        let wal = self.wal.as_ref()?;
+        if self.ephemeral.load(Ordering::Relaxed)
+            || !wal.holds_write_lock()
+            || !self.db_initialized()
+        {
+            return None;
+        }
+        let page_no = u32::try_from(page_idx).ok().filter(|page| *page != 0)?;
+        let wal_gen = wal.frame_index_generation()?;
+        // Before the lookup, as a read of the frame does: a tag newer than the bytes would let a
+        // checkpoint take this page as current when it is not.
+        let epoch = wal.checkpoint_epoch();
+        let version = match wal.find_frame(page_idx as u64, None).ok()? {
+            Some(frame) if frame <= wal.get_max_frame_in_wal() => Version::frame(frame, wal_gen),
+            Some(_) => return None,
+            None => Version::db_file(shared.db_file_epoch.load(Ordering::Acquire)),
+        };
+        let entry = shared.cache.get(page_no, version)?;
+        let bytes = entry.bytes();
+        let buffer = Arc::new(self.buffer_pool.get_page());
+        if buffer.len() != bytes.len() {
+            return None;
+        }
+        buffer.as_mut_slice().copy_from_slice(bytes);
+        drop(entry);
+        let page = Arc::new(Page::new(page_idx));
+        page.get_mut().set_buffer(buffer);
+        page.set_loaded();
+        if let Some(frame) = version.frame_number() {
+            page.set_wal_tag(frame, epoch);
+        }
+        Some(page)
+    }
+
+    /// The immutable bytes of `page_idx` as frame `frame` of the current WAL holds them, if the
+    /// shared cache has them: a checkpoint backfilling the page writes them as they are.
+    pub(crate) fn shared_cache_buffer_for_checkpoint(
+        &self,
+        page_idx: usize,
+        frame: u64,
+    ) -> Option<Arc<Buffer>> {
+        let shared = self.shared.shared_cache()?;
+        let wal_gen = self.wal.as_ref()?.frame_index_generation()?;
+        let page_no = u32::try_from(page_idx).ok().filter(|page| *page != 0)?;
+        let entry = shared.cache.get(page_no, Version::frame(frame, wal_gen))?;
+        Some(entry.buffer().clone())
     }
 
     /// What a read through the shared page cache needs, if this read may use it: the database
@@ -5214,7 +5278,6 @@ impl Pager {
     /// Puts this connection's private page cache under the database's cache pool, if it has one
     /// and the cache is not there yet (a connection opened before the pool was given attaches
     /// here, charging what it holds). The cheap check is one atomic load.
-    #[cfg(feature = "shared_cache")]
     fn attach_pool_charge(&self) {
         if self.pool_charge_attached.load(Ordering::Acquire) {
             return;
@@ -5231,9 +5294,6 @@ impl Pager {
                 shared.cache.clone(),
             ));
     }
-
-    #[cfg(not(feature = "shared_cache"))]
-    fn attach_pool_charge(&self) {}
 
     /// With a shared page cache a connection holds private pages only while it writes (readers
     /// read the shared cache; a write copies what it changes): outside a write transaction its
@@ -5256,19 +5316,11 @@ impl Pager {
 
     /// The pool's count of `pages` frame buffers (page and frame header) while they are written.
     fn reserve_spill_bytes(&self, pages: usize, page_size: usize) -> SpillBytes {
-        #[cfg(feature = "shared_cache")]
-        {
-            let shared = self.shared.shared_cache()?;
-            let bytes = pages * (page_size + crate::storage::sqlite3_ondisk::WAL_FRAME_HEADER_SIZE);
-            Some(Arc::new(
-                shared.cache.pool_handle().reserve_spill(bytes as u64),
-            ))
-        }
-        #[cfg(not(feature = "shared_cache"))]
-        {
-            let _ = (pages, page_size);
-            None
-        }
+        let shared = self.shared.shared_cache()?;
+        let bytes = pages * (page_size + crate::storage::sqlite3_ondisk::WAL_FRAME_HEADER_SIZE);
+        Some(Arc::new(
+            shared.cache.pool_handle().reserve_spill(bytes as u64),
+        ))
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]

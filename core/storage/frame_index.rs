@@ -234,7 +234,13 @@ impl Generation {
         // replaced, and `guard` pins the epoch for as long as this reference lives.
         let table = unsafe { table.as_ref() }.expect("a shard always has a table");
         let (_, slot) = table.probe(page);
-        let mut next = slot as u32;
+        self.walk(slot as u32, min_frame, max_frame, visited)
+    }
+
+    /// The newest frame at or below `max_frame` (and at or above `min_frame`) on the chain that
+    /// starts at `head` (an arena index plus one, 0 for none); `visited` counts the nodes looked at.
+    fn walk(&self, head: u32, min_frame: u64, max_frame: u64, visited: &mut usize) -> Option<u64> {
+        let mut next = head;
         while next != 0 {
             *visited += 1;
             let node = self.arena.get(next - 1);
@@ -375,9 +381,11 @@ impl FrameIndex {
                     continue;
                 }
                 let page = (slot >> 32) as u32;
-                // A tombstone (an empty chain) answers None and is skipped.
+                // A tombstone (an empty chain) answers None and is skipped. The chain is walked from
+                // the slot just read: no second probe, and the pass stays consistent with the
+                // table it loaded.
                 let mut visited = 0;
-                let found = generation.latest(page, min_frame, max_frame, &guard, &mut visited);
+                let found = generation.walk(slot as u32, min_frame, max_frame, &mut visited);
                 #[cfg(test)]
                 self.examined.fetch_add(visited as u64, Ordering::Relaxed);
                 if let Some(frame) = found {
@@ -471,8 +479,15 @@ impl FrameIndex {
         if std::ptr::eq(self, other) {
             return;
         }
-        let mut mine = self.writer.lock();
-        let mut theirs = other.writer.lock();
+        // In address order, so two indexes replacing from each other cannot wait on each other.
+        let (mut mine, mut theirs);
+        if (self as *const FrameIndex) < (other as *const FrameIndex) {
+            mine = self.writer.lock();
+            theirs = other.writer.lock();
+        } else {
+            theirs = other.writer.lock();
+            mine = self.writer.lock();
+        }
         let guard = epoch::pin();
         let taken = other.generation.swap(
             Owned::new(Generation::new(other.shards)),
@@ -717,6 +732,7 @@ impl FrameIndex {
             Self::append_into(&fresh, self.shards, &mut rebuilt, &guard, page, frame);
         }
         rebuilt.high_water = writer.high_water;
+        rebuilt.table_copies += writer.table_copies;
         let old_shared = self
             .generation
             .swap(Owned::new(fresh), Ordering::AcqRel, &guard);
@@ -1232,6 +1248,64 @@ mod tests {
         );
         live.replace_from(&live); // replacing from itself changes nothing
         assert_eq!(live.latest(10, 0, 99), Some(2));
+    }
+
+    #[test]
+    fn two_indexes_replacing_from_each_other_cannot_wait_on_each_other() {
+        // A-589: the two writer mutexes are taken in address order.
+        let a = std::sync::Arc::new(FrameIndex::new(4));
+        let b = std::sync::Arc::new(FrameIndex::new(4));
+        a.insert(1, 1).unwrap();
+        b.insert(2, 1).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        for flip in [false, true] {
+            let (a, b, tx) = (a.clone(), b.clone(), tx.clone());
+            std::thread::spawn(move || {
+                for _ in 0..2000 {
+                    if flip {
+                        a.replace_from(&b);
+                    } else {
+                        b.replace_from(&a);
+                    }
+                }
+                tx.send(()).unwrap();
+            });
+        }
+        for _ in 0..2 {
+            rx.recv_timeout(std::time::Duration::from_secs(30))
+                .expect("a deadlock between two replace_from calls");
+        }
+    }
+
+    #[test]
+    fn the_count_of_table_copies_survives_a_rebuild_of_the_generation() {
+        let index = FrameIndex::new(2);
+        for page in 1..=400u64 {
+            index.insert(page, page).unwrap();
+        }
+        assert!(index.table_copies() > 0);
+        // Garbage enough for a rebuild of the generation (the node count falls when it happens).
+        let mut copies = index.table_copies();
+        let mut nodes = index.nodes();
+        let mut rebuilds = 0;
+        for round in 0..200u64 {
+            // Distinct pages every round: the copies pile up, the live set stays small.
+            for i in 0..1000u64 {
+                index.insert(10_000 + round * 1000 + i, 401 + i).unwrap();
+            }
+            index.truncate_from(401);
+            assert!(
+                index.table_copies() >= copies,
+                "round {round}: the count of copies fell from {copies} to {}",
+                index.table_copies()
+            );
+            if index.nodes() < nodes {
+                rebuilds += 1;
+            }
+            copies = index.table_copies();
+            nodes = index.nodes();
+        }
+        assert!(rebuilds > 0, "the generation was rebuilt at least once");
     }
 
     #[test]

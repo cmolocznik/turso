@@ -489,18 +489,26 @@ impl SharedPageCache {
                 self.give_back(admitted);
                 return Donation::Donated;
             }
-            // Versions this donation supersedes and no reader holds, once each.
+            // Entries this donation supersedes and no reader holds, once each: one is superseded
+            // only if EVERY version it is reachable under is older (an entry aliased under a
+            // newer frame and the database file is not freed by a delayed donation).
             let mut older: Vec<u32> = Vec::new();
             let mut hotness = 0;
-            for (v, id) in &entries {
+            for (_, id) in &entries {
                 let Some(slot) = guard.slots[*id as usize].as_ref() else {
                     continue;
                 };
-                if !is_older(*v, version) {
+                if older.contains(id)
+                    || !slot
+                        .versions
+                        .iter()
+                        .flatten()
+                        .all(|v| is_older(*v, version))
+                {
                     continue;
                 }
                 hotness = hotness.max(slot.page.refs.load(Ordering::Relaxed));
-                if Arc::strong_count(&slot.page) == 1 && !older.contains(id) {
+                if Arc::strong_count(&slot.page) == 1 {
                     older.push(*id);
                 }
             }
@@ -722,7 +730,7 @@ impl SharedPageCache {
             let mut progress = false;
             let slots = guard.slots.len();
             for _ in 0..slots {
-                if freed >= want {
+                if freed >= want || limit - freed < self.page_size {
                     break 'revolutions;
                 }
                 let at = guard.hand % slots;
@@ -1456,6 +1464,61 @@ mod tests {
         );
         assert!(matches(&cache.get(7, late).unwrap(), 7, late));
         assert_eq!(pool.used(), 2 * PAGE as u64);
+    }
+
+    #[test]
+    fn a_delayed_donation_does_not_free_an_entry_aliased_under_a_newer_version() {
+        // A-588 (1): one entry under frame 10 and the database file; a donation of frame 5
+        // arrives late. The file version is older than it, the frame is not: the entry stays.
+        let (pool, _org, cache) = solo(MIB);
+        let newer = Version::frame(10, 1);
+        let file = Version::db_file(1);
+        put(&cache, 7, newer);
+        assert!(cache.alias(7, newer, file));
+        let late = Version::frame(5, 1);
+        assert_eq!(
+            cache.donate(7, late, page_bytes(7, late)),
+            Donation::Donated
+        );
+        assert!(
+            matches(&cache.get(7, newer).unwrap(), 7, newer),
+            "the newer frame stays"
+        );
+        assert!(cache.get(7, file).is_some(), "and so does the file alias");
+        assert!(matches(&cache.get(7, late).unwrap(), 7, late));
+        assert_eq!(pool.used(), 2 * PAGE as u64);
+        cache.check_invariants();
+    }
+
+    #[test]
+    fn a_cooling_sweep_stops_when_the_limit_holds_no_more_pages() {
+        // A-588 (2): a shard of [warm, warm, hot x 6]; 2.5 pages may go. Two pages are freed in
+        // the second revolution and the remaining half page of limit holds none: the hot pages
+        // are cooled by the first revolution only, not again.
+        let (_pool, _org, cache) = solo(MIB);
+        let v = Version::frame(1, 1);
+        let pages = pages_in_shard(&cache, 0, 8);
+        for page in &pages {
+            put(&cache, *page, v);
+        }
+        for page in &pages[..2] {
+            cache.get(*page, v); // refs 1
+        }
+        for page in &pages[2..] {
+            for _ in 0..3 {
+                cache.get(*page, v); // refs 3
+            }
+        }
+        let limit = 2 * PAGE as u64 + PAGE as u64 / 2;
+        assert_eq!(cache.evict_bytes(limit, limit), 2 * PAGE as u64);
+        for page in &pages[2..] {
+            assert_eq!(
+                refs_of(&cache, *page, v),
+                Some(2),
+                "cooled once, by the first revolution"
+            );
+        }
+        assert_eq!(pages[..2].iter().filter(|p| cache.holds(**p)).count(), 0);
     }
 
     #[test]

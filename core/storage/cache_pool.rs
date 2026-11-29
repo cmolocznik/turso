@@ -378,7 +378,8 @@ impl CachePool {
                     continue;
                 }
                 let used = db.used();
-                if used <= db.floor() || victim_room(db) == 0 {
+                let floor = db.floor();
+                if used <= floor || victim_room(db) == 0 {
                     continue;
                 }
                 let idle = now.saturating_sub(db.last_access.load(Ordering::Acquire))
@@ -390,7 +391,7 @@ impl CachePool {
                     (1u8, victim_room(db) as u128, 0, 0)
                 } else {
                     let scaled = org_excess * (u32::MAX as u128) / org.weight() as u128;
-                    (0u8, 0, scaled, (used - db.floor()) as u128)
+                    (0u8, 0, scaled, used.saturating_sub(floor) as u128)
                 };
                 if best.as_ref().is_none_or(|current| score > current.score) {
                     best = Some(Candidate {
@@ -717,15 +718,29 @@ impl Drop for OrgHandle {
 struct Claim<'a> {
     db: &'a DbNode,
     bytes: u64,
+    /// Whether the organization's `claimed` was raised too (it is raised after the Database's,
+    /// with a search for room between: a panic there must still undo the Database's).
+    org_raised: bool,
     armed: bool,
 }
 
 impl<'a> Claim<'a> {
+    /// A claim for which only the Database's `claimed` was raised so far.
+    fn db_only(db: &'a DbNode, bytes: u64) -> Self {
+        Self {
+            db,
+            bytes,
+            org_raised: false,
+            armed: true,
+        }
+    }
+
     /// A claim for which both the Database's and its organization's `claimed` were raised.
     fn new(db: &'a DbNode, bytes: u64) -> Self {
         Self {
             db,
             bytes,
+            org_raised: true,
             armed: true,
         }
     }
@@ -739,7 +754,9 @@ impl Drop for Claim<'_> {
     fn drop(&mut self) {
         if self.armed {
             sub_exact(&self.db.claimed, self.bytes);
-            sub_exact(&self.db.org.claimed, self.bytes);
+            if self.org_raised {
+                sub_exact(&self.db.org.claimed, self.bytes);
+            }
         }
     }
 }
@@ -770,6 +787,9 @@ impl DbHandle {
         // claimed against it) is admitted whatever the caps and the budget say.
         let guaranteed = add_within(&db.claimed, bytes, db.floor());
         let claim = if guaranteed {
+            // Armed at once: the search for room below calls out to members, and a panic there
+            // must give the Database's claim back.
+            let mut claim = Claim::db_only(db, bytes);
             // A guaranteed claim passes the organization's cap only when its siblings have no
             // clean pages to give back first (floors nest inside the cap).
             if !add_within(&org.claimed, bytes, org.cap()) {
@@ -783,7 +803,8 @@ impl DbHandle {
                     org.claimed.fetch_add(bytes, Ordering::AcqRel);
                 }
             }
-            Claim::new(db, bytes)
+            claim.org_raised = true;
+            claim
         } else {
             match self.claim_under_caps(bytes, kind) {
                 Ok(claim) => claim,
@@ -2623,6 +2644,31 @@ mod tests {
         .unwrap();
         assert_eq!(h.admit(25 * MIB, Kind::Tier2), Admission::Granted);
         assert_eq!(h.tier1(), 5 * MIB);
+    }
+
+    #[test]
+    fn a_sibling_that_panics_during_a_guaranteed_requests_rebalancing_leaves_nothing_claimed() {
+        // A-587: the guaranteed request raised its Database's claim, then searched its
+        // organization for room, and a member panicked in that search.
+        let pool = pool(100 * MIB);
+        let x = org(&pool, 10 * MIB, 20 * MIB);
+        let hog = org(&pool, 0, 300 * MIB);
+        let x1 = db(&x, 5 * MIB, 20 * MIB);
+        let x2 = db(&x, 2 * MIB, 20 * MIB);
+        let big = db(&hog, 0, 300 * MIB);
+        assert_eq!(x1.load(20 * MIB), Admission::Granted); // the organization is at its cap
+        big.handle
+            .get()
+            .unwrap()
+            .charge_forced(150 * MIB, Kind::Tier2); // the pool is over budget
+        x1.panics.store(true, Ordering::Release);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| x2.load(2 * MIB)));
+        assert!(outcome.is_err(), "the sibling's panic propagates");
+        x1.panics.store(false, Ordering::Release);
+        assert_eq!(x2.handle.get().unwrap().used(), 0);
+        // Only the guarantee can serve it now (the pool is over budget): a leaked claim would
+        // have used up the Database's 2 MiB floor.
+        assert_eq!(x2.load(2 * MIB), Admission::GrantedOverBudget);
     }
 
     /// The oracle: random admissions, releases, idleness and Database churn across organizations,

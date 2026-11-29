@@ -5510,10 +5510,10 @@ impl BTreeCursor {
 
         let root_buf = root_contents.as_slice();
         let child_contents = child.get_contents_mut();
+        let (child_pointer_start, _) = child_contents.cell_pointer_array_offset_and_size();
         let child_buf = child_contents.as_mut_slice();
         let (root_pointer_start, root_pointer_len) =
             root_contents.cell_pointer_array_offset_and_size();
-        let (child_pointer_start, _) = child.get_contents().cell_pointer_array_offset_and_size();
 
         let top = root_contents.cell_content_area() as usize;
 
@@ -11200,7 +11200,7 @@ mod tests {
                 while page.is_locked() {
                     pager.io.step().unwrap();
                 }
-                let buf = page.get_contents().as_ptr();
+                let buf = page.get_contents_mut().as_mut_slice();
                 buf[0..4].copy_from_slice(&next.to_be_bytes());
                 buf[4..usable].fill(fill);
             };

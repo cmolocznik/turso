@@ -174,6 +174,22 @@ mod page_inner {
             inner
         }
 
+        /// Creates a PageInner over bytes shared between readers. It only reads: its pointer is
+        /// the buffer's read pointer, and `as_mut_slice` is never reached because a page with
+        /// these bytes is flagged `PAGE_SHARED` and never gives out `&mut PageInner`.
+        pub fn new_shared(buffer: Arc<Buffer>) -> Self {
+            turso_assert!(
+                matches!(&*buffer, Buffer::Shared(_)),
+                "a shared page is over shared bytes"
+            );
+            let mut inner = Self::unloaded(0);
+            inner.data_ptr = std::ptr::NonNull::new(buffer.as_ptr().cast_mut())
+                .expect("a page buffer is never at address zero");
+            inner.data_len = buffer.len();
+            inner.buffer = Some(buffer);
+            inner
+        }
+
         /// Creates a new PageInner with an owned buffer.
         pub fn from_buffer(buffer: Buffer) -> Self {
             Self::new(Arc::new(buffer))
@@ -201,10 +217,12 @@ mod page_inner {
         }
 
         /// Installs the page data buffer.
+        ///
+        /// The pointer kept is `Buffer::as_mut_ptr`, so writes through `as_mut_slice` have
+        /// write provenance, and a `Buffer::Shared` panics here: a page over shared bytes is
+        /// only made by `new_shared`.
         pub fn set_buffer(&mut self, buffer: Arc<Buffer>) {
-            // `as_ptr`, not `as_mut_ptr`: a shared buffer has no mutable pointer, and the bytes
-            // are only written through `as_mut_slice`, which a shared page never reaches.
-            self.data_ptr = std::ptr::NonNull::new(buffer.as_slice().as_ptr() as *mut u8)
+            self.data_ptr = std::ptr::NonNull::new(buffer.as_mut_ptr())
                 .expect("a page buffer is never at address zero");
             self.data_len = buffer.len();
             self.buffer = Some(buffer);
@@ -484,13 +502,13 @@ impl PageInner {
     }
 
     #[inline]
-    pub fn rightmost_pointer_raw(&self) -> crate::Result<Option<*mut u8>> {
+    pub fn rightmost_pointer_raw(&mut self) -> crate::Result<Option<*mut u8>> {
         match self.page_type()? {
-            PageType::IndexInterior | PageType::TableInterior => Ok(Some(unsafe {
-                self.as_slice()
-                    .as_ptr()
-                    .cast_mut()
-                    .add(self.offset() + BTREE_RIGHTMOST_PTR)
+            PageType::IndexInterior | PageType::TableInterior => Ok(Some({
+                let offset = self.offset() + BTREE_RIGHTMOST_PTR;
+                // SAFETY: the offset is inside the page, and the pointer comes from the
+                // exclusive borrow of the page bytes.
+                unsafe { self.as_mut_slice().as_mut_ptr().add(offset) }
             })),
             PageType::IndexLeaf | PageType::TableLeaf => Ok(None),
         }
@@ -1016,7 +1034,7 @@ impl Page {
     pub fn new_shared(id: i64, buffer: Arc<Buffer>) -> Self {
         turso_assert_greater_than_or_equal!(id, 0);
         let page = Self {
-            inner: UnsafeCell::new(PageInner::new(buffer)),
+            inner: UnsafeCell::new(PageInner::new_shared(buffer)),
         };
         // SAFETY: no other reference to the page exists yet.
         let inner = unsafe { &mut *page.inner.get() };
@@ -1066,7 +1084,7 @@ impl Page {
         self.get().flags.load(Ordering::Acquire) & PAGE_SHARED != 0
     }
 
-    /// Returns a mutable reference to PageInner for accessing page contents.
+    /// Returns a shared reference to PageInner for reading page contents.
     /// Panics if the page buffer is not loaded.
     pub fn get_contents(&self) -> &PageInner {
         let inner = self.get();
@@ -1085,13 +1103,13 @@ impl Page {
 
     #[inline]
     pub fn set_locked(&self) {
-        turso_debug_assert!(!self.is_shared(), "a shared page is never locked for I/O");
+        turso_assert!(!self.is_shared(), "a shared page is never locked for I/O");
         self.get().flags.fetch_or(PAGE_LOCKED, Ordering::Acquire);
     }
 
     #[inline]
     pub fn clear_locked(&self) {
-        turso_debug_assert!(!self.is_shared(), "a shared page is never locked for I/O");
+        turso_assert!(!self.is_shared(), "a shared page is never locked for I/O");
         self.get().flags.fetch_and(!PAGE_LOCKED, Ordering::Release);
     }
 
@@ -1118,7 +1136,7 @@ impl Page {
     #[inline]
     /// caller must ensure that `Pager::dirty_pages` will be updated accordingly
     pub fn clear_dirty(&self) {
-        turso_debug_assert!(!self.is_shared(), "a shared page is never dirty");
+        turso_assert!(!self.is_shared(), "a shared page is never dirty");
         tracing::debug!("clear_dirty(page={})", self.get().id());
         self.get().flags.fetch_and(!PAGE_DIRTY, Ordering::Release);
         self.clear_wal_tag();
@@ -1128,7 +1146,7 @@ impl Page {
     /// Used when a WAL frame has been durably written and the tag already encodes it.
     #[inline]
     pub fn clear_dirty_keep_wal_tag(&self) {
-        turso_debug_assert!(!self.is_shared(), "a shared page is never dirty");
+        turso_assert!(!self.is_shared(), "a shared page is never dirty");
         tracing::debug!("clear_dirty_keep_wal_tag(page={})", self.get().id());
         self.get().flags.fetch_and(!PAGE_DIRTY, Ordering::Release);
     }
@@ -1142,7 +1160,7 @@ impl Page {
     /// Mark the page as spilled to WAL. Spilled pages remain dirty but may be evicted from cache.
     #[inline]
     pub fn set_spilled(&self) {
-        turso_debug_assert!(!self.is_shared(), "a shared page is never spilled");
+        turso_assert!(!self.is_shared(), "a shared page is never spilled");
         tracing::debug!("set_spilled(page={})", self.get().id());
         self.get().flags.fetch_or(PAGE_SPILLED, Ordering::Release);
     }
@@ -1150,7 +1168,7 @@ impl Page {
     /// Clear the spilled flag. This is also done implicitly on set_dirty().
     #[inline]
     pub fn clear_spilled(&self) {
-        turso_debug_assert!(!self.is_shared(), "a shared page is never spilled");
+        turso_assert!(!self.is_shared(), "a shared page is never spilled");
         self.get().flags.fetch_and(!PAGE_SPILLED, Ordering::Release);
     }
 
@@ -1161,13 +1179,13 @@ impl Page {
 
     #[inline]
     pub fn set_loaded(&self) {
-        turso_debug_assert!(!self.is_shared(), "a shared page is loaded when it is made");
+        turso_assert!(!self.is_shared(), "a shared page is loaded when it is made");
         self.get().flags.fetch_or(PAGE_LOADED, Ordering::Release);
     }
 
     #[inline]
     pub fn clear_loaded(&self) {
-        turso_debug_assert!(!self.is_shared(), "a shared page stays loaded");
+        turso_assert!(!self.is_shared(), "a shared page stays loaded");
         tracing::debug!("clear loaded {}", self.get().id());
         self.get().flags.fetch_and(!PAGE_LOADED, Ordering::Release);
     }
@@ -1237,7 +1255,7 @@ impl Page {
     /// If inputs are invalid, stores TAG_UNSET, which will prevent
     /// the cached page from being used during checkpoint.
     pub fn set_wal_tag(&self, frame: u64, epoch: u32) {
-        turso_debug_assert!(!self.is_shared(), "a shared page carries no WAL tag");
+        turso_assert!(!self.is_shared(), "a shared page carries no WAL tag");
         // use only first 20 bits for seq (max: 1048576)
         let e = epoch & EPOCH_MAX;
         self.get()
@@ -1253,7 +1271,7 @@ impl Page {
 
     #[inline]
     pub fn clear_wal_tag(&self) {
-        turso_debug_assert!(!self.is_shared(), "a shared page carries no WAL tag");
+        turso_assert!(!self.is_shared(), "a shared page carries no WAL tag");
         self.get().wal_tag.store(TAG_UNSET, Ordering::Release)
     }
 
@@ -1277,7 +1295,7 @@ impl Page {
     /// This is set before starting a spill/cacheflush so we can detect
     /// if the page was modified during the write.
     pub fn set_write_pending(&self) {
-        turso_debug_assert!(!self.is_shared(), "a shared page is never written");
+        turso_assert!(!self.is_shared(), "a shared page is never written");
         tracing::debug!("set_write_pending(page={})", self.get().id());
         self.get()
             .wal_tag
@@ -1288,7 +1306,7 @@ impl Page {
     /// Try to set the WAL tag, but only if the page wasn't modified during the write.
     /// Returns true if the tag was set, false if the page was modified (wal_tag became TAG_UNSET).
     pub fn try_set_wal_tag(&self, frame: u64, epoch: u32) -> bool {
-        turso_debug_assert!(!self.is_shared(), "a shared page carries no WAL tag");
+        turso_assert!(!self.is_shared(), "a shared page carries no WAL tag");
         let new_tag = pack_tag_pair(frame, epoch);
         let page_id = self.get().id();
         let current = self.get().wal_tag.load(Ordering::Acquire);
@@ -7278,6 +7296,22 @@ mod tests {
     fn a_shared_page_refuses_mutable_contents() {
         let page = shared_page(7);
         let _ = page.get_contents_mut();
+    }
+
+    #[test]
+    #[should_panic(expected = "Buffer::Shared is immutable")]
+    fn a_page_refuses_shared_bytes_through_set_buffer() {
+        // `set_buffer` keeps a write pointer, so shared bytes (which have none) never get in:
+        // a page over them is only made by `new_shared`, which is flagged read-only.
+        let shared = shared_page(7);
+        let bytes = shared.get_contents().buffer().unwrap().clone();
+        Page::new(8).get_mut().set_buffer(bytes);
+    }
+
+    #[test]
+    #[should_panic(expected = "over shared bytes")]
+    fn a_shared_page_needs_shared_bytes() {
+        let _ = Page::new_shared(3, Arc::new(Buffer::new_temporary(4096)));
     }
 
     #[test]

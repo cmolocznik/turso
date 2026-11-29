@@ -344,11 +344,10 @@ pub(crate) fn update_dbpage(pager: &Arc<Pager>, args: &[Value]) -> Result<Option
     }
 
     pager.add_dirty(&page_ref)?;
-    let contents = page_ref.get_contents();
-    let buffer = contents
-        .buffer()
-        .expect("sqlite_dbpage page buffer should be loaded");
-    buffer.as_mut_slice().copy_from_slice(data);
+    page_ref
+        .get_contents_mut()
+        .as_mut_slice()
+        .copy_from_slice(data);
 
     let is_insert = old_rowid.is_none();
     Ok(if is_insert { Some(target_pgno) } else { None })

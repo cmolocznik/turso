@@ -213,6 +213,8 @@ pub struct CacheStats {
     pub entries: u64,
     /// The page size the cache frees in units of (the Database's).
     pub page_size: u64,
+    /// How many spills of a writer of this Database reserved their frame buffers from the pool.
+    pub spill_reservations: u64,
 }
 
 struct Slot {
@@ -393,6 +395,7 @@ pub struct SharedPageCache {
     inserts: AtomicU64,
     aliases: AtomicU64,
     donations: AtomicU64,
+    spill_reservations: AtomicU64,
     evictions: AtomicU64,
     pinned_skipped: AtomicU64,
 }
@@ -424,6 +427,7 @@ impl SharedPageCache {
             inserts: AtomicU64::new(0),
             aliases: AtomicU64::new(0),
             donations: AtomicU64::new(0),
+            spill_reservations: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
             pinned_skipped: AtomicU64::new(0),
         });
@@ -725,7 +729,13 @@ impl SharedPageCache {
             bytes,
             entries,
             page_size: self.page_size(),
+            spill_reservations: self.spill_reservations.load(Ordering::Relaxed),
         }
+    }
+
+    /// Notes that a spill reserved its frame buffers from the pool (a counter for tests and tuning).
+    pub fn note_spill_reservation(&self) {
+        self.spill_reservations.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Test only: every index entry points at a live slot that lists that version for that

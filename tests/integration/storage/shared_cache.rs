@@ -537,6 +537,10 @@ fn a_spilling_write_and_a_savepoint_rollback_beside_a_reader() {
         wal.get_max_frame() > committed_max_frame,
         "the transaction was to spill pages to the WAL"
     );
+    assert!(
+        db.shared_page_cache_stats().unwrap().spill_reservations > 0,
+        "the spill's frame buffers were not the pool's"
+    );
     assert_eq!(read(&r), model, "a reader sees an uncommitted spill");
     w.execute("SAVEPOINT s").unwrap();
     w.execute("UPDATE t SET v = 2, body = replace(body, 'b', 'c') WHERE id % 2 = 0")

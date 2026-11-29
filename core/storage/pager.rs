@@ -5317,6 +5317,7 @@ impl Pager {
     /// The pool's count of `pages` frame buffers (page and frame header) while they are written.
     fn reserve_spill_bytes(&self, pages: usize, page_size: usize) -> SpillBytes {
         let shared = self.shared.shared_cache()?;
+        shared.cache.note_spill_reservation();
         let bytes = pages * (page_size + crate::storage::sqlite3_ondisk::WAL_FRAME_HEADER_SIZE);
         Some(Arc::new(
             shared.cache.pool_handle().reserve_spill(bytes as u64),

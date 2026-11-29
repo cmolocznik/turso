@@ -3901,13 +3901,7 @@ impl Database {
     pub fn local_wal_find_frame_for_testing(&self, page_id: u64) -> Result<Option<u64>> {
         let shared = self.shared_wal.read();
         let max_frame = shared.metadata.max_frame.load(Ordering::Acquire);
-        let frame_cache = shared.runtime.frame_cache.lock();
-        Ok(frame_cache.get(&page_id).and_then(|frames| {
-            frames
-                .iter()
-                .rfind(|&&frame_id| frame_id <= max_frame)
-                .copied()
-        }))
+        Ok(shared.runtime.frame_index.latest(page_id, 0, max_frame))
     }
 
     #[cfg(feature = "simulator")]

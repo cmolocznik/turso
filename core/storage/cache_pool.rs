@@ -1878,7 +1878,7 @@ mod tests {
         // others' private bytes: exactly 64 are admitted, the 65th refused, none by the
         // others' tentative claims.
         const UNIT: u64 = 4096;
-        for round in 0..100 {
+        for round in 0..600 {
             let pool = pool(100 * UNIT);
             let a = org(&pool, 64 * UNIT, 1000 * UNIT);
             let other = org(&pool, 0, 1000 * UNIT);
@@ -2563,6 +2563,66 @@ mod tests {
         assert_eq!(a.used() + b.used(), pool.used());
         drop(dbs);
         assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
+    fn an_organization_weight_set_later_decides_who_lends_first() {
+        // Equal excess: the organization registered first would lend (a tie). With a larger
+        // weight it lends less, so the other one does.
+        let pool = pool(200 * MIB);
+        let b = org(&pool, 0, 200 * MIB);
+        let a = org(&pool, 0, 200 * MIB);
+        let c = org(&pool, 0, 200 * MIB);
+        let in_b = db(&b, 0, 200 * MIB);
+        let in_a = db(&a, 0, 200 * MIB);
+        let asker = db(&c, 0, 200 * MIB);
+        assert_eq!(in_b.load(50 * MIB), Admission::Granted);
+        assert_eq!(in_a.load(50 * MIB), Admission::Granted);
+        assert_eq!(asker.load(100 * MIB), Admission::Granted); // the pool is full
+        b.set_limits(OrgConfig {
+            floor: 0,
+            cap: 200 * MIB,
+            weight: 4,
+        })
+        .unwrap();
+        assert_eq!(b.limits().weight, 4);
+        assert_eq!(asker.load(10 * MIB), Admission::Granted);
+        assert_eq!(
+            in_a.handle.get().unwrap().tier1(),
+            40 * MIB,
+            "the lighter organization lent"
+        );
+        assert_eq!(in_b.handle.get().unwrap().tier1(), 50 * MIB);
+    }
+
+    #[test]
+    fn a_readers_floor_changed_later_protects_the_readers_from_their_own_writer() {
+        let pool = pool(100 * MIB);
+        let a = org(&pool, 10 * MIB, 100 * MIB);
+        let d = db(&a, 10 * MIB, 30 * MIB); // readers floor 5 MiB
+        assert_eq!(d.load(30 * MIB), Admission::Granted);
+        let h = d.handle.get().unwrap();
+        h.set_limits(DbConfig {
+            floor: 10 * MIB,
+            cap: 30 * MIB,
+            readers_floor: 10 * MIB,
+        })
+        .unwrap();
+        assert_eq!(h.limits().readers_floor, 10 * MIB);
+        assert_eq!(
+            h.admit(25 * MIB, Kind::Tier2),
+            Admission::Refused(Refusal::AtCap),
+            "25 MiB would take the readers' new 10 MiB"
+        );
+        assert_eq!(h.tier1(), 30 * MIB, "nothing was evicted for a refusal");
+        h.set_limits(DbConfig {
+            floor: 10 * MIB,
+            cap: 30 * MIB,
+            readers_floor: 0,
+        })
+        .unwrap();
+        assert_eq!(h.admit(25 * MIB, Kind::Tier2), Admission::Granted);
+        assert_eq!(h.tier1(), 5 * MIB);
     }
 
     /// The oracle: random admissions, releases, idleness and Database churn across organizations,

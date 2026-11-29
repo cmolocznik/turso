@@ -1509,6 +1509,62 @@ mod tests {
     }
 
     #[test]
+    fn a_need_beyond_each_shards_share_is_met_from_the_cold_pages_before_any_cooling() {
+        // A-580 (2): the second cold pass: 2 pages are wanted, the even share is a page a shard,
+        // and only one shard has cold pages. Whichever shard the rotation starts at, the hot
+        // pages of the others are not cooled.
+        let (_pool, _org, cache) = solo(MIB);
+        let v = Version::frame(1, 1);
+        let hot = pages_in_shard(&cache, 0, 8);
+        let cold = pages_in_shard(&cache, 1, 8);
+        for page in hot.iter().chain(cold.iter()) {
+            put(&cache, *page, v);
+        }
+        for page in &hot {
+            for _ in 0..3 {
+                cache.get(*page, v);
+            }
+        }
+        for _ in 0..4 {
+            assert_eq!(
+                cache.evict_bytes(2 * PAGE as u64, 2 * PAGE as u64),
+                2 * PAGE as u64
+            );
+        }
+        for page in &hot {
+            assert_eq!(
+                refs_of(&cache, *page, v),
+                Some(REF_MAX),
+                "hot page {page} untouched"
+            );
+        }
+        assert_eq!(cold.iter().filter(|p| cache.holds(**p)).count(), 0);
+    }
+
+    #[test]
+    fn evicting_every_page_gives_the_slabs_back() {
+        let (pool, _org, cache) = solo(MIB);
+        let v = Version::frame(1, 1);
+        for page in 0..64u32 {
+            put(&cache, page, v);
+        }
+        assert_eq!(
+            cache.evict_bytes(64 * PAGE as u64, 64 * PAGE as u64),
+            64 * PAGE as u64
+        );
+        assert_eq!(pool.used(), 0);
+        for shard in cache.shards.iter() {
+            let guard = shard.inner.read();
+            assert!(
+                guard.slots.is_empty() && guard.free.is_empty(),
+                "the slab was released"
+            );
+        }
+        put(&cache, 1, v);
+        cache.check_invariants();
+    }
+
+    #[test]
     fn an_all_pinned_cache_is_scanned_once_and_cooled_not_at_all() {
         // A-580 (1): every slot pinned: no revolution makes progress.
         let (_pool, _org, cache) = solo(MIB);

@@ -231,6 +231,16 @@ struct ShardInner {
     index: FxHashMap<u32, Versions>,
     bytes: u64,
     entries: u64,
+    /// Pages freed under the lock: dropped (and wiped) by `finish`, after it is released.
+    retired: Vec<Arc<SharedPage>>,
+}
+
+/// Releases a shard's write lock, then drops what was freed under it (a wipe or a deallocation
+/// is not done while readers wait).
+fn finish(mut guard: impl std::ops::DerefMut<Target = ShardInner>) {
+    let dead = std::mem::take(&mut guard.retired);
+    drop(guard);
+    drop(dead);
 }
 
 impl ShardInner {
@@ -275,7 +285,18 @@ impl ShardInner {
         let bytes = slot.page.data.len() as u64;
         self.bytes -= bytes;
         self.entries -= 1;
+        self.retired.push(slot.page);
         bytes
+    }
+
+    /// Gives back the slab of a shard that holds nothing, so a Database that once held a lot
+    /// does not scan (or keep) empty slots for ever.
+    fn compact_if_empty(&mut self) {
+        if self.entries == 0 && !self.slots.is_empty() {
+            self.slots = Vec::new();
+            self.free = Vec::new();
+            self.hand = 0;
+        }
     }
 
     /// Removes one version (and the entry, with its last version); returns the bytes freed.
@@ -352,6 +373,9 @@ impl SharedPageCache {
         });
         let member: Weak<dyn PoolMember> = Arc::downgrade(&cache) as Weak<dyn PoolMember>;
         let handle = org.register_db(config, member)?;
+        // Every shared byte is a candidate: the cache decides what it can give when asked (a
+        // pinned page is skipped then). Never narrowed, so no interleaving can hide a cache.
+        handle.set_evictable(u64::MAX);
         assert!(cache.handle.set(handle).is_ok());
         Ok(cache)
     }
@@ -368,6 +392,9 @@ impl SharedPageCache {
 
     /// The page as `version` holds it, if cached: a read lock and an atomic bump.
     pub fn get(&self, page_no: u32, version: Version) -> Option<Arc<SharedPage>> {
+        // A cache that is read is not idle, however few misses it has (a load of the clock and
+        // a store only when the epoch moved).
+        self.handle().touch();
         let guard = self.shard(page_no).inner.read();
         let found = guard
             .index
@@ -435,100 +462,130 @@ impl SharedPageCache {
         guard.attach(page_no, version, id);
         drop(guard);
         self.inserts.fetch_add(1, Ordering::Relaxed);
-        let handle = self.handle();
-        handle.set_evictable(handle.tier1());
         Inserted::Cached(page)
     }
 
     /// A commit's page, as the newest version: taken only if the cache already holds an older
-    /// version of this page number (the hot pages readers use). Older unpinned versions are
-    /// removed and their hotness inherited; pinned ones stay for the readers holding them.
+    /// version of this page number (the hot pages readers use). The older versions that no
+    /// reader holds are replaced in place, their hotness inherited, with no admission at all
+    /// when their bytes cover the new page's (a donation never evicts a reader's page to make
+    /// room for itself). Only when they do not (every older version is pinned, or the sizes
+    /// differ) is the difference admitted, with no lock held, and the check repeated.
     pub fn donate(&self, page_no: u32, version: Version, data: Box<[u8]>) -> Donation {
-        if !self.holds(page_no) {
-            return Donation::NotHeld;
-        }
         let bytes = data.len() as u64;
-        let page = self.build(page_no, data);
-        match self.handle().admit(bytes, Kind::Tier1) {
-            Admission::Refused(refusal) => return Donation::Refused(refusal),
-            Admission::Granted | Admission::GrantedOverBudget => {}
-        }
-        let mut guard = self.shard(page_no).inner.write();
-        let Some(existing) = guard.index.get(&page_no) else {
-            // Evicted between the check and the lock: the page is not held after all.
-            drop(guard);
-            self.handle().release(bytes, Kind::Tier1);
-            return Donation::NotHeld;
-        };
-        let older = existing.entries();
-        if older.iter().any(|(v, _)| *v == version) {
-            drop(guard);
-            self.handle().release(bytes, Kind::Tier1);
-            return Donation::Donated;
-        }
-        let mut hotness = 0;
-        let mut freed = 0;
-        for (_, id) in &older {
-            let Some(slot) = guard.slots[*id as usize].as_ref() else {
-                continue;
+        let mut page = Some(self.build(page_no, data));
+        // Bytes admitted from the pool but not yet placed.
+        let mut admitted = 0u64;
+        for _ in 0..3 {
+            let mut guard = self.shard(page_no).inner.write();
+            let Some(existing) = guard.index.get(&page_no) else {
+                finish(guard);
+                self.give_back(admitted);
+                return Donation::NotHeld;
             };
-            hotness = hotness.max(slot.page.refs.load(Ordering::Relaxed));
-            if Arc::strong_count(&slot.page) == 1 {
-                freed += guard.free_slot(*id);
+            let entries = existing.entries();
+            if entries.iter().any(|(v, _)| *v == version) {
+                finish(guard);
+                self.give_back(admitted);
+                return Donation::Donated;
+            }
+            // Versions this donation supersedes and no reader holds, once each.
+            let mut older: Vec<u32> = Vec::new();
+            let mut hotness = 0;
+            for (v, id) in &entries {
+                let Some(slot) = guard.slots[*id as usize].as_ref() else {
+                    continue;
+                };
+                if !is_older(*v, version) {
+                    continue;
+                }
+                hotness = hotness.max(slot.page.refs.load(Ordering::Relaxed));
+                if Arc::strong_count(&slot.page) == 1 && !older.contains(id) {
+                    older.push(*id);
+                }
+            }
+            let freed: u64 = older
+                .iter()
+                .map(|id| {
+                    guard.slots[*id as usize]
+                        .as_ref()
+                        .map_or(0, |s| s.page.data.len() as u64)
+                })
+                .sum();
+            let need = bytes.saturating_sub(freed);
+            if admitted >= need {
+                for id in older {
+                    guard.free_slot(id);
+                }
+                let page = page.take().expect("placed once");
+                page.refs.store(hotness, Ordering::Relaxed);
+                let id = guard.add_slot(Slot {
+                    page,
+                    versions: [Some(version), None],
+                });
+                guard.attach(page_no, version, id);
+                finish(guard);
+                // What the old versions held and the admission paid beyond the new page.
+                let surplus = freed + admitted - bytes;
+                self.give_back(surplus);
+                self.inserts.fetch_add(1, Ordering::Relaxed);
+                return Donation::Donated;
+            }
+            finish(guard);
+            match self.handle().admit(need - admitted, Kind::Tier1) {
+                Admission::Refused(refusal) => {
+                    self.give_back(admitted);
+                    return Donation::Refused(refusal);
+                }
+                Admission::Granted | Admission::GrantedOverBudget => admitted = need,
             }
         }
-        page.refs.store(hotness, Ordering::Relaxed);
-        let id = guard.add_slot(Slot {
-            page,
-            versions: [Some(version), None],
-        });
-        guard.attach(page_no, version, id);
-        drop(guard);
-        if freed > 0 {
-            self.handle().release(freed, Kind::Tier1);
+        // The cache kept changing under it: give up rather than loop.
+        self.give_back(admitted);
+        Donation::NotHeld
+    }
+
+    fn give_back(&self, bytes: u64) {
+        if bytes > 0 {
+            self.handle().release(bytes, Kind::Tier1);
         }
-        self.inserts.fetch_add(1, Ordering::Relaxed);
-        Donation::Donated
     }
 
     /// Makes the entry cached under `from` reachable under `to` as well, without a second
     /// copy: a backfill aliases a frame's page to the database file (the same immutable
-    /// bytes). Returns whether `from` was cached. If `to` is already cached it is replaced
-    /// when unpinned (it is the older content) and the alias is refused when pinned.
+    /// bytes). Returns whether `from` was cached and could take the alias. Whatever `to` held
+    /// before is detached (readers that hold it keep their own copy; it was older content and
+    /// must not be found again), and only after it is known that the alias fits.
     pub fn alias(&self, page_no: u32, from: Version, to: Version) -> bool {
         let mut guard = self.shard(page_no).inner.write();
-        let Some(versions) = guard.index.get(&page_no) else {
-            return false;
-        };
-        let Some(from_id) = versions.find(from) else {
+        let Some(from_id) = guard.index.get(&page_no).and_then(|v| v.find(from)) else {
+            finish(guard);
             return false;
         };
         if from_id_has(&guard, from_id, to) {
+            finish(guard);
             return true;
         }
-        let mut freed = 0;
-        if let Some(to_id) = guard.index.get(&page_no).and_then(|v| v.find(to)) {
-            let pinned = guard.slots[to_id as usize]
-                .as_ref()
-                .is_some_and(|slot| Arc::strong_count(&slot.page) > 1);
-            if pinned {
-                // Its readers hold it; both stay and the new key is simply not offered.
-                return false;
-            }
-            freed = guard.remove_version(page_no, to);
+        let has_room = guard.slots[from_id as usize]
+            .as_ref()
+            .is_some_and(|slot| slot.versions.iter().any(|v| v.is_none()));
+        if !has_room {
+            finish(guard);
+            return false;
         }
+        let freed = guard.remove_version(page_no, to);
         let slot = guard.slots[from_id as usize]
             .as_mut()
             .expect("indexed slot");
-        let Some(free_entry) = slot.versions.iter_mut().find(|v| v.is_none()) else {
-            return false;
-        };
+        let free_entry = slot
+            .versions
+            .iter_mut()
+            .find(|v| v.is_none())
+            .expect("room was checked");
         *free_entry = Some(to);
         guard.attach(page_no, to, from_id);
-        drop(guard);
-        if freed > 0 {
-            self.handle().release(freed, Kind::Tier1);
-        }
+        finish(guard);
+        self.give_back(freed);
         true
     }
 
@@ -536,14 +593,11 @@ impl SharedPageCache {
     /// not: readers that hold it keep their `Arc`, the cache stops offering it. Returns the
     /// bytes returned to the pool (0 while another version keeps the entry).
     pub fn remove(&self, page_no: u32, version: Version) -> u64 {
-        let freed = self
-            .shard(page_no)
-            .inner
-            .write()
-            .remove_version(page_no, version);
-        if freed > 0 {
-            self.handle().release(freed, Kind::Tier1);
-        }
+        let mut guard = self.shard(page_no).inner.write();
+        let freed = guard.remove_version(page_no, version);
+        guard.compact_if_empty();
+        finish(guard);
+        self.give_back(freed);
         freed
     }
 
@@ -569,11 +623,10 @@ impl SharedPageCache {
             for (page_no, version) in doomed {
                 freed += guard.remove_version(page_no, version);
             }
-            drop(guard);
-            if freed > 0 {
-                self.handle().release(freed, Kind::Tier1);
-                total += freed;
-            }
+            guard.compact_if_empty();
+            finish(guard);
+            self.give_back(freed);
+            total += freed;
         }
         total
     }
@@ -650,47 +703,78 @@ impl SharedPageCache {
         self.handle()
     }
 
-    /// One clock sweep of one shard: frees unpinned entries whose count is zero, decrementing
-    /// the others, until `want` bytes are freed or a full cycle found nothing more; never
-    /// frees an entry that would pass `limit`. Returns the bytes freed.
-    fn sweep(&self, shard: &Shard, want: u64, limit: u64) -> u64 {
+    /// One sweep of one shard under its write lock: frees unpinned entries whose count is zero
+    /// until `want` bytes are freed, never one that would pass `limit`. With `cool`, entries
+    /// that are not cold have their count lowered as the hand passes (GClock), for up to
+    /// `REF_MAX + 1` revolutions and only while a revolution still makes progress; without it
+    /// only entries already cold go and nothing is cooled. Returns the bytes freed.
+    fn sweep(&self, shard: &Shard, want: u64, limit: u64, cool: bool) -> u64 {
         let mut guard = shard.inner.write();
-        if guard.slots.is_empty() {
+        if guard.entries == 0 {
+            guard.compact_if_empty();
+            finish(guard);
             return 0;
         }
         let mut freed = 0;
-        // Each entry may need REF_MAX decrements before it is cold, plus the sweep that frees.
-        let mut budget = guard.slots.len() * (REF_MAX as usize + 1);
         let mut skipped = 0;
-        while freed < want && budget > 0 {
-            budget -= 1;
-            let at = guard.hand % guard.slots.len();
-            guard.hand = at + 1;
-            let Some(slot) = guard.slots[at].as_ref() else {
-                continue;
-            };
-            if Arc::strong_count(&slot.page) > 1 {
-                skipped += 1;
-                continue;
+        let revolutions = if cool { REF_MAX as usize + 1 } else { 1 };
+        'revolutions: for revolution in 0..revolutions {
+            let mut progress = false;
+            let slots = guard.slots.len();
+            for _ in 0..slots {
+                if freed >= want {
+                    break 'revolutions;
+                }
+                let at = guard.hand % slots;
+                guard.hand = at + 1;
+                let Some(slot) = guard.slots[at].as_ref() else {
+                    continue;
+                };
+                if Arc::strong_count(&slot.page) > 1 {
+                    if revolution == 0 {
+                        skipped += 1;
+                    }
+                    continue;
+                }
+                let refs = slot.page.refs.load(Ordering::Relaxed);
+                if refs > 0 {
+                    if cool {
+                        slot.page.refs.store(refs - 1, Ordering::Relaxed);
+                        progress = true;
+                    }
+                    continue;
+                }
+                if freed + slot.page.data.len() as u64 > limit {
+                    continue;
+                }
+                freed += guard.free_slot(at as u32);
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+                progress = true;
             }
-            let refs = slot.page.refs.load(Ordering::Relaxed);
-            if refs > 0 {
-                slot.page.refs.store(refs - 1, Ordering::Relaxed);
-                continue;
+            if !progress {
+                break;
             }
-            let len = slot.page.data.len() as u64;
-            if freed + len > limit {
-                continue;
-            }
-            freed += guard.free_slot(at as u32);
-            self.evictions.fetch_add(1, Ordering::Relaxed);
         }
-        drop(guard);
+        guard.compact_if_empty();
+        finish(guard);
         if skipped > 0 {
             self.pinned_skipped.fetch_add(skipped, Ordering::Relaxed);
         }
         freed
     }
+}
+
+/// Whether content under `existing` is older than a donation under `new`: the database file's
+/// (as of a backfill) is older than any frame donated after it; frames order by generation, then
+/// number; a delayed donation never supersedes a newer frame.
+fn is_older(existing: Version, new: Version) -> bool {
+    if new.is_db_file() {
+        return false;
+    }
+    if existing.is_db_file() {
+        return true;
+    }
+    (existing.epoch, existing.frame) < (new.epoch, new.frame)
 }
 
 fn from_id_has(guard: &ShardInner, id: u32, version: Version) -> bool {
@@ -705,12 +789,15 @@ impl PoolMember for SharedPageCache {
         let shards = self.shards.len();
         let start = self.cursor.fetch_add(1, Ordering::Relaxed) as usize;
         let mut freed = 0;
-        // First pass: an even share from every shard, so one shard is not stripped of its hot
-        // pages; second pass: whatever is still needed from whichever can give.
+        // Nothing smaller than a page can be freed: stop when the limit has no room for one.
+        let room = |freed: u64| limit - freed >= self.page_size;
+        // Cold pages first, from every shard: an even share from each, then whatever is still
+        // needed from whichever has more. Only then, if the cold ones were not enough, a
+        // cooling sweep (GClock) that takes colder-than-hot pages and lowers the rest.
         let quota = want.div_ceil(shards as u64).max(self.page_size);
         for pass in 0..2 {
             for i in 0..shards {
-                if freed >= want {
+                if freed >= want || !room(freed) {
                     break;
                 }
                 let shard = &self.shards[(start + i) & self.mask];
@@ -719,15 +806,19 @@ impl PoolMember for SharedPageCache {
                 } else {
                     want - freed
                 };
-                let got = self.sweep(shard, ask, limit - freed);
-                if got > 0 {
-                    self.handle().release(got, Kind::Tier1);
-                    freed += got;
-                }
+                let got = self.sweep(shard, ask, limit - freed, false);
+                freed += got;
+                self.give_back(got);
             }
-            if freed >= want {
+        }
+        for i in 0..shards {
+            if freed >= want || !room(freed) {
                 break;
             }
+            let shard = &self.shards[(start + i) & self.mask];
+            let got = self.sweep(shard, want - freed, limit - freed, true);
+            freed += got;
+            self.give_back(got);
         }
         freed
     }
@@ -914,38 +1005,6 @@ mod tests {
         );
         assert_eq!(pool.used(), 0);
         assert!(!cache.holds(9));
-    }
-
-    #[test]
-    fn an_alias_replaces_an_older_unpinned_file_version_and_never_a_pinned_one() {
-        let (pool, _org, cache) = solo(MIB);
-        let frame = Version::frame(4, 1);
-        let file = Version::db_file(1);
-        put(&cache, 9, file); // the older content
-        put(&cache, 9, frame);
-        assert!(
-            cache.alias(9, frame, file),
-            "the unpinned old file entry is replaced"
-        );
-        let a = cache.get(9, frame).unwrap();
-        let b = cache.get(9, file).unwrap();
-        assert!(Arc::ptr_eq(&a, &b));
-        drop((a, b));
-        assert_eq!(pool.used(), PAGE as u64);
-
-        // Pinned: a reader at an older snapshot holds the file entry.
-        let frame = Version::frame(5, 1);
-        let file = Version::db_file(2);
-        put(&cache, 10, file);
-        let held = cache.get(10, file).unwrap();
-        put(&cache, 10, frame);
-        assert!(
-            !cache.alias(10, frame, file),
-            "its readers keep their bytes"
-        );
-        assert!(matches(&cache.get(10, file).unwrap(), 10, file));
-        drop(held);
-        assert!(!cache.alias(11, frame, file), "nothing cached to alias");
     }
 
     #[test]
@@ -1205,6 +1264,293 @@ mod tests {
             loads.iter().all(|load| *load >= 8),
             "no shard is starved or flooded: {loads:?}"
         );
+    }
+
+    /// How hot `page_no` at `version` is, without bumping it.
+    fn refs_of(cache: &SharedPageCache, page_no: u32, version: Version) -> Option<u8> {
+        let guard = cache.shard(page_no).inner.read();
+        let id = guard.index.get(&page_no)?.find(version)?;
+        guard.slots[id as usize]
+            .as_ref()
+            .map(|slot| slot.page.refs.load(Ordering::Relaxed))
+    }
+
+    /// The first `count` page numbers that fall in the shard `shard_no`.
+    fn pages_in_shard(cache: &SharedPageCache, shard_no: usize, count: usize) -> Vec<u32> {
+        (1..)
+            .filter(|page| std::ptr::eq(cache.shard(*page), &cache.shards[shard_no]))
+            .take(count)
+            .collect()
+    }
+
+    #[test]
+    fn an_alias_takes_over_the_target_key_pinned_or_not_and_leaks_nothing() {
+        // A-577: whatever the target held is older content; it is detached so it cannot be
+        // found again, and a reader holding it keeps its own copy.
+        let (pool, _org, cache) = solo(MIB);
+        let frame = Version::frame(4, 1);
+        let file = Version::db_file(2);
+        put(&cache, 10, file);
+        let held = cache.get(10, file).unwrap(); // a reader pins the older file content
+        put(&cache, 10, frame);
+        assert!(cache.alias(10, frame, file));
+        let now = cache.get(10, file).unwrap();
+        assert!(
+            matches(&now, 10, frame),
+            "the key now serves the newer content"
+        );
+        assert!(matches(&held, 10, file), "the reader keeps what it held");
+        drop((now, held));
+        assert_eq!(
+            pool.used(),
+            PAGE as u64,
+            "the detached copy is no longer charged"
+        );
+        assert_eq!(cache.stats().bytes, PAGE as u64);
+        assert!(!cache.alias(11, frame, file), "nothing cached to alias");
+    }
+
+    #[test]
+    fn an_alias_that_cannot_be_made_changes_nothing_and_leaks_nothing() {
+        // A-577 (1): `from` already has two versions, so it has no room for a third; the older
+        // content under `to` must be left alone and the books must still balance.
+        let (pool, _org, cache) = solo(MIB);
+        let frame = Version::frame(1, 1);
+        put(&cache, 5, frame);
+        assert!(cache.alias(5, frame, Version::db_file(1)));
+        put(&cache, 5, Version::db_file(2));
+        assert!(
+            !cache.alias(5, frame, Version::db_file(2)),
+            "no room for a third version"
+        );
+        assert!(
+            matches(
+                &cache.get(5, Version::db_file(2)).unwrap(),
+                5,
+                Version::db_file(2)
+            ),
+            "the target was not touched"
+        );
+        assert_eq!(pool.used(), cache.stats().bytes, "nothing leaked");
+        cache.check_invariants();
+    }
+
+    #[test]
+    fn a_cache_that_is_only_read_is_not_idle() {
+        // A-578 (2): hits keep a Database active for the pool's idle clock.
+        let pool = pool(100 * PAGE as u64);
+        let a = org(&pool, 0);
+        let b = org(&pool, 0);
+        let c = org(&pool, 0);
+        let hot = cache_in(&a, 0, 100 * PAGE as u64);
+        let scan = cache_in(&b, 0, 100 * PAGE as u64);
+        let asker = cache_in(&c, 0, 100 * PAGE as u64);
+        let v = Version::frame(1, 1);
+        for page in 0..30u32 {
+            put(&hot, page, v);
+        }
+        for page in 0..70u32 {
+            put(&scan, page, v);
+        }
+        for _ in 0..3 {
+            pool.advance_epoch(); // time passes; nobody inserts into `hot`
+        }
+        assert!(hot.get(1, v).is_some(), "a hit");
+        scan.pool_handle().touch(); // the scan is running
+        for page in 0..10u32 {
+            put(&asker, page, v);
+        }
+        assert_eq!(
+            hot.stats().entries,
+            30,
+            "the hot cache was not treated as idle"
+        );
+        assert!(
+            scan.stats().entries < 70,
+            "the scan, with more excess, gave the room"
+        );
+    }
+
+    #[test]
+    fn a_cache_that_was_emptied_and_refilled_still_lends() {
+        // A-578 (1): the hint is never narrowed.
+        let pool = pool(16 * PAGE as u64);
+        let a = org(&pool, 0);
+        let b = org(&pool, 0);
+        let lender = cache_in(&a, 0, 16 * PAGE as u64);
+        let asker = cache_in(&b, 0, 16 * PAGE as u64);
+        let v = Version::frame(1, 1);
+        put(&lender, 1, v);
+        assert_eq!(lender.evict_bytes(PAGE as u64, PAGE as u64), PAGE as u64);
+        for page in 0..16u32 {
+            put(&lender, page, v);
+        }
+        for page in 0..4u32 {
+            assert!(matches!(put(&asker, page, v), Inserted::Cached(_)));
+        }
+        assert_eq!(lender.stats().entries, 12, "it lent four pages");
+    }
+
+    #[test]
+    fn a_donation_over_an_unpinned_version_replaces_it_in_place_and_evicts_nobody() {
+        // A-579: the pool is exactly full; the donation needs no admission.
+        let pool = pool(8 * PAGE as u64);
+        let a = org(&pool, 0);
+        let cache = cache_in(&a, 0, 8 * PAGE as u64);
+        let old = Version::frame(1, 1);
+        let new = Version::frame(2, 1);
+        for page in 0..8u32 {
+            put(&cache, page, old);
+        }
+        assert_eq!(pool.used(), pool.budget());
+        let before = cache.stats();
+        assert_eq!(cache.donate(3, new, page_bytes(3, new)), Donation::Donated);
+        let after = cache.stats();
+        assert_eq!(
+            after.evictions, before.evictions,
+            "no reader's page was evicted"
+        );
+        assert_eq!(after.entries, 8);
+        assert!(cache.get(3, old).is_none());
+        assert!(matches(&cache.get(3, new).unwrap(), 3, new));
+        assert_eq!(pool.used(), 8 * PAGE as u64);
+        cache.check_invariants();
+    }
+
+    #[test]
+    fn a_donation_over_a_pinned_version_admits_the_difference_and_keeps_both() {
+        let pool = pool(8 * PAGE as u64);
+        let a = org(&pool, 0);
+        let cache = cache_in(&a, 0, 8 * PAGE as u64);
+        let old = Version::frame(1, 1);
+        let new = Version::frame(2, 1);
+        for page in 0..8u32 {
+            put(&cache, page, old);
+        }
+        let held = cache.get(3, old).unwrap(); // pinned
+        assert_eq!(cache.donate(3, new, page_bytes(3, new)), Donation::Donated);
+        assert!(
+            matches(&cache.get(3, old).unwrap(), 3, old),
+            "the pinned version stays"
+        );
+        assert!(matches(&cache.get(3, new).unwrap(), 3, new));
+        assert_eq!(cache.stats().entries, 8, "one cold page made the room");
+        assert_eq!(pool.used(), cache.stats().bytes);
+        drop(held);
+        cache.check_invariants();
+    }
+
+    #[test]
+    fn a_delayed_donation_never_removes_a_newer_version() {
+        let (pool, _org, cache) = solo(MIB);
+        let newer = Version::frame(9, 1);
+        let late = Version::frame(5, 1);
+        put(&cache, 7, newer);
+        assert_eq!(
+            cache.donate(7, late, page_bytes(7, late)),
+            Donation::Donated
+        );
+        assert!(
+            matches(&cache.get(7, newer).unwrap(), 7, newer),
+            "the newer frame stays"
+        );
+        assert!(matches(&cache.get(7, late).unwrap(), 7, late));
+        assert_eq!(pool.used(), 2 * PAGE as u64);
+    }
+
+    #[test]
+    fn eviction_does_not_cool_hot_pages_it_cannot_use() {
+        // A-580 (1): a limit smaller than a page frees nothing and must not cool anything.
+        let (_pool, _org, cache) = solo(MIB);
+        let v = Version::frame(1, 1);
+        for page in 0..32u32 {
+            put(&cache, page, v);
+            for _ in 0..3 {
+                cache.get(page, v);
+            }
+        }
+        assert_eq!(cache.evict_bytes(40 * PAGE as u64, PAGE as u64 / 2), 0);
+        for page in 0..32u32 {
+            assert_eq!(
+                refs_of(&cache, page, v),
+                Some(REF_MAX),
+                "page {page} stayed hot"
+            );
+        }
+    }
+
+    #[test]
+    fn eviction_takes_cold_pages_from_every_shard_before_cooling_any_hot_page() {
+        // A-580 (2)
+        let (_pool, _org, cache) = solo(MIB);
+        let v = Version::frame(1, 1);
+        let hot = pages_in_shard(&cache, 0, 8);
+        let cold = pages_in_shard(&cache, 1, 8);
+        for page in hot.iter().chain(cold.iter()) {
+            put(&cache, *page, v);
+        }
+        for page in &hot {
+            for _ in 0..3 {
+                cache.get(*page, v);
+            }
+        }
+        // Whichever shard the rotation starts at, the cold ones go first.
+        for _ in 0..4 {
+            assert_eq!(cache.evict_bytes(PAGE as u64, PAGE as u64), PAGE as u64);
+        }
+        for page in &hot {
+            assert_eq!(
+                refs_of(&cache, *page, v),
+                Some(REF_MAX),
+                "hot page {page} untouched"
+            );
+        }
+        assert_eq!(cold.iter().filter(|p| cache.holds(**p)).count(), 4);
+    }
+
+    #[test]
+    fn an_all_pinned_cache_is_scanned_once_and_cooled_not_at_all() {
+        // A-580 (1): every slot pinned: no revolution makes progress.
+        let (_pool, _org, cache) = solo(MIB);
+        let v = Version::frame(1, 1);
+        let mut held = Vec::new();
+        for page in 0..16u32 {
+            put(&cache, page, v);
+            for _ in 0..3 {
+                held.push(cache.get(page, v).unwrap());
+            }
+        }
+        assert_eq!(cache.evict_bytes(8 * PAGE as u64, 8 * PAGE as u64), 0);
+        assert!(
+            cache.stats().pinned_skipped <= 3 * 16,
+            "counted once per pass: {:?}",
+            cache.stats()
+        );
+        for page in 0..16u32 {
+            assert_eq!(refs_of(&cache, page, v), Some(REF_MAX));
+        }
+        drop(held);
+    }
+
+    #[test]
+    fn a_shard_that_emptied_gives_back_its_slab() {
+        // A-580 (3)
+        let (_pool, _org, cache) = solo(MIB);
+        let v = Version::frame(1, 1);
+        for page in 0..200u32 {
+            put(&cache, page, v);
+        }
+        cache.remove_where(|_, _| true);
+        for shard in cache.shards.iter() {
+            let guard = shard.inner.read();
+            assert_eq!(guard.entries, 0);
+            assert!(
+                guard.slots.is_empty() && guard.free.is_empty(),
+                "the slab was released"
+            );
+        }
+        put(&cache, 1, v);
+        cache.check_invariants();
     }
 
     #[test]

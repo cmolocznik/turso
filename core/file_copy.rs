@@ -76,7 +76,7 @@ impl Connection {
             if let Some(completion) = completion {
                 pager.io.wait_for_completion(completion)?;
             }
-            write(offset, page.get_contents().as_ptr())?;
+            write(offset, page.get_contents().as_slice())?;
         }
         // The boundary the read pinned, not the latest: a checkpoint may have gone past it since.
         let through = match self.mv_store().as_ref() {

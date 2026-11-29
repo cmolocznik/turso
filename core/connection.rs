@@ -2092,12 +2092,12 @@ impl Connection {
         page: &mut [u8],
         page_ref: Arc<Page>,
     ) -> Result<bool> {
-        let content = page_ref.get_contents();
+        let content = page_ref.get_contents_mut();
         // empty read - attempt to read absent page
         if content.buffer().is_none_or(|b| b.is_empty()) {
             return Ok(false);
         }
-        page.copy_from_slice(content.as_ptr());
+        page.copy_from_slice(content.as_mut_slice());
         Ok(true)
     }
 

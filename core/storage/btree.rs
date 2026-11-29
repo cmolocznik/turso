@@ -1751,7 +1751,7 @@ impl BTreeCursor {
                 next_page,
                 page,
             } = self.read_overflow_state.as_mut().unwrap();
-            let buf = page.get_contents().as_ptr();
+            let buf = page.get_contents().as_slice();
             // The buffer usually has the capacity already. `extend_from_slice`
             // copies with `memcpy`, where the iterator could copy byte by byte.
             crate::with_btree_allocation_site!(OverflowRead, payload.try_reserve(to_read))?;
@@ -3363,7 +3363,7 @@ impl BTreeCursor {
                     ));
 
                     {
-                        let contents = page.get_contents();
+                        let contents = page.get_contents_mut();
                         tracing::debug!(name: "overflow", cell_count = contents.cell_count());
 
                         insert_into_cell(
@@ -3547,7 +3547,7 @@ impl BTreeCursor {
                                 .stack
                                 .get_page_at_level(self.stack.current() - 1)
                                 .expect("parent page should be on the stack");
-                            let parent_contents = parent.get_contents();
+                            let parent_contents = parent.get_contents_mut();
                             let parent_rightmost =
                                 parent_contents.rightmost_pointer()?.ok_or_else(|| {
                                     mark_unlikely();
@@ -3613,7 +3613,7 @@ impl BTreeCursor {
 
         let usable_space = self.usable_space();
         let old_rightmost_leaf = self.stack.top_ref();
-        let old_rightmost_leaf_contents = old_rightmost_leaf.get_contents();
+        let old_rightmost_leaf_contents = old_rightmost_leaf.get_contents_mut();
         turso_assert!(
             old_rightmost_leaf_contents.overflow_cells.len() == 1,
             "expected 1 overflow cell",
@@ -3625,7 +3625,7 @@ impl BTreeCursor {
             .get_page_at_level(self.stack.current() - 1)
             .expect("parent page should be on the stack");
         self.pager.add_dirty(parent)?;
-        let parent_contents = parent.get_contents();
+        let parent_contents = parent.get_contents_mut();
         let rightmost_pointer = parent_contents
             .rightmost_pointer()?
             .expect("parent should have a rightmost pointer");
@@ -3643,7 +3643,7 @@ impl BTreeCursor {
             "overflow cell must be the last cell in the leaf"
         );
 
-        let new_rightmost_leaf_contents = new_rightmost_leaf.get_contents();
+        let new_rightmost_leaf_contents = new_rightmost_leaf.get_contents_mut();
         insert_into_cell(
             new_rightmost_leaf_contents,
             &overflow_cell.payload.as_ref(),
@@ -3747,7 +3747,7 @@ impl BTreeCursor {
                         );
                     }
                     self.pager.add_dirty(parent_page)?;
-                    let parent_contents = parent_page.get_contents();
+                    let parent_contents = parent_page.get_contents_mut();
                     let page_to_balance_idx = self.stack.current_cell_index() as usize;
 
                     tracing::debug!(
@@ -3829,7 +3829,7 @@ impl BTreeCursor {
                             - parent_contents.overflow_cells.len();
                         let start_of_cell =
                             parent_contents.cell_get_raw_start_offset(actual_cell_idx);
-                        let buf = parent_contents.as_ptr().as_mut_ptr();
+                        let buf = parent_contents.as_mut_slice().as_mut_ptr();
                         unsafe { buf.add(start_of_cell) }
                     };
 
@@ -3973,7 +3973,7 @@ impl BTreeCursor {
                     }
                     // Start balancing.
                     let parent_page = PinGuard::new(self.stack.top_ref().clone());
-                    let parent_contents = parent_page.get_contents();
+                    let parent_contents = parent_page.get_contents_mut();
 
                     // Pre-compute parent page parameters for faster cell region lookups.
                     // Note: cell_count cannot be pre-computed as it changes during the loop via drop_cell.
@@ -4040,7 +4040,7 @@ impl BTreeCursor {
                                     parent_min_local,
                                     parent_page_type,
                                 )?;
-                            let buf = parent_contents.as_ptr();
+                            let buf = parent_contents.as_slice();
                             &buf[cell_start..cell_start + cell_len]
                         };
 
@@ -4113,7 +4113,7 @@ impl BTreeCursor {
                         .enumerate()
                     {
                         let old_page = old_page.as_ref().unwrap();
-                        let old_page_contents = old_page.get_contents();
+                        let old_page_contents = old_page.get_contents_mut();
                         let page_type = old_page_contents.page_type()?;
                         let max_local = payload_overflow_threshold_max(page_type, usable_space);
                         let min_local = payload_overflow_threshold_min(page_type, usable_space);
@@ -4129,7 +4129,7 @@ impl BTreeCursor {
                                     min_local,
                                     page_type,
                                 )?;
-                            let buf = old_page_contents.as_ptr();
+                            let buf = old_page_contents.as_mut_slice();
                             let cell_buf = &mut buf[cell_start..cell_start + cell_len];
                             // TODO(pere): make this reference and not copy
                             cell_array.cell_payloads.push(to_static_buf(cell_buf));
@@ -4554,7 +4554,7 @@ impl BTreeCursor {
                         .page_type()?;
                     let parent_is_root = !self.stack.has_parent();
                     let parent_page = PinGuard::new(self.stack.top_ref().clone());
-                    let parent_contents = parent_page.get_contents();
+                    let parent_contents = parent_page.get_contents_mut();
                     let mut sibling_count_new = *sibling_count_new;
                     let is_table_leaf = matches!(page_type, PageType::TableLeaf);
                     // Reassign page numbers in increasing order
@@ -4577,7 +4577,7 @@ impl BTreeCursor {
                         {
                             let page = page.as_ref().unwrap();
                             if *new_id != page.get().id() {
-                                page.get().set_id(*new_id);
+                                page.get_mut().set_id(*new_id);
                                 self.pager
                                     .upsert_page_in_cache(*new_id, page.0.clone(), true)?;
                             }
@@ -4638,7 +4638,7 @@ impl BTreeCursor {
                             .as_ref()
                             .unwrap();
                         new_last_page
-                            .get_contents()
+                            .get_contents_mut()
                             .write_rightmost_ptr(right_pointer);
                     }
                     turso_assert!(
@@ -4666,7 +4666,7 @@ impl BTreeCursor {
                             // Interior
                             // Make this page's rightmost pointer point to pointer of divider cell before modification
                             let previous_pointer_divider = read_u32(divider_cell, 0);
-                            page.get_contents()
+                            page.get_contents_mut()
                                 .write_rightmost_ptr(previous_pointer_divider);
                             // divider cell now points to this page
                             balance_info
@@ -4869,7 +4869,7 @@ impl BTreeCursor {
                             };
                             let page = pages_to_balance_new[page_idx].as_ref().unwrap();
                             tracing::debug!("pre_edit_page(page={})", page.get().id());
-                            let page_contents = page.get_contents();
+                            let page_contents = page.get_contents_mut();
                             edit_page(
                                 page_contents,
                                 start_old_cells,
@@ -4892,7 +4892,7 @@ impl BTreeCursor {
 
                     // TODO: vacuum support
                     let first_child_page = pages_to_balance_new[0].as_ref().unwrap();
-                    let first_child_contents = first_child_page.get_contents();
+                    let first_child_contents = first_child_page.get_contents_mut();
                     if parent_is_root
                         && parent_contents.cell_count() == 0
                         // this check to make sure we are not having negative free space
@@ -4922,8 +4922,8 @@ impl BTreeCursor {
                         defragment_page_full(first_child_contents, usable_space)?;
 
                         let child_top = first_child_contents.cell_content_area() as usize;
-                        let parent_buf = parent_contents.as_ptr();
-                        let child_buf = first_child_contents.as_ptr();
+                        let parent_buf = parent_contents.as_mut_slice();
+                        let child_buf = first_child_contents.as_slice();
                         let content_size = usable_space - child_top;
 
                         // Copy cell contents
@@ -5034,7 +5034,7 @@ impl BTreeCursor {
                 .cell_get_raw_region(divider_cell_insert_idx_in_parent, usable_space)
                 .unwrap();
             read_u32(
-                &parent_contents.as_ptr()[cell_start..cell_start + cell_len],
+                &parent_contents.as_slice()[cell_start..cell_start + cell_len],
                 0,
             )
         } else {
@@ -5104,14 +5104,14 @@ impl BTreeCursor {
             .enumerate()
         {
             let page = page.as_ref().unwrap();
-            let contents = page.get_contents();
+            let contents = page.get_contents_mut();
             debug_validate_cells!(contents, usable_space);
             // Cells are distributed in order
             for cell_idx in 0..contents.cell_count() {
                 let (cell_start, cell_len) = contents
                     .cell_get_raw_region(cell_idx, usable_space)
                     .unwrap();
-                let buf = contents.as_ptr();
+                let buf = contents.as_mut_slice();
                 let cell_buf = to_static_buf(&mut buf[cell_start..cell_start + cell_len]);
                 let cell_buf_in_array = &cells_debug[current_index_cell];
                 if cell_buf != cell_buf_in_array {
@@ -5173,7 +5173,7 @@ impl BTreeCursor {
                 current_index_cell += 1;
             }
             // Now check divider cells and their pointers.
-            let parent_buf = parent_contents.as_ptr();
+            let parent_buf = parent_contents.as_slice();
             let cell_divider_idx = balance_info.first_divider_cell + page_idx;
             if sibling_count_new == 0 {
                 // Balance-shallower case
@@ -5266,11 +5266,10 @@ impl BTreeCursor {
                         .cell_get_raw_region(parent_cell_idx, usable_space)
                         .unwrap();
 
-                    let buf = contents.as_ptr();
-                    let cell_buf = to_static_buf(&mut buf[cell_start..cell_start + cell_len]);
-                    let parent_cell_buf = to_static_buf(
-                        &mut parent_buf[parent_cell_start..parent_cell_start + parent_cell_len],
-                    );
+                    let buf = contents.as_slice();
+                    let cell_buf = &buf[cell_start..cell_start + cell_len];
+                    let parent_cell_buf =
+                        &parent_buf[parent_cell_start..parent_cell_start + parent_cell_len];
 
                     if cell_buf != cell_buf_in_array || cell_buf != parent_cell_buf {
                         tracing::error!("balance_non_root(balance_shallower_cell_not_found_debug, page_id={}, cell_in_cell_array_idx={})",
@@ -5484,7 +5483,7 @@ impl BTreeCursor {
         let _ = self.move_to_right_state.1.take();
 
         let root = self.stack.top();
-        let root_contents = root.get_contents();
+        let root_contents = root.get_contents_mut();
         let child = return_if_io!(self.pager.do_allocate_page(
             root_contents.page_type()?,
             0,
@@ -5509,9 +5508,9 @@ impl BTreeCursor {
             "child must be marked dirty as freshly allocated page"
         );
 
-        let root_buf = root_contents.as_ptr();
-        let child_contents = child.get_contents();
-        let child_buf = child_contents.as_ptr();
+        let root_buf = root_contents.as_slice();
+        let child_contents = child.get_contents_mut();
+        let child_buf = child_contents.as_mut_slice();
         let (root_pointer_start, root_pointer_len) =
             root_contents.cell_pointer_array_offset_and_size();
         let (child_pointer_start, _) = child.get_contents().cell_pointer_array_offset_and_size();
@@ -5541,7 +5540,7 @@ impl BTreeCursor {
             other => other,
         } as u8;
         // The root keeps no copy of the cells the child holds now.
-        root_contents.as_ptr()[offset..self.usable_space()].fill(0);
+        root_contents.as_mut_slice()[offset..self.usable_space()].fill(0);
         // set new page type
         root_contents.write_page_type(new_root_page_type);
         root_contents.write_rightmost_ptr(child.get().id() as u32);
@@ -6234,13 +6233,13 @@ impl BTreeCursor {
             match self.blob_span(off + done, len - done) {
                 // Local bytes are on the resident leaf page — no IO.
                 BlobSpan::Local { page_off, take } => {
-                    let src = self.stack.top_ref().get_contents().as_ptr();
+                    let src = self.stack.top_ref().get_contents().as_slice();
                     sink(&src[page_off..page_off + take]);
                     done += take;
                 }
                 BlobSpan::Overflow { idx, within, take } => {
                     let page = return_if_io!(self.blob_overflow_page(idx));
-                    let src = page.get_contents().as_ptr();
+                    let src = page.get_contents().as_slice();
                     sink(&src[4 + within..4 + within + take]);
                     done += take;
                 }
@@ -6260,14 +6259,14 @@ impl BTreeCursor {
                 BlobSpan::Local { page_off, take } => {
                     let page = self.stack.top_ref().clone();
                     self.pager.add_dirty(&page)?;
-                    let dst = page.get_contents().as_ptr();
+                    let dst = page.get_contents_mut().as_mut_slice();
                     dst[page_off..page_off + take].copy_from_slice(&data[done..done + take]);
                     done += take;
                 }
                 BlobSpan::Overflow { idx, within, take } => {
                     let page = return_if_io!(self.blob_overflow_page(idx));
                     self.pager.add_dirty(&page)?;
-                    let dst = page.get_contents().as_ptr();
+                    let dst = page.get_contents_mut().as_mut_slice();
                     dst[4 + within..4 + within + take].copy_from_slice(&data[done..done + take]);
                     done += take;
                 }
@@ -6403,7 +6402,7 @@ impl BTreeCursor {
                         ));
                     }
                     let (old_offset, old_local_size, old_first_overflow_page) = {
-                        let contents = page.get_contents();
+                        let contents = page.get_contents_mut();
                         contents.cell_get_raw_region_and_overflow(cell_idx, self.usable_space())?
                     };
 
@@ -6434,7 +6433,7 @@ impl BTreeCursor {
                     }
                     let old_first_overflow_page = *old_first_overflow_page;
                     return_if_io!(self.clear_overflow_pages(old_first_overflow_page));
-                    let contents = page.get_contents();
+                    let contents = page.get_contents_mut();
 
                     // if it all fits in local space and old_local_size is enough, do an in-place overwrite
                     if new_payload.len() == *old_local_size {
@@ -6456,7 +6455,7 @@ impl BTreeCursor {
 
     pub fn overwrite_content(page: &PageRef, dest_offset: usize, new_payload: &[u8]) -> Result<()> {
         turso_assert!(page.is_loaded(), "page should be loaded");
-        let buf = page.get_contents().as_ptr();
+        let buf = page.get_contents_mut().as_mut_slice();
         buf[dest_offset..dest_offset + new_payload.len()].copy_from_slice(new_payload);
         Ok(())
     }
@@ -6784,7 +6783,7 @@ impl BTreeCursor {
         }
 
         for page in self.stack.stack.iter().flatten() {
-            page.get().overflow_cells.clear();
+            page.get_mut().overflow_cells.clear();
         }
 
         // Insert/overwrite can stage overflow cells before balance_info is populated.
@@ -6793,7 +6792,7 @@ impl BTreeCursor {
         match &self.state {
             CursorState::Write(WriteState::Insert { page, .. })
             | CursorState::Write(WriteState::Overwrite { page, .. }) => {
-                page.get().overflow_cells.clear();
+                page.get_mut().overflow_cells.clear();
             }
             CursorState::Write(WriteState::Start)
             | CursorState::Write(WriteState::Balancing)
@@ -6805,7 +6804,7 @@ impl BTreeCursor {
 
         if let Some(balance_info) = &self.balance_state.balance_info {
             for page in balance_info.pages_to_balance.iter().flatten() {
-                page.get().overflow_cells.clear();
+                page.get_mut().overflow_cells.clear();
             }
         }
 
@@ -6819,7 +6818,7 @@ impl BTreeCursor {
             }
             | BalanceSubState::NonRootDoBalancingFinish { context } => {
                 for page in context.pages_to_balance_new.iter().flatten() {
-                    page.get().overflow_cells.clear();
+                    page.get_mut().overflow_cells.clear();
                 }
             }
             BalanceSubState::Start
@@ -6896,7 +6895,7 @@ impl CursorTrait for BTreeCursor {
                         self.skip_advance = false;
                         if self.stack.current_page >= 0 {
                             let mem_page = self.stack.top_ref();
-                            let contents = mem_page.get_contents();
+                            let contents = mem_page.get_contents_mut();
                             let cell_idx = self.stack.current_cell_index();
                             let cell_count = contents.cell_count();
                             let has_record = cell_idx >= 0 && cell_idx < cell_count as i32;
@@ -6998,7 +6997,7 @@ impl CursorTrait for BTreeCursor {
         }
         return if self.has_record() {
             let page = self.stack.top_ref();
-            let contents = page.get_contents();
+            let contents = page.get_contents_mut();
             if contents.is_table() {
                 let cell_idx = self.stack.current_cell_index();
                 let cell = contents.cell_table_leaf_read_header(cell_idx as usize)?;
@@ -7093,7 +7092,7 @@ impl CursorTrait for BTreeCursor {
         }
 
         let page = self.stack.top_ref();
-        let contents = page.get_contents();
+        let contents = page.get_contents_mut();
         let cell_idx = self.stack.current_cell_index();
         let (payload, payload_size, first_overflow_page) =
             contents.cell_read_payload_ptr(cell_idx as usize, self.payload_limits)?;
@@ -7241,7 +7240,7 @@ impl CursorTrait for BTreeCursor {
                 } => {
                     let page = self.stack.top_ref();
                     let cell_idx = self.stack.current_cell_index() as usize;
-                    let contents = page.get_contents();
+                    let contents = page.get_contents_mut();
                     if unlikely(cell_idx >= contents.cell_count()) {
                         return_corrupt!(
                             "Corrupted page: cell index {} is out of bounds for page with {} cells",
@@ -7287,7 +7286,7 @@ impl CursorTrait for BTreeCursor {
                     };
 
                     let page = self.stack.top_ref();
-                    let contents = page.get_contents();
+                    let contents = page.get_contents_mut();
 
                     if !contents.is_leaf() {
                         self.state = CursorState::Delete(DeleteState::InteriorNodeReplacement {
@@ -7341,7 +7340,7 @@ impl CursorTrait for BTreeCursor {
                         .cell_idx = cell_idx as i32;
                     let (cell_payload, leaf_cell_idx) = {
                         let leaf_page = self.stack.top_ref();
-                        let leaf_contents = leaf_page.get_contents();
+                        let leaf_contents = leaf_page.get_contents_mut();
                         turso_assert!(leaf_contents.is_leaf());
                         turso_assert_greater_than!(leaf_contents.cell_count(), 0);
                         let leaf_cell_idx = leaf_contents.cell_count() - 1;
@@ -7395,7 +7394,7 @@ impl CursorTrait for BTreeCursor {
 
                     // Step 2: Replace the cell in the parent (interior) page.
                     {
-                        let parent_contents = page.get_contents();
+                        let parent_contents = page.get_contents_mut();
                         let parent_page_id = page.get().id();
                         let left_child_page = u32::from_be_bytes(
                             cell_payload[..4].try_into().expect("invalid cell payload"),
@@ -7414,7 +7413,7 @@ impl CursorTrait for BTreeCursor {
 
                     // Step 3: Delete the predecessor cell from the leaf page.
                     {
-                        let leaf_contents = leaf_page.get_contents();
+                        let leaf_contents = leaf_page.get_contents_mut();
                         drop_cell(leaf_contents, leaf_cell_idx, usable_space)?;
                     }
 
@@ -8612,7 +8611,7 @@ pub fn integrity_check(
                         "integrity_check: freelist trunk page {} has invalid next pointer {}. header_bytes={:02x?}",
                         page.get().id(),
                         next_freelist_trunk_page,
-                        &contents.as_ptr()[0..16]
+                        &contents.as_slice()[0..16]
                     );
                     push_integrity_error(
                         errors,
@@ -8637,7 +8636,7 @@ pub fn integrity_check(
                 )?;
             }
             let page_pointers = contents.read_u32_no_offset(FREELIST_TRUNK_OFFSET_LEAF_COUNT);
-            let page_size = contents.as_ptr().len();
+            let page_size = contents.as_slice().len();
             let max_pointers =
                 page_size.saturating_sub(FREELIST_TRUNK_HEADER_SIZE) / FREELIST_LEAF_PTR_SIZE;
             if unlikely(page_pointers as usize > max_pointers) {
@@ -8646,7 +8645,7 @@ pub fn integrity_check(
                     page.get().id(),
                     page_pointers,
                     max_pointers,
-                    &contents.as_ptr()[0..16]
+                    &contents.as_slice()[0..16]
                 );
                 push_integrity_error(
                     errors,
@@ -8666,7 +8665,7 @@ pub fn integrity_check(
                         "integrity_check: freelist trunk page {} has invalid leaf offset {}. header_bytes={:02x?}",
                         page.get().id(),
                         offset,
-                        &contents.as_ptr()[0..16]
+                        &contents.as_slice()[0..16]
                     );
                     push_integrity_error(
                         errors,
@@ -8684,7 +8683,7 @@ pub fn integrity_check(
                         "integrity_check: freelist trunk page {} has invalid leaf pointer {}. header_bytes={:02x?}",
                         page.get().id(),
                         page_pointer,
-                        &contents.as_ptr()[0..16]
+                        &contents.as_slice()[0..16]
                     );
                     push_integrity_error(
                         errors,
@@ -9326,7 +9325,7 @@ impl PageStack {
         }
     }
 
-    fn get_page_contents_at_level(&self, level: usize) -> Option<&mut PageContent> {
+    fn get_page_contents_at_level(&self, level: usize) -> Option<&PageContent> {
         self.get_page_at_level(level)
             .map(|page| page.get_contents())
     }
@@ -9426,7 +9425,7 @@ impl CellArray {
 /// Used to check if a cell can be inserted into a freeblock to reduce fragmentation.
 /// Returns the absolute byte offset of the freeblock if found.
 fn find_free_slot(
-    page_ref: &PageContent,
+    page_ref: &mut PageContent,
     usable_space: usize,
     amount: usize,
 ) -> Result<Option<usize>> {
@@ -9524,7 +9523,7 @@ fn find_free_slot(
 
 pub fn btree_init_page(page: &PageRef, page_type: PageType, offset: usize, usable_space: usize) {
     // setup btree page
-    let contents = page.get_contents();
+    let contents = page.get_contents_mut();
     turso_assert!(
         contents.overflow_cells.is_empty(),
         "btree_init_page: page still has overflow cells from an earlier insert or balance",
@@ -9544,7 +9543,7 @@ pub fn btree_init_page(page: &PageRef, page_type: PageType, offset: usize, usabl
         "offset doesn't match computed offset for page"
     );
     // A page made empty, as a cleared root is, keeps no byte of the cells it held.
-    contents.as_ptr()[offset..usable_space].fill(0);
+    contents.as_mut_slice()[offset..usable_space].fill(0);
     let id = page_type as u8;
     contents.write_page_type(id);
     contents.write_first_freeblock(0);
@@ -9560,7 +9559,7 @@ pub fn btree_init_page(page: &PageRef, page_type: PageType, offset: usize, usabl
         // we might get already used page from the pool. generally this is not a problem because
         // b tree access is very controlled. However, for encrypted pages (and also checksums) we want
         // to ensure that there are no reserved bytes that contain old data.
-        let buf = contents.as_ptr();
+        let buf = contents.as_mut_slice();
         let buffer_len = buf.len();
         turso_assert!(
             usable_space <= buffer_len,
@@ -9623,7 +9622,7 @@ fn edit_page(
     }
     // The pointers of the cells removed are past the array now.
     let pointers = page.cell_pointer_array_offset();
-    page.as_ptr()
+    page.as_mut_slice()
         [pointers + count_cells * CELL_PTR_SIZE_BYTES..pointers + old_count * CELL_PTR_SIZE_BYTES]
         .fill(0);
     // TODO: make page_free_array defragment, for now I'm lazy so this will work for now.
@@ -9689,8 +9688,8 @@ fn edit_page(
 /// It shifts the pointers starting from `number_to_shift` to the beginning of the array,
 /// effectively removing the first `number_to_shift` pointers.
 fn shift_cells_left(page: &mut PageContent, count_cells: usize, number_to_shift: usize) {
-    let buf = page.as_ptr();
     let (start, _) = page.cell_pointer_array_offset_and_size();
+    let buf = page.as_mut_slice();
     buf.copy_within(
         start + (number_to_shift * 2)..start + (count_cells * 2),
         start,
@@ -9705,7 +9704,8 @@ fn page_free_array(
     usable_space: usize,
 ) -> Result<usize> {
     tracing::debug!("page_free_array {}..{}", first, first + count);
-    let buf = &mut page.as_ptr()[page.offset()..usable_space];
+    let offset = page.offset();
+    let buf = &mut page.as_mut_slice()[offset..usable_space];
     let buf_range = buf.as_ptr_range();
     let mut number_of_cells_removed = 0;
     let mut number_of_cells_buffered = 0;
@@ -9889,7 +9889,6 @@ fn page_insert_array(
         { "total_ptr_space": total_ptr_space, "total_payload_size": total_payload_size, "unallocated_start": unallocated_start, "cell_content_area": cell_content_area, "unallocated_region_size": cell_content_area - unallocated_start }
     );
 
-    let buf = page.as_ptr();
     let (cell_pointer_array_start, _) = page.cell_pointer_array_offset_and_size();
 
     // Shift existing cell pointers to make room for new ones
@@ -9900,7 +9899,7 @@ fn page_insert_array(
         let shift_src_start = cell_pointer_array_start + (start_insert * CELL_PTR_SIZE_BYTES);
         let shift_dst_start = shift_src_start + total_ptr_space;
         let shift_size = cells_to_shift * CELL_PTR_SIZE_BYTES;
-        buf.copy_within(
+        page.as_mut_slice().copy_within(
             shift_src_start..shift_src_start + shift_size,
             shift_dst_start,
         );
@@ -9920,7 +9919,8 @@ fn page_insert_array(
         })?;
 
         // Copy cell payload
-        buf[cell_content_area..cell_content_area + payload.len()].copy_from_slice(payload);
+        page.as_mut_slice()[cell_content_area..cell_content_area + payload.len()]
+            .copy_from_slice(payload);
 
         // Write cell pointer at position (start_insert + i)
         let ptr_offset = cell_pointer_array_start + ((start_insert + i) * CELL_PTR_SIZE_BYTES);
@@ -9967,7 +9967,7 @@ fn free_cell_range(
         if unlikely(offset < cur_content_area) {
             return_corrupt!("free_cell_range: free block before content area: offset={offset} cell_content_area={cur_content_area}");
         }
-        page.as_ptr()[offset..end].fill(0);
+        page.as_mut_slice()[offset..end].fill(0);
         if offset == cur_content_area {
             // if the freeblock list is empty and the freed range is exactly at the beginning of the content area,
             // we are not creating a freeblock; instead we are just extending the unallocated region.
@@ -10067,7 +10067,7 @@ fn free_cell_range(
     }
     // The freed bytes, the fragments merged with them and the headers of the freeblocks they
     // join hold nothing once freed: no byte of a deleted cell stays in its page.
-    page.as_ptr()[offset..end].fill(0);
+    page.as_mut_slice()[offset..end].fill(0);
 
     // As above, if the freed range is exactly at the beginning of the content area, we are not creating a freeblock;
     // instead we are just extending the unallocated region.
@@ -10126,7 +10126,7 @@ fn free_cell_range(
 /// in the cell-pointer array than it is to reconstruct the entire page.
 /// Note that this function will leave max_frag_bytes as is, it will not try to reduce it.
 fn defragment_page_fast(
-    page: &PageContent,
+    page: &mut PageContent,
     usable_space: usize,
     freeblock_1st: usize,
     freeblock_2nd: usize,
@@ -10173,7 +10173,7 @@ fn defragment_page_fast(
                 "defragment_page_fast: second freeblock extends beyond usable space: freeblock_2nd={freeblock_2nd} freeblock_2nd_size={freeblock_2nd_size} usable_space={usable_space}"
             );
         }
-        let buf = page.as_ptr();
+        let buf = page.as_mut_slice();
         // Effectively moves everything in between the two freeblocks rightwards by the length of the 2nd freeblock,
         // so that the first freeblock size becomes `freeblocks_total_size` (merging the two freeblocks)
         // and the second freeblock gets overwritten by non-free cell data.
@@ -10206,7 +10206,7 @@ fn defragment_page_fast(
     }
 
     let copy_amount = freeblock_1st - cell_content_area; // cells to the left of the first freeblock
-    let buf = page.as_ptr();
+    let buf = page.as_mut_slice();
     buf.copy_within(
         cell_content_area..cell_content_area + copy_amount,
         new_cell_content_area,
@@ -10246,7 +10246,7 @@ fn defragment_page_fast(
     page.write_first_freeblock(0);
     // The bytes the cells moved off are no cell's: no copy of a cell stays behind it.
     let unallocated_start = page.unallocated_region_start();
-    page.as_ptr()[unallocated_start..new_cell_content_area].fill(0);
+    page.as_mut_slice()[unallocated_start..new_cell_content_area].fill(0);
 
     debug_validate_cells!(page, usable_space);
 
@@ -10254,7 +10254,7 @@ fn defragment_page_fast(
 }
 
 /// Defragment a page, and never use the fast-path algorithm.
-fn defragment_page_full(page: &PageContent, usable_space: usize) -> Result<()> {
+fn defragment_page_full(page: &mut PageContent, usable_space: usize) -> Result<()> {
     defragment_page(page, usable_space, -1)
 }
 
@@ -10277,7 +10277,11 @@ fn defragment_page_for_insert(
 }
 
 /// Defragment a page. This means packing all the cells to the end of the page.
-fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isize) -> Result<()> {
+fn defragment_page(
+    page: &mut PageContent,
+    usable_space: usize,
+    max_frag_bytes: isize,
+) -> Result<()> {
     debug_validate_cells!(page, usable_space);
     tracing::debug!("defragment_page (optimized in-place)");
 
@@ -10325,9 +10329,11 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
     // This is generic over the slice type to work with both stack and heap storage.
     // Cells must already be sorted by old physical offset in descending order.
     #[inline]
-    fn process_cells(page: &PageContent, usable_space: usize, cells: &[CellInfo]) -> Result<()> {
-        // Get direct mutable access to the page buffer.
-        let buffer = page.as_ptr();
+    fn process_cells(
+        page: &mut PageContent,
+        usable_space: usize,
+        cells: &[CellInfo],
+    ) -> Result<()> {
         let cell_pointer_area_offset = page.cell_pointer_array_offset();
         let first_cell_content_byte = page.unallocated_region_start();
 
@@ -10349,7 +10355,7 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
             // way to perform a `memmove` operation on a slice.
             if new_offset != old_offset {
                 let src_range = old_offset..(old_offset + cell.size as usize);
-                buffer.copy_within(src_range, new_offset);
+                page.as_mut_slice().copy_within(src_range, new_offset);
             }
 
             // Update the pointer in the cell pointer array to the new offset.
@@ -10366,7 +10372,7 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
         page.write_first_freeblock(0);
         page.write_fragmented_bytes_count(0);
         // The bytes the cells moved off are no cell's: no copy of a cell stays behind it.
-        buffer[first_cell_content_byte..cbrk].fill(0);
+        page.as_mut_slice()[first_cell_content_byte..cbrk].fill(0);
         Ok(())
     }
 
@@ -10454,7 +10460,7 @@ fn debug_validate_cells_core(page: &PageContent, usable_space: usize) {
             "cell overlaps cell pointer array",
             { "idx": i }
         );
-        let _buf = &page.as_ptr()[offset..offset + size];
+        let _buf = &page.as_slice()[offset..offset + size];
         // E.g. the following table btree cell may just have two bytes:
         // Payload size 0 (stored as SerialTypeKind::ConstInt0)
         // Rowid 1 (stored as SerialTypeKind::ConstInt1)
@@ -10464,7 +10470,7 @@ fn debug_validate_cells_core(page: &PageContent, usable_space: usize) {
             { "idx": i, "offset": offset, "buf": _buf }
         );
         if page.is_leaf() {
-            turso_assert!(page.as_ptr()[offset] != 0);
+            turso_assert!(page.as_slice()[offset] != 0);
         }
         turso_assert_less_than_or_equal!(
             offset + size,
@@ -10539,18 +10545,18 @@ fn _insert_into_cell(
         payload.len()
     );
     turso_assert_less_than_or_equal!(new_cell_data_pointer as usize + payload.len(), usable_space);
-    let buf = page.as_ptr();
-
-    // copy data
-    buf[new_cell_data_pointer as usize..new_cell_data_pointer as usize + payload.len()]
-        .copy_from_slice(payload);
     //  memmove(pIns+2, pIns, 2*(pPage->nCell - i));
     let (cell_pointer_array_start, _) = page.cell_pointer_array_offset_and_size();
     let cell_pointer_cur_idx = cell_pointer_array_start + (CELL_PTR_SIZE_BYTES * cell_idx);
-
-    // move existing pointers forward by CELL_PTR_SIZE_BYTES...
     let n_cells_forward = page.cell_count() - cell_idx;
     let n_bytes_forward = CELL_PTR_SIZE_BYTES * n_cells_forward;
+
+    let buf = page.as_mut_slice();
+    // copy data
+    buf[new_cell_data_pointer as usize..new_cell_data_pointer as usize + payload.len()]
+        .copy_from_slice(payload);
+
+    // move existing pointers forward by CELL_PTR_SIZE_BYTES...
     if n_bytes_forward > 0 {
         buf.copy_within(
             cell_pointer_cur_idx..cell_pointer_cur_idx + n_bytes_forward,
@@ -10671,7 +10677,7 @@ fn compute_free_space(page: &PageContent, usable_space: usize) -> Result<usize> 
 /// Allocate space for a cell on a page.
 #[inline]
 fn allocate_cell_space(
-    page_ref: &PageContent,
+    page_ref: &mut PageContent,
     mut amount: usize,
     usable_space: usize,
     free_space: usize,
@@ -10859,8 +10865,8 @@ fn fill_cell_payload(
                                 "current overflow page is not loaded"
                             );
                             turso_assert!(*dst_data_offset == overflow_page_pointer_size, "data must be copied to overflow page pointer offset on overflow pages", { "dst_data_offset": dst_data_offset, "overflow_page_pointer_size": overflow_page_pointer_size });
-                            let contents = cur_page.get_contents();
-                            let page_buf = contents.as_ptr();
+                            let contents = cur_page.get_contents_mut();
+                            let page_buf = contents.as_mut_slice();
                             let payload_end = *dst_data_offset + amount_to_copy;
                             page_buf[*dst_data_offset..payload_end]
                                 .copy_from_slice(record_offset_slice_to_copy);
@@ -10899,7 +10905,8 @@ fn fill_cell_payload(
                         let new_overflow_page_id = new_overflow_page.get().id() as u32;
                         // The pointer to the next overflow page is zero until the next
                         // page is allocated, and stays zero on the last page.
-                        new_overflow_page.get_contents().as_ptr()[..overflow_page_pointer_size]
+                        new_overflow_page.get_contents_mut().as_mut_slice()
+                            [..overflow_page_pointer_size]
                             .fill(0);
 
                         if let Some(prev_page) = current_overflow_page {
@@ -10908,8 +10915,8 @@ fn fill_cell_payload(
                                 prev_page.is_loaded(),
                                 "previous overflow page is not loaded"
                             );
-                            let contents = prev_page.get_contents();
-                            let buf = &mut contents.as_ptr()[..overflow_page_pointer_size];
+                            let contents = prev_page.get_contents_mut();
+                            let buf = &mut contents.as_mut_slice()[..overflow_page_pointer_size];
                             buf.copy_from_slice(&new_overflow_page_id.to_be_bytes());
                         } else {
                             // Update the cell payload's "next overflow page" pointer to point to the new overflow page.
@@ -11022,13 +11029,13 @@ fn drop_cell(page: &mut PageContent, cell_idx: usize, usable_space: usize) -> Re
         page.cell_pointer_array_offset() + (page.cell_count() - 1) * CELL_PTR_SIZE_BYTES;
     if page.cell_count() > 1 {
         shift_pointers_left(page, cell_idx);
-        page.as_ptr()[last_pointer..last_pointer + CELL_PTR_SIZE_BYTES].fill(0);
+        page.as_mut_slice()[last_pointer..last_pointer + CELL_PTR_SIZE_BYTES].fill(0);
     } else {
         page.write_cell_content_area(usable_space);
         page.write_first_freeblock(0);
         page.write_fragmented_bytes_count(0);
         // An empty page holds nothing past its header, no freeblock's header either.
-        page.as_ptr()[last_pointer..usable_space].fill(0);
+        page.as_mut_slice()[last_pointer..usable_space].fill(0);
     }
     page.write_cell_count(page.cell_count() as u16 - 1);
 
@@ -11050,11 +11057,11 @@ fn drop_cell(page: &mut PageContent, cell_idx: usize, usable_space: usize) -> Re
 #[inline]
 fn shift_pointers_left(page: &mut PageContent, cell_idx: usize) {
     turso_assert_greater_than!(page.cell_count(), 0);
-    let buf = page.as_ptr();
     let (start, _) = page.cell_pointer_array_offset_and_size();
     let start = start + (cell_idx * 2) + 2;
     let right_cells = page.cell_count() - cell_idx - 1;
     let amount_to_shift = right_cells * 2;
+    let buf = page.as_mut_slice();
     buf.copy_within(start..start + amount_to_shift, start - 2);
 }
 
@@ -11114,7 +11121,7 @@ mod tests {
         let page = Arc::new(Page::new(id as i64));
 
         {
-            let inner = page.get();
+            let inner = page.get_mut();
             inner.set_buffer(Arc::new(Buffer::new_temporary(4096)));
         }
         page.set_loaded();
@@ -11276,7 +11283,7 @@ mod tests {
     fn ensure_cell(page: &mut PageContent, cell_idx: usize, payload: &[u8]) {
         let cell = page.cell_get_raw_region(cell_idx, 4096).unwrap();
         tracing::trace!("cell idx={} start={} len={}", cell_idx, cell.0, cell.1);
-        let buf = &page.as_ptr()[cell.0..cell.0 + cell.1];
+        let buf = &page.as_slice()[cell.0..cell.0 + cell.1];
         assert_eq!(buf.len(), payload.len());
         assert_eq!(buf, payload);
     }
@@ -11306,7 +11313,7 @@ mod tests {
             pager,
         )
         .unwrap();
-        insert_into_cell(page.get_contents(), &payload, pos, 4096).unwrap();
+        insert_into_cell(page.get_contents_mut(), &payload, pos, 4096).unwrap();
         payload
     }
 
@@ -11350,7 +11357,7 @@ mod tests {
         let regs = &[Register::Value(Value::from_i64(1))];
         let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
         let payload = add_record(1, 0, page.clone(), record, &pager);
-        let page_contents = page.get_contents();
+        let page_contents = page.get_contents_mut();
         assert_eq!(page_contents.cell_count(), 1);
         let free = compute_free_space(page_contents, 4096).unwrap();
         assert_eq!(free, 4096 - payload.len() - 2 - header_size);
@@ -11368,7 +11375,7 @@ mod tests {
     #[should_panic(expected = "page still has overflow cells")]
     fn btree_init_page_rejects_page_with_overflow_cells() {
         let page = get_page(2);
-        let page_contents = page.get_contents();
+        let page_contents = page.get_contents_mut();
         let payload = [1u8; 3000];
         insert_into_cell(page_contents, &payload, 0, 4096).unwrap();
         insert_into_cell(page_contents, &payload, 1, 4096).unwrap();
@@ -11383,7 +11390,7 @@ mod tests {
 
         let page = get_page(2);
 
-        let page_contents = page.get_contents();
+        let page_contents = page.get_contents_mut();
         let header_size = 8;
 
         let mut total_size = 0;
@@ -12567,7 +12574,7 @@ mod tests {
 
         let page = get_page(2);
 
-        let page_contents = page.get_contents();
+        let page_contents = page.get_contents_mut();
         let header_size = 8;
 
         let mut total_size = 0;
@@ -12615,7 +12622,7 @@ mod tests {
 
         for _ in 0..1000 {
             let page = get_page(2);
-            let page_contents = page.get_contents();
+            let page_contents = page.get_contents_mut();
             let mut rowid = 0;
             loop {
                 let blob_len = rng.random_range(1..300);
@@ -13006,7 +13013,7 @@ mod tests {
             }
 
             {
-                let contents = page.get_contents();
+                let contents = page.get_contents_mut();
 
                 let next_page = if current_page < 4 {
                     current_page + 1
@@ -13015,7 +13022,7 @@ mod tests {
                 };
                 contents.write_u32_no_offset(0, next_page as u32); // Write pointer to next overflow page
 
-                let buf = contents.as_ptr();
+                let buf = contents.as_mut_slice();
                 buf[4..].fill(b'A');
             }
 
@@ -13093,9 +13100,9 @@ mod tests {
             pager.io.step()?;
         }
 
-        let overflow_contents = overflow_page.get_contents();
+        let overflow_contents = overflow_page.get_contents_mut();
         overflow_contents.write_u32_no_offset(0, 0);
-        overflow_contents.as_ptr()[4..].fill(b'Z');
+        overflow_contents.as_mut_slice()[4..].fill(b'Z');
 
         let local_payload: &'static [u8] = Box::leak(vec![b'Y'; 32].into_boxed_slice());
         let payload_size = local_payload.len() as u64 + ((cursor.usable_space() - 4) as u64 * 2);
@@ -13130,7 +13137,7 @@ mod tests {
             while page.is_locked() {
                 pager.io.step().unwrap();
             }
-            let buf = page.get_contents().as_ptr();
+            let buf = page.get_contents_mut().as_mut_slice();
             buf[0..4].copy_from_slice(&next.to_be_bytes());
             buf[4..usable].fill(fill);
         };
@@ -13168,7 +13175,7 @@ mod tests {
         while root.is_locked() {
             pager.io.step().unwrap();
         }
-        root.get_contents().write_cell_count(n);
+        root.get_contents_mut().write_cell_count(n);
 
         let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 5);
 
@@ -13194,7 +13201,7 @@ mod tests {
         }
 
         // Forge an oversized cell count, as a corrupt file would.
-        let contents = root.get_contents();
+        let contents = root.get_contents_mut();
         contents.write_cell_count(0xFFFF);
 
         // In range per the forged count, but its array entry lies off the page.
@@ -13282,7 +13289,7 @@ mod tests {
 
         // Configure the root page to point to the two leaf pages
         {
-            let contents = root_page.get_contents();
+            let contents = root_page.get_contents_mut();
 
             // Set rightmost pointer to page4
             contents.write_rightmost_ptr(page4.get().id() as u32);
@@ -13304,7 +13311,7 @@ mod tests {
 
         // Add a simple record to each leaf page
         for page in [&page3, &page4] {
-            let contents = page.get_contents();
+            let contents = page.get_contents_mut();
 
             // Simple record with just a rowid and payload
             let record_bytes = vec![
@@ -13661,7 +13668,7 @@ mod tests {
 
         let page = get_page(2);
 
-        let page_contents = page.get_contents();
+        let page_contents = page.get_contents_mut();
         let header_size = 8;
 
         let mut total_size = 0;
@@ -13704,7 +13711,7 @@ mod tests {
         let usable_space = 4096;
         for (max_frag_bytes, dropped) in [(-1, vec![1, 3, 5, 7]), (60, vec![5])] {
             let page = get_page(2);
-            let contents = page.get_contents();
+            let contents = page.get_contents_mut();
             let mut cells = Vec::new();
             for i in 0..10 {
                 let blob = Value::from_slice(&vec![0xa0 + i as u8; 100 + 10 * i]).unwrap();
@@ -13721,7 +13728,9 @@ mod tests {
             }
             let gap = contents.unallocated_region_start()..contents.cell_content_area() as usize;
             assert!(
-                contents.as_ptr()[gap.clone()].iter().all(|byte| *byte == 0),
+                contents.as_slice()[gap.clone()]
+                    .iter()
+                    .all(|byte| *byte == 0),
                 "max_frag_bytes={max_frag_bytes}: bytes left in {gap:?}"
             );
         }
@@ -13733,7 +13742,7 @@ mod tests {
 
         let page = get_page(2);
 
-        let page_contents = page.get_contents();
+        let page_contents = page.get_contents_mut();
         let header_size = 8;
 
         let mut total_size = 0;
@@ -13779,7 +13788,7 @@ mod tests {
 
         let page = get_page(2);
 
-        let page_contents = page.get_contents();
+        let page_contents = page.get_contents_mut();
         let header_size = 8;
 
         let mut total_size = 0;
@@ -13862,7 +13871,7 @@ mod tests {
 
         let page = get_page(2);
 
-        let page_contents = page.get_contents();
+        let page_contents = page.get_contents_mut();
         let header_size = 8;
 
         let mut total_size = 0;
@@ -13954,7 +13963,7 @@ mod tests {
     pub fn test_tiny_cell_insert_must_not_overlap_cell_pointer_array() {
         let page = get_page(2);
         btree_init_page(&page, PageType::IndexLeaf, 0, 4096);
-        let contents = page.get_contents();
+        let contents = page.get_contents_mut();
         let usable_space = 4096;
 
         // Fill the page so exactly 5 free bytes remain: the empty index leaf
@@ -13995,7 +14004,7 @@ mod tests {
         for page_type in [PageType::TableLeaf, PageType::IndexLeaf] {
             let page = get_page(2);
             btree_init_page(&page, page_type, 0, 4096);
-            let contents = page.get_contents();
+            let contents = page.get_contents_mut();
             let usable_space = 4096;
 
             // 681 six-byte slots (a four-byte cell and its pointer) fill 4086 of the 4088 free
@@ -14037,7 +14046,7 @@ mod tests {
 
         let page = get_page(2);
 
-        let page_contents = page.get_contents();
+        let page_contents = page.get_contents_mut();
         let usable_space = 4096;
 
         let regs = &[Register::Value(Value::from_i64(0))];
@@ -14048,7 +14057,7 @@ mod tests {
         defragment_page(page_contents, usable_space, 4).unwrap();
         assert_eq!(page_contents.cell_count(), 1);
         let (start, len) = page_contents.cell_get_raw_region(0, usable_space).unwrap();
-        let buf = page_contents.as_ptr();
+        let buf = page_contents.as_slice();
         assert_eq!(&payload, &buf[start..start + len]);
     }
 
@@ -14058,7 +14067,7 @@ mod tests {
 
         let page = get_page(2);
 
-        let page_contents = page.get_contents();
+        let page_contents = page.get_contents_mut();
         let usable_space = 4096;
 
         let regs = &[
@@ -14078,7 +14087,7 @@ mod tests {
         assert_eq!(page_contents.cell_count(), 1);
 
         let (start, len) = page_contents.cell_get_raw_region(0, usable_space).unwrap();
-        let buf = page_contents.as_ptr();
+        let buf = page_contents.as_slice();
         assert_eq!(&payload, &buf[start..start + len]);
     }
 
@@ -14088,7 +14097,7 @@ mod tests {
 
         let page = get_page(2);
 
-        let page_contents = page.get_contents();
+        let page_contents = page.get_contents_mut();
         let usable_space = 4096;
 
         let regs = &[
@@ -14109,7 +14118,7 @@ mod tests {
             assert_eq!(page_contents.cell_count(), 1);
 
             let (start, len) = page_contents.cell_get_raw_region(0, usable_space).unwrap();
-            let buf = page_contents.as_ptr();
+            let buf = page_contents.as_slice();
             assert_eq!(&payload, &buf[start..start + len]);
         }
     }
@@ -14120,7 +14129,7 @@ mod tests {
 
         let page = get_page(2);
 
-        let page_contents = page.get_contents();
+        let page_contents = page.get_contents_mut();
         let usable_space = 4096;
 
         let regs = &[Register::Value(Value::from_i64(0))];
@@ -14145,7 +14154,7 @@ mod tests {
 
         let page = get_page(2);
 
-        let page_contents = page.get_contents();
+        let page_contents = page.get_contents_mut();
         let usable_space = 4096;
 
         let regs = &[Register::Value(Value::from_i64(0))];
@@ -14188,25 +14197,25 @@ mod tests {
             defragment_page(page, usable_space, 4).unwrap();
         };
 
-        defragment(page.get_contents());
-        defragment(page.get_contents());
+        defragment(page.get_contents_mut());
+        defragment(page.get_contents_mut());
         insert(0, page.clone());
-        drop(0, page.get_contents());
+        drop(0, page.get_contents_mut());
         insert(0, page.clone());
-        drop(0, page.get_contents());
+        drop(0, page.get_contents_mut());
         insert(0, page.clone());
-        defragment(page.get_contents());
-        defragment(page.get_contents());
-        drop(0, page.get_contents());
-        defragment(page.get_contents());
+        defragment(page.get_contents_mut());
+        defragment(page.get_contents_mut());
+        drop(0, page.get_contents_mut());
+        defragment(page.get_contents_mut());
         insert(0, page.clone());
-        drop(0, page.get_contents());
+        drop(0, page.get_contents_mut());
         insert(0, page.clone());
         insert(1, page.clone());
         insert(1, page.clone());
         insert(0, page.clone());
-        drop(3, page.get_contents());
-        drop(2, page.get_contents());
+        drop(3, page.get_contents_mut());
+        drop(2, page.get_contents_mut());
         compute_free_space(page.get_contents(), usable_space).unwrap();
     }
 
@@ -14249,12 +14258,12 @@ mod tests {
         .unwrap();
 
         insert(0, page.clone());
-        defragment(page.get_contents());
+        defragment(page.get_contents_mut());
         insert(0, page.clone());
-        defragment(page.get_contents());
+        defragment(page.get_contents_mut());
         insert(0, page.clone());
-        drop(2, page.get_contents());
-        drop(0, page.get_contents());
+        drop(2, page.get_contents_mut());
+        drop(0, page.get_contents_mut());
         let free = compute_free_space(page.get_contents(), usable_space).unwrap();
         let total_size = payload.len() + 2;
         assert_eq!(
@@ -14332,7 +14341,7 @@ mod tests {
             &pager,
         )
         .unwrap();
-        insert_into_cell(page.get_contents(), &payload, 0, 4096).unwrap();
+        insert_into_cell(page.get_contents_mut(), &payload, 0, 4096).unwrap();
         let free = compute_free_space(page.get_contents(), usable_space).unwrap();
         let total_size = payload.len() + 2;
         assert_eq!(
@@ -14740,7 +14749,7 @@ mod tests {
         let mut overflow_pages = 0;
         while next_page != 0 {
             let (page, _c) = cursor.read_page_blocking(next_page as i64).unwrap();
-            let bytes = page.get_contents().as_ptr();
+            let bytes = page.get_contents().as_slice();
             assert!(
                 !bytes.contains(&0xAB),
                 "overflow page {next_page} holds bytes of an earlier page"
@@ -14784,12 +14793,12 @@ mod tests {
             }
 
             // Create cell array with references to cells inserted
-            let contents = page.get_contents();
+            let contents = page.get_contents_mut();
             for cell_idx in 0..contents.cell_count() {
-                let buf = contents.as_ptr();
                 let (start, len) = contents
                     .cell_get_raw_region(cell_idx, pager.usable_space())
                     .unwrap();
+                let buf = contents.as_mut_slice();
                 cell_array
                     .cell_payloads
                     .push(to_static_buf(&mut buf[start..start + len]));
@@ -14821,7 +14830,7 @@ mod tests {
             // check cells are correct
             let mut cell_idx_cloned = if prefix { size } else { 0 };
             for cell_idx in 0..contents.cell_count() {
-                let buf = contents.as_ptr();
+                let buf = contents.as_slice();
                 let (start, len) = contents
                     .cell_get_raw_region(cell_idx, pager.usable_space())
                     .unwrap();
@@ -14840,7 +14849,7 @@ mod tests {
         ))];
         let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
         let mut fill_cell_payload_state = FillCellPayloadState::Start;
-        let contents = page.get_contents();
+        let contents = page.get_contents_mut();
         run_until_done(
             || {
                 fill_cell_payload(
@@ -15716,7 +15725,7 @@ mod tests {
                 );
                 for (i, expected) in expected_cells.iter().enumerate() {
                     let (start, len) = page.cell_get_raw_region(i, usable_space).unwrap();
-                    let actual = &page.as_ptr()[start..start + len];
+                    let actual = &page.as_slice()[start..start + len];
                     assert_eq!(
                         actual,
                         expected.as_slice(),
@@ -15771,7 +15780,7 @@ mod tests {
         ) -> FillOutcome {
             let mut expected = Vec::new();
             let mut had_middle_insert = false;
-            let contents = page.get_contents();
+            let contents = page.get_contents_mut();
 
             for (i, size) in cell_sizes.iter().copied().enumerate() {
                 let cell = make_table_leaf_cell(i as u64, size);
@@ -15847,7 +15856,7 @@ mod tests {
                     return TestResult::discard();
                 }
 
-                let contents = page.get_contents();
+                let contents = page.get_contents_mut();
                 let mut drops_executed = 0usize;
                 for op in drop_ops.iter().take(200) {
                     // Stop once the model is empty; there is nothing left to drop.
@@ -15892,7 +15901,7 @@ mod tests {
                     return TestResult::discard();
                 }
 
-                let contents = page.get_contents();
+                let contents = page.get_contents_mut();
                 let mut drops_executed = 0usize;
                 // Phase 1: create holes and freeblocks by dropping cells in random positions.
                 for op in drop_ops.iter().take(16) {
@@ -15962,7 +15971,7 @@ mod tests {
                     return TestResult::discard();
                 }
 
-                let contents = page.get_contents();
+                let contents = page.get_contents_mut();
                 let mut drops_executed = 0usize;
                 for op in drop_ops.iter().take(40) {
                     if outcome.expected.len() <= 1 {
@@ -15987,11 +15996,11 @@ mod tests {
                 assert_eq!(contents.num_frag_free_bytes(), 0, "fragments remain after defrag");
 
                 // Second defrag should be a no-op on bytes (idempotence).
-                let snapshot_after_first = contents.as_ptr().to_vec();
+                let snapshot_after_first = contents.as_slice().to_vec();
                 defragment_page(contents, PAGE_SIZE, -1).unwrap();
                 strict_validate_page(contents, PAGE_SIZE, Some(&outcome.expected));
                 assert_eq!(
-                    contents.as_ptr().to_vec(),
+                    contents.as_slice().to_vec(),
                     snapshot_after_first,
                     "defragmentation is not idempotent"
                 );
@@ -16020,7 +16029,7 @@ mod tests {
 
                 // Clone logical state to second page so both start identical.
                 let page_full = get_page(3);
-                let full_contents = page_full.get_contents();
+                let full_contents = page_full.get_contents_mut();
                 for (i, cell) in outcome.expected.iter().enumerate() {
                     insert_into_cell(full_contents, cell, i, PAGE_SIZE).unwrap();
                 }
@@ -16028,7 +16037,7 @@ mod tests {
 
                 // Create a single hole => one freeblock, making fast-path eligibility likely.
                 let idx = drop_op as usize % outcome.expected.len();
-                let fast_contents = page_fast.get_contents();
+                let fast_contents = page_fast.get_contents_mut();
                 outcome.expected.remove(idx);
                 drop_cell(fast_contents, idx, PAGE_SIZE).unwrap();
                 drop_cell(full_contents, idx, PAGE_SIZE).unwrap();
@@ -16058,8 +16067,8 @@ mod tests {
                     let (s2, l2) = full_contents.cell_get_raw_region(i, PAGE_SIZE).unwrap();
                     assert_eq!(l1, l2, "cell {i} length mismatch after defragmentation");
                     assert_eq!(
-                        &fast_contents.as_ptr()[s1..s1 + l1],
-                        &full_contents.as_ptr()[s2..s2 + l2],
+                        &fast_contents.as_slice()[s1..s1 + l1],
+                        &full_contents.as_slice()[s2..s2 + l2],
                         "cell {i} bytes mismatch between fast and full defrag"
                     );
                 }
@@ -16081,7 +16090,7 @@ mod tests {
                     return TestResult::discard();
                 }
 
-                let contents = page.get_contents();
+                let contents = page.get_contents_mut();
                 while !outcome.expected.is_empty() {
                     // Repeatedly drop from the logical front so model and page stay aligned.
                     outcome.expected.remove(0);
@@ -16151,7 +16160,7 @@ mod tests {
             // Desired invariant: malformed freeblock pointer values should return Corrupt errors.
             fn prop_compute_free_space_returns_err_when_first_freeblock_is_invalid(seed: u16) -> bool {
                 let page = get_page(2);
-                let contents = page.get_contents();
+                let contents = page.get_contents_mut();
                 let bad_ptr = ((seed as usize % (PAGE_SIZE - 1)) + 1) as u16; // 1..=4095, always < initial cell_content_area (4096)
                 contents.write_first_freeblock(bad_ptr);
                 compute_free_space(contents, PAGE_SIZE).is_err()
@@ -16162,7 +16171,7 @@ mod tests {
             // Desired invariant: malformed freeblock chain ordering should return Corrupt errors.
             fn prop_compute_free_space_returns_err_on_malformed_freeblock_chain(seed: u16) -> bool {
                 let page = get_page(2);
-                let contents = page.get_contents();
+                let contents = page.get_contents_mut();
 
                 // Move content area left so freeblocks can exist "inside content area".
                 contents.write_cell_content_area(64);
@@ -16181,7 +16190,7 @@ mod tests {
             // Desired invariant: malformed freeblock metadata should return Corrupt errors.
             fn prop_defragment_returns_err_on_malformed_freeblock_chain(seed: u8) -> bool {
                 let page = get_page(2);
-                let contents = page.get_contents();
+                let contents = page.get_contents_mut();
 
                 // Ensure page is non-empty so defragmentation doesn't early-return.
                 let cell = make_table_leaf_cell(1, (seed as usize % 24) + 1);

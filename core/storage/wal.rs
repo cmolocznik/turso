@@ -4061,7 +4061,7 @@ impl WalFile {
 
         for (idx, page) in pages.iter().enumerate() {
             let page_id = page.get().id();
-            let plain = page.get_contents().as_ptr();
+            let plain = page.get_contents().as_slice();
             // The commit marker goes in a frame of its own, as in SQLite.
             let carries_commit = idx + 1 == pages.len() && db_size_on_commit.is_some();
             if let (Some(committed), false) = (committed, carries_commit) {
@@ -5628,7 +5628,7 @@ impl Wal for WalFile {
         for page in pages.iter() {
             tracing::debug!("append_frames_vectored: page_id={}", page.get().id());
             let page_id = page.get().id();
-            let plain = page.get_contents().as_ptr();
+            let plain = page.get_contents().as_slice();
 
             let frame_db_size = 0; // this method is not used for the commit path
             let page_number = u32::try_from(page_id).map_err(|_| LimboError::IntegerOverflow)?;
@@ -7751,7 +7751,12 @@ pub mod test {
 
     fn page_with_pattern(page_id: i64, seed: u8, buffer_pool: &Arc<BufferPool>) -> PageRef {
         let page = allocate_new_page(page_id, buffer_pool);
-        for (idx, byte) in page.get_contents().as_ptr().iter_mut().enumerate() {
+        for (idx, byte) in page
+            .get_contents_mut()
+            .as_mut_slice()
+            .iter_mut()
+            .enumerate()
+        {
             *byte = seed.wrapping_add(idx as u8).wrapping_add(page_id as u8);
         }
         page
@@ -7894,7 +7899,7 @@ pub mod test {
             .unwrap();
         let expected = pages
             .iter()
-            .map(|page| page.get_contents().as_ptr().to_vec())
+            .map(|page| page.get_contents().as_slice().to_vec())
             .collect::<Vec<_>>();
 
         let file = wal.wal_file().unwrap();
@@ -8060,7 +8065,7 @@ pub mod test {
         assert_eq!(wal.get_max_frame(), 1);
 
         let second = page_with_pattern(7, 0x20, &buffer_pool);
-        let expected = second.get_contents().as_ptr().to_vec();
+        let expected = second.get_contents().as_slice().to_vec();
         spill_test_pages(&io, &wal, page_size, vec![second]);
         assert_eq!(
             wal.get_max_frame(),
@@ -8111,7 +8116,7 @@ pub mod test {
         let untouched = test_frame_body(&io, &wal, 2);
 
         let changed = page_with_pattern(7, 0x30, &buffer_pool);
-        let changed_bytes = changed.get_contents().as_ptr().to_vec();
+        let changed_bytes = changed.get_contents().as_slice().to_vec();
         let commit_page = page_with_pattern(9, 0x90, &buffer_pool);
         commit_test_pages(&io, &wal, page_size, &[changed, commit_page]);
 
@@ -8170,7 +8175,7 @@ pub mod test {
             .collect::<Vec<_>>();
         let expected: Vec<Vec<u8>> = second_pass
             .iter()
-            .map(|page| page.get_contents().as_ptr().to_vec())
+            .map(|page| page.get_contents().as_slice().to_vec())
             .collect();
         for chunk in second_pass.chunks(100) {
             spill_test_pages(&io, &wal, page_size, chunk.to_vec());
@@ -8199,7 +8204,7 @@ pub mod test {
         let page_size = 512;
         let (io, buffer_pool, wal) = make_initialized_memory_wal(page_size);
         let spilled = page_with_pattern(9, 0x10, &buffer_pool);
-        let spilled_bytes = spilled.get_contents().as_ptr().to_vec();
+        let spilled_bytes = spilled.get_contents().as_slice().to_vec();
         spill_test_pages(&io, &wal, page_size, vec![spilled]);
         assert_eq!(wal.get_max_frame(), 1);
 
@@ -8225,7 +8230,7 @@ pub mod test {
         let page_size = 512;
         let (io, buffer_pool, wal) = make_initialized_memory_wal(page_size);
         let committed = page_with_pattern(2, 0x02, &buffer_pool);
-        let committed_bytes = committed.get_contents().as_ptr().to_vec();
+        let committed_bytes = committed.get_contents().as_slice().to_vec();
         commit_test_pages(&io, &wal, page_size, &[committed]);
         assert_eq!(wal.get_max_frame(), 1);
 
@@ -8285,7 +8290,7 @@ pub mod test {
         // the one with a database size, commits them.
         let raw_bytes = page_with_pattern(7, 0x10, &buffer_pool)
             .get_contents()
-            .as_ptr()
+            .as_slice()
             .to_vec();
         wal.write_frame_raw(
             buffer_pool.clone(),
@@ -8520,7 +8525,7 @@ pub mod test {
         let raw = |seed: u8| {
             page_with_pattern(7, seed, &buffer_pool)
                 .get_contents()
-                .as_ptr()
+                .as_slice()
                 .to_vec()
         };
         wal.write_frame_raw(
@@ -8623,7 +8628,7 @@ pub mod test {
         assert!(wal.checksum_rewrite_needed());
         let bytes = page_with_pattern(9, 0x90, &buffer_pool)
             .get_contents()
-            .as_ptr()
+            .as_slice()
             .to_vec();
         let result = wal.write_frame_raw(buffer_pool, 2, 9, 99, &bytes, FileSyncType::Fsync);
         assert!(matches!(result, Err(LimboError::TxError(_))), "{result:?}");
@@ -8870,7 +8875,7 @@ pub mod test {
         );
         // The pager restores page 7 dirty from its subjournal and the commit writes it again.
         let restored = page_with_pattern(7, 0x10, &buffer_pool);
-        let restored_bytes = restored.get_contents().as_ptr().to_vec();
+        let restored_bytes = restored.get_contents().as_slice().to_vec();
         commit_test_pages(
             &io,
             &wal,
@@ -8920,7 +8925,7 @@ pub mod test {
             );
             assert!(!page.is_locked(), "page {} lock leaked", page.get().id());
             assert_eq!(page.wal_tag_pair(), ((idx + 1) as u64, 0));
-            assert_eq!(page.get_contents().as_ptr(), expected[idx].as_slice());
+            assert_eq!(page.get_contents().as_slice(), expected[idx].as_slice());
         }
     }
 
@@ -8945,7 +8950,7 @@ pub mod test {
         io.wait_for_completion(c).unwrap();
 
         for (idx, page) in target_pages.iter().enumerate() {
-            assert_eq!(page.get_contents().as_ptr(), expected[idx].as_slice());
+            assert_eq!(page.get_contents().as_slice(), expected[idx].as_slice());
         }
     }
 
@@ -8975,7 +8980,7 @@ pub mod test {
         let (io, buffer_pool, wal) = make_initialized_memory_wal(page_size);
         set_test_page_codec(&wal, Arc::new(TestPageCodec::Xor(0xa5)));
         let source_page = page_with_pattern(32, 0x10, &buffer_pool);
-        let expected = source_page.get_contents().as_ptr().to_vec();
+        let expected = source_page.get_contents().as_slice().to_vec();
 
         let completion = wal
             .append_frames_vectored(vec![source_page], PageSize::new(page_size).unwrap())
@@ -8987,7 +8992,7 @@ pub mod test {
             .read_frames_batch(1, &[target_page.clone()], buffer_pool, None, None)
             .unwrap();
         io.wait_for_completion(completion).unwrap();
-        assert_eq!(target_page.get_contents().as_ptr(), expected.as_slice());
+        assert_eq!(target_page.get_contents().as_slice(), expected.as_slice());
     }
 
     #[test]
@@ -9275,7 +9280,7 @@ pub mod test {
             );
             assert!(!page.is_locked(), "page {} lock leaked", page.get().id());
             assert_eq!(page.wal_tag_pair(), ((idx + 2) as u64, 0));
-            assert_eq!(page.get_contents().as_ptr(), expected[idx + 1].as_slice());
+            assert_eq!(page.get_contents().as_slice(), expected[idx + 1].as_slice());
         }
     }
 
@@ -9304,7 +9309,7 @@ pub mod test {
 
         for (idx, page) in target_pages.iter().enumerate() {
             assert_eq!(
-                page.get_contents().as_ptr(),
+                page.get_contents().as_slice(),
                 expected[idx].as_slice(),
                 "frame-order read should preserve page {} contents",
                 page.get().id()

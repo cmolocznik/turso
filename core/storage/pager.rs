@@ -86,7 +86,7 @@ impl HeaderRef {
     pub fn borrow(&self) -> &DatabaseHeader {
         // TODO: Instead of erasing mutability, implement `get_mut_contents` and return a shared reference.
         let content = self.0.get_contents();
-        bytemuck::from_bytes::<DatabaseHeader>(&content.as_ptr()[0..DatabaseHeader::SIZE])
+        bytemuck::from_bytes::<DatabaseHeader>(&content.as_slice()[0..DatabaseHeader::SIZE])
     }
 }
 
@@ -101,8 +101,10 @@ impl HeaderRefMut {
     }
 
     pub(crate) fn borrow_mut(&self) -> &mut DatabaseHeader {
-        let content = self.0.get_contents();
-        bytemuck::from_bytes_mut::<DatabaseHeader>(&mut content.as_ptr()[0..DatabaseHeader::SIZE])
+        let content = self.0.get_contents_mut();
+        bytemuck::from_bytes_mut::<DatabaseHeader>(
+            &mut content.as_mut_slice()[0..DatabaseHeader::SIZE],
+        )
     }
 
     /// Get a reference to the underlying page
@@ -199,7 +201,9 @@ mod page_inner {
 
         /// Installs the page data buffer.
         pub fn set_buffer(&mut self, buffer: Arc<Buffer>) {
-            self.data_ptr = std::ptr::NonNull::new(buffer.as_mut_ptr())
+            // `as_ptr`, not `as_mut_ptr`: a shared buffer has no mutable pointer, and the bytes
+            // are only written through `as_mut_slice`, which a shared page never reaches.
+            self.data_ptr = std::ptr::NonNull::new(buffer.as_slice().as_ptr() as *mut u8)
                 .expect("a page buffer is never at address zero");
             self.data_len = buffer.len();
             self.buffer = Some(buffer);
@@ -212,20 +216,23 @@ mod page_inner {
             self.buffer.take()
         }
 
-        /// Returns the page data as a mutable slice.
+        /// The page data, read-only. Any number of threads may read a page at once (a shared
+        /// page is read by many readers).
         #[inline(always)]
-        #[allow(clippy::mut_from_ref)]
-        pub fn as_ptr(&self) -> &mut [u8] {
-            // SAFETY: `set_buffer` caches the pointer and length from the same `Buffer`
-            // and stores its `Arc` in `buffer`, which keeps the allocation alive at a
-            // stable address. `unloaded` and `take_buffer` pair a dangling pointer with
-            // length zero, which is valid for an empty slice.
-            //
-            // The returned `&mut [u8]` must be exclusive: no other `&[u8]` or `&mut [u8]`
-            // into this buffer may be live while it exists. `Page::get` reaches
-            // `PageInner` through `UnsafeCell`. The locked flag marks I/O in flight, and
-            // the pin count prevents eviction; neither excludes another reader. Callers
-            // must enforce this exclusivity.
+        pub fn as_slice(&self) -> &[u8] {
+            // SAFETY: `set_buffer` caches the pointer and length from the same `Buffer` and stores
+            // its `Arc` in `buffer`, which keeps the allocation alive at a stable address.
+            // `unloaded` and `take_buffer` pair a dangling pointer with length zero, which is
+            // valid for an empty slice. Nothing writes the bytes while a shared reference to
+            // them exists: writes go through `as_mut_slice`, which needs `&mut self`, and a
+            // page over shared bytes never gives out a `&mut PageInner` (`Page::get_mut`).
+            unsafe { std::slice::from_raw_parts(self.data_ptr.as_ptr(), self.data_len) }
+        }
+
+        /// The page data, for writing: exclusive, so no read of it can be live.
+        #[inline(always)]
+        pub fn as_mut_slice(&mut self) -> &mut [u8] {
+            // SAFETY: as for `as_slice`, and `&mut self` makes the access exclusive.
             unsafe { std::slice::from_raw_parts_mut(self.data_ptr.as_ptr(), self.data_len) }
         }
 
@@ -260,7 +267,7 @@ impl PageInner {
     /// Read a u8 from the page content at the given offset, taking account the possible db header on page 1.
     #[inline(always)]
     fn read_u8(&self, pos: usize) -> u8 {
-        let buf = self.as_ptr();
+        let buf = self.as_slice();
         buf[self.offset() + pos]
     }
 
@@ -268,40 +275,41 @@ impl PageInner {
     #[inline(always)]
     fn read_u16(&self, pos: usize) -> u16 {
         let pos = self.offset() + pos;
-        let bytes = &self.as_ptr()[pos..pos + 2];
+        let bytes = &self.as_slice()[pos..pos + 2];
         u16::from_be_bytes([bytes[0], bytes[1]])
     }
 
     /// Read a u32 from the page content at the given offset, taking account the possible db header on page 1.
     #[inline]
     fn read_u32(&self, pos: usize) -> u32 {
-        let buf = self.as_ptr();
+        let buf = self.as_slice();
         read_u32(buf, self.offset() + pos)
     }
 
     /// Write a u8 to the page content at the given offset, taking account the possible db header on page 1.
     #[inline(always)]
-    fn write_u8(&self, pos: usize, value: u8) {
+    fn write_u8(&mut self, pos: usize, value: u8) {
         tracing::trace!("write_u8(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        buf[self.offset() + pos] = value;
+        let offset = self.offset();
+        let buf = self.as_mut_slice();
+        buf[offset + pos] = value;
     }
 
     /// Write a u16 to the page content at the given offset, taking account the possible db header on page 1.
     #[inline(always)]
-    fn write_u16(&self, pos: usize, value: u16) {
+    fn write_u16(&mut self, pos: usize, value: u16) {
         tracing::trace!("write_u16(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
         let offset = self.offset();
+        let buf = self.as_mut_slice();
         buf[offset + pos..offset + pos + 2].copy_from_slice(&value.to_be_bytes());
     }
 
     /// Write a u32 to the page content at the given offset, taking account the possible db header on page 1.
     #[inline(always)]
-    fn write_u32(&self, pos: usize, value: u32) {
+    fn write_u32(&mut self, pos: usize, value: u32) {
         tracing::trace!("write_u32(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
         let offset = self.offset();
+        let buf = self.as_mut_slice();
         buf[offset + pos..offset + pos + 4].copy_from_slice(&value.to_be_bytes());
     }
 
@@ -313,55 +321,55 @@ impl PageInner {
     /// Read a u16 from the page content at the given absolute offset (no db header offset).
     #[inline]
     pub fn read_u16_no_offset(&self, pos: usize) -> u16 {
-        let buf = self.as_ptr();
+        let buf = self.as_slice();
         u16::from_be_bytes([buf[pos], buf[pos + 1]])
     }
 
     /// Read a u32 from the page content at the given absolute offset (no db header offset).
     #[inline]
     pub fn read_u32_no_offset(&self, pos: usize) -> u32 {
-        let buf = self.as_ptr();
+        let buf = self.as_slice();
         u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]])
     }
 
     /// Write a u16 at the given absolute offset (no db header offset).
     #[inline(always)]
-    pub fn write_u16_no_offset(&self, pos: usize, value: u16) {
+    pub fn write_u16_no_offset(&mut self, pos: usize, value: u16) {
         tracing::trace!("write_u16_no_offset(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
+        let buf = self.as_mut_slice();
         buf[pos..pos + 2].copy_from_slice(&value.to_be_bytes());
     }
 
     /// Write a u32 at the given absolute offset (no db header offset).
     #[inline(always)]
-    pub fn write_u32_no_offset(&self, pos: usize, value: u32) {
+    pub fn write_u32_no_offset(&mut self, pos: usize, value: u32) {
         tracing::trace!("write_u32_no_offset(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
+        let buf = self.as_mut_slice();
         buf[pos..pos + 4].copy_from_slice(&value.to_be_bytes());
     }
 
-    pub fn write_page_type(&self, value: u8) {
+    pub fn write_page_type(&mut self, value: u8) {
         self.write_u8(BTREE_PAGE_TYPE, value);
     }
 
-    pub fn write_rightmost_ptr(&self, value: u32) {
+    pub fn write_rightmost_ptr(&mut self, value: u32) {
         self.write_u32(BTREE_RIGHTMOST_PTR, value);
     }
 
-    pub fn write_first_freeblock(&self, value: u16) {
+    pub fn write_first_freeblock(&mut self, value: u16) {
         self.write_u16(BTREE_FIRST_FREEBLOCK, value);
     }
 
-    pub fn write_freeblock(&self, offset: u16, size: u16, next_block: Option<u16>) {
+    pub fn write_freeblock(&mut self, offset: u16, size: u16, next_block: Option<u16>) {
         self.write_freeblock_next_ptr(offset, next_block.unwrap_or(0));
         self.write_freeblock_size(offset, size);
     }
 
-    pub fn write_freeblock_size(&self, offset: u16, size: u16) {
+    pub fn write_freeblock_size(&mut self, offset: u16, size: u16) {
         self.write_u16_no_offset(offset as usize + 2, size);
     }
 
-    pub fn write_freeblock_next_ptr(&self, offset: u16, next_block: u16) {
+    pub fn write_freeblock_next_ptr(&mut self, offset: u16, next_block: u16) {
         self.write_u16_no_offset(offset as usize, next_block);
     }
 
@@ -373,18 +381,18 @@ impl PageInner {
     }
 
     #[inline(always)]
-    pub fn write_cell_count(&self, value: u16) {
+    pub fn write_cell_count(&mut self, value: u16) {
         self.write_u16(BTREE_CELL_COUNT, value);
     }
 
     #[inline(always)]
-    pub fn write_cell_content_area(&self, value: usize) {
+    pub fn write_cell_content_area(&mut self, value: usize) {
         turso_debug_assert!(value <= PageSize::MAX as usize);
         let value = value as u16;
         self.write_u16(BTREE_CELL_CONTENT_AREA, value);
     }
 
-    pub fn write_fragmented_bytes_count(&self, value: u8) {
+    pub fn write_fragmented_bytes_count(&mut self, value: u8) {
         self.write_u8(BTREE_FRAGMENTED_BYTES_COUNT, value);
     }
 
@@ -438,7 +446,7 @@ impl PageInner {
 
     #[inline(always)]
     pub fn btree_free_space_fields(&self) -> BtreeFreeSpaceFields {
-        let buf = self.as_ptr();
+        let buf = self.as_slice();
         let header = self.offset();
         let window = &buf[header..header + LEAF_PAGE_HEADER_SIZE_BYTES];
         let is_interior = window[BTREE_PAGE_TYPE] <= PageType::TableInterior as u8;
@@ -478,8 +486,9 @@ impl PageInner {
     pub fn rightmost_pointer_raw(&self) -> crate::Result<Option<*mut u8>> {
         match self.page_type()? {
             PageType::IndexInterior | PageType::TableInterior => Ok(Some(unsafe {
-                self.as_ptr()
-                    .as_mut_ptr()
+                self.as_slice()
+                    .as_ptr()
+                    .cast_mut()
                     .add(self.offset() + BTREE_RIGHTMOST_PTR)
             })),
             PageType::IndexLeaf | PageType::TableLeaf => Ok(None),
@@ -489,7 +498,7 @@ impl PageInner {
     #[inline]
     pub fn cell_get(&self, idx: usize, usable_size: usize) -> crate::Result<BTreeCell> {
         tracing::trace!("cell_get(idx={})", idx);
-        let buf = self.as_ptr();
+        let buf = self.as_slice();
 
         let ncells = self.cell_count();
         turso_assert_less_than!(idx, ncells,
@@ -507,7 +516,7 @@ impl PageInner {
     #[inline(always)]
     pub fn cell_table_interior_read_rowid(&self, idx: usize) -> crate::Result<i64> {
         turso_debug_assert!(matches!(self.page_type(), Ok(PageType::TableInterior)));
-        let buf = self.as_ptr();
+        let buf = self.as_slice();
         let cell_pointer_array_start = self.header_size();
         let cell_pointer = cell_pointer_array_start + (idx * CELL_PTR_SIZE_BYTES);
         let cell_pointer = self.read_u16(cell_pointer) as usize;
@@ -525,7 +534,7 @@ impl PageInner {
             self.page_type(),
             Ok(PageType::TableInterior) | Ok(PageType::IndexInterior)
         ));
-        let buf = self.as_ptr();
+        let buf = self.as_slice();
         let cell_pointer_array_start = self.header_size();
         let cell_pointer = cell_pointer_array_start + (idx * CELL_PTR_SIZE_BYTES);
         let cell_pointer = self.read_u16(cell_pointer) as usize;
@@ -552,7 +561,7 @@ impl PageInner {
     /// is not inside it. The slice is valid as long as the page is alive.
     #[inline(always)]
     pub fn payload_on_page(&self, start: usize, size: usize) -> Option<&'static [u8]> {
-        let payload = self.as_ptr().get(start..start + size)?;
+        let payload = self.as_slice().get(start..start + size)?;
         // SAFETY: valid as long as page is alive
         Some(unsafe { std::mem::transmute::<&[u8], &'static [u8]>(payload) })
     }
@@ -566,7 +575,7 @@ impl PageInner {
         cell_index: usize,
         limits: &PayloadLimits,
     ) -> Option<(&'static [u8], usize)> {
-        let buf = self.as_ptr();
+        let buf = self.as_slice();
         let header = self.offset();
         let page_type = *buf.get(header + BTREE_PAGE_TYPE)?;
         let is_table = page_type == PageType::TableLeaf as u8;
@@ -605,7 +614,7 @@ impl PageInner {
     #[inline(always)]
     pub fn cell_table_leaf_read_header(&self, idx: usize) -> crate::Result<TableLeafCellHeader> {
         turso_debug_assert!(matches!(self.page_type(), Ok(PageType::TableLeaf)));
-        let buf = self.as_ptr();
+        let buf = self.as_slice();
         let pointer_slot =
             self.offset() + LEAF_PAGE_HEADER_SIZE_BYTES + (idx * CELL_PTR_SIZE_BYTES);
         // Bound-check the array entry: `idx` is the untrusted on-disk cell count.
@@ -652,7 +661,7 @@ impl PageInner {
         cell_idx: usize,
         limits: PayloadLimits,
     ) -> crate::Result<(&'static [u8], usize, u64, Option<u32>)> {
-        let buf = self.as_ptr();
+        let buf = self.as_slice();
         let cell_pointer_array_start = self.header_size();
         let cell_pointer = cell_pointer_array_start + (cell_idx * CELL_PTR_SIZE_BYTES);
         let cell_offset = self.read_u16(cell_pointer) as usize;
@@ -795,7 +804,7 @@ impl PageInner {
         min_local: usize,
         page_type: PageType,
     ) -> crate::Result<(usize, usize, Option<u32>)> {
-        let buf = self.as_ptr();
+        let buf = self.as_slice();
         turso_assert_less_than!(idx, cell_count);
         let start = self.cell_get_raw_start_offset(idx);
         let mut overflows = false;
@@ -886,7 +895,7 @@ impl PageInner {
 
     #[inline(always)]
     pub fn leaf_and_cell_count(&self) -> (bool, usize) {
-        let buf = self.as_ptr();
+        let buf = self.as_slice();
         let base = self.offset();
         let header = &buf[base..base + BTREE_CELL_COUNT + 2];
         (
@@ -903,8 +912,8 @@ impl PageInner {
         page_type == PageType::TableLeaf as u8 || page_type == PageType::TableInterior as u8
     }
 
-    pub fn write_database_header(&self, header: &DatabaseHeader) {
-        let buf = self.as_ptr();
+    pub fn write_database_header(&mut self, header: &DatabaseHeader) {
+        let buf = self.as_mut_slice();
         buf[0..DatabaseHeader::SIZE].copy_from_slice(bytemuck::bytes_of(header));
     }
 
@@ -989,6 +998,8 @@ const PAGE_DIRTY: usize = 0b1000;
 const PAGE_LOADED: usize = 0b10000;
 /// Page has been spilled to WAL (can be evicted even though dirty).
 const PAGE_SPILLED: usize = 0b100000;
+/// Page is a read-only view of bytes shared between readers.
+const PAGE_SHARED: usize = 0b1000000;
 
 impl Page {
     pub fn new(id: i64) -> Self {
@@ -998,14 +1009,65 @@ impl Page {
         }
     }
 
+    /// A loaded, read-only view of bytes shared between readers (the shared page cache's pages).
+    /// It is never mutated, never dirty, never locked for I/O, and never pinned: its lifetime pin
+    /// is the `Arc<Page>` reference count, which `is_pinned` reports as pinned.
+    pub fn new_shared(id: i64, buffer: Arc<Buffer>) -> Self {
+        turso_assert_greater_than_or_equal!(id, 0);
+        let page = Self {
+            inner: UnsafeCell::new(PageInner::new(buffer)),
+        };
+        // SAFETY: no other reference to the page exists yet.
+        let inner = unsafe { &mut *page.inner.get() };
+        inner.set_id(id as usize);
+        inner
+            .flags
+            .store(PAGE_LOADED | PAGE_SHARED, Ordering::Release);
+        page
+    }
+
+    pub fn get(&self) -> &PageInner {
+        unsafe { &*self.inner.get() }
+    }
+
+    /// Mutable access to the page's inner state, for the one owner that may change it (a writer
+    /// or the code that loads or drops a buffer). A page over bytes shared between readers is
+    /// never mutable: this panics for one.
     #[allow(clippy::mut_from_ref)]
-    pub fn get(&self) -> &mut PageInner {
+    pub fn get_mut(&self) -> &mut PageInner {
+        turso_assert!(
+            !self.is_shared(),
+            "a page over shared bytes is read-only",
+            { "page_id": self.get().id() }
+        );
+        // SAFETY: the caller is the page's only mutator (see the type's comment); a shared page,
+        // the only kind other threads may read at the same time, was refused above.
         unsafe { &mut *self.inner.get() }
+    }
+
+    /// Mutable access to the page's contents; panics if the buffer is not loaded or the page is
+    /// shared.
+    #[allow(clippy::mut_from_ref)]
+    pub fn get_contents_mut(&self) -> &mut PageInner {
+        let inner = self.get_mut();
+        turso_debug_assert!(
+            inner.buffer().is_some(),
+            "page buffer not loaded",
+            { "page_id": inner.id() }
+        );
+        inner
+    }
+
+    /// Whether this page is a read-only view of bytes shared between readers (the shared page
+    /// cache's pages): it is never mutated, never pinned, never dirty.
+    #[inline]
+    pub fn is_shared(&self) -> bool {
+        self.get().flags.load(Ordering::Acquire) & PAGE_SHARED != 0
     }
 
     /// Returns a mutable reference to PageInner for accessing page contents.
     /// Panics if the page buffer is not loaded.
-    pub fn get_contents(&self) -> &mut PageInner {
+    pub fn get_contents(&self) -> &PageInner {
         let inner = self.get();
         turso_debug_assert!(
             inner.buffer().is_some(),
@@ -1022,6 +1084,7 @@ impl Page {
 
     #[inline]
     pub fn set_locked(&self) {
+        turso_debug_assert!(!self.is_shared(), "a shared page is never locked for I/O");
         self.get().flags.fetch_or(PAGE_LOCKED, Ordering::Acquire);
     }
 
@@ -1038,6 +1101,11 @@ impl Page {
     #[inline]
     /// almost never should be called explicitly - instead [Pager::add_dirty] method must be used
     pub fn set_dirty(&self) {
+        turso_assert!(
+            !self.is_shared(),
+            "a shared page is read-only: it can never be dirty",
+            { "page_id": self.get().id() }
+        );
         tracing::debug!("set_dirty(page={})", self.get().id());
         self.clear_wal_tag();
         // Clear spilled flag since page is being modified again
@@ -1092,6 +1160,7 @@ impl Page {
 
     #[inline]
     pub fn clear_loaded(&self) {
+        turso_debug_assert!(!self.is_shared(), "a shared page stays loaded");
         tracing::debug!("clear loaded {}", self.get().id());
         self.get().flags.fetch_and(!PAGE_LOADED, Ordering::Release);
     }
@@ -1107,6 +1176,11 @@ impl Page {
     /// Increment the pin count by 1. A pin count >0 means the page is pinned and not eligible for eviction from the page cache.
     #[inline]
     pub fn pin(&self) {
+        if self.is_shared() {
+            // A shared page's pin is its `Arc` count; no store, so readers of a hot page do
+            // not bounce a cache line.
+            return;
+        }
         self.get().pin_count.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -1114,6 +1188,9 @@ impl Page {
     /// pinned and is eligible for eviction from the page cache.
     #[inline]
     pub fn unpin(&self) {
+        if self.is_shared() {
+            return;
+        }
         let was_pinned = self.try_unpin();
 
         turso_assert!(
@@ -1127,6 +1204,9 @@ impl Page {
     /// Returns true if the pin count was decremented.
     #[inline]
     pub fn try_unpin(&self) -> bool {
+        if self.is_shared() {
+            return true;
+        }
         self.get()
             .pin_count
             .fetch_update(Ordering::Release, Ordering::SeqCst, |current| {
@@ -1142,7 +1222,7 @@ impl Page {
     /// Returns true if the page is pinned and thus not eligible for eviction from the page cache.
     #[inline]
     pub fn is_pinned(&self) -> bool {
-        self.get().pin_count.load(Ordering::Acquire) > 0
+        self.is_shared() || self.get().pin_count.load(Ordering::Acquire) > 0
     }
 
     #[inline]
@@ -1150,6 +1230,7 @@ impl Page {
     /// If inputs are invalid, stores TAG_UNSET, which will prevent
     /// the cached page from being used during checkpoint.
     pub fn set_wal_tag(&self, frame: u64, epoch: u32) {
+        turso_debug_assert!(!self.is_shared(), "a shared page carries no WAL tag");
         // use only first 20 bits for seq (max: 1048576)
         let e = epoch & EPOCH_MAX;
         self.get()
@@ -1188,6 +1269,7 @@ impl Page {
     /// This is set before starting a spill/cacheflush so we can detect
     /// if the page was modified during the write.
     pub fn set_write_pending(&self) {
+        turso_debug_assert!(!self.is_shared(), "a shared page is never written");
         tracing::debug!("set_write_pending(page={})", self.get().id());
         self.get()
             .wal_tag
@@ -1653,7 +1735,7 @@ impl SharedPagerState {
     ) -> Result<Self> {
         let page_size = init_page_1.as_ref().map_or(0, |page| {
             let contents = page.get_contents();
-            bytemuck::from_bytes::<DatabaseHeader>(&contents.as_ptr()[0..DatabaseHeader::SIZE])
+            bytemuck::from_bytes::<DatabaseHeader>(&contents.as_slice()[0..DatabaseHeader::SIZE])
                 .page_size
                 .get()
         });
@@ -1663,11 +1745,11 @@ impl SharedPagerState {
             let context = EncryptionContext::new(
                 cipher,
                 key.expect("encrypted pager initialization requires a key"),
-                contents.as_ptr().len(),
+                contents.as_slice().len(),
             )?;
             Some(
                 context
-                    .encrypt_page(contents.as_ptr(), 1)?
+                    .encrypt_page(contents.as_slice(), 1)?
                     .into_boxed_slice(),
             )
         } else {
@@ -2418,7 +2500,7 @@ impl Pager {
             let page_id = page.get().id() as u32;
             let contents = page.get_contents();
             let buffer = self.buffer_pool.allocate(page_size + 4);
-            let contents_buffer = contents.as_ptr();
+            let contents_buffer = contents.as_slice();
             turso_assert!(
                 contents_buffer.len() == page_size,
                 "contents buffer length should be equal to page size"
@@ -2961,10 +3043,10 @@ impl Pager {
                     offset_in_ptrmap_page,
                 } => {
                     turso_assert!(ptrmap_page.is_loaded(), "ptrmap_page should be loaded");
-                    let page_content = ptrmap_page.get_contents();
+                    let page_content = ptrmap_page.get_contents_mut();
                     let ptrmap_pg_no = page_content.id();
 
-                    let full_buffer_slice: &[u8] = page_content.as_ptr();
+                    let full_buffer_slice: &[u8] = page_content.as_slice();
 
                     // Ptrmap pages are not page 1, so their internal offset within their buffer should be 0.
                     // The actual page data starts at page_content.offset() within the full_buffer_slice.
@@ -3065,10 +3147,10 @@ impl Pager {
                 } => {
                     turso_assert!(ptrmap_page.is_loaded(), "page should be loaded");
                     self.add_dirty(&ptrmap_page)?;
-                    let page_content = ptrmap_page.get_contents();
+                    let page_content = ptrmap_page.get_contents_mut();
                     let ptrmap_pg_no = page_content.id();
 
-                    let full_buffer_slice = page_content.as_ptr();
+                    let full_buffer_slice = page_content.as_mut_slice();
 
                     if offset_in_ptrmap_page + PTRMAP_ENTRY_SIZE > full_buffer_slice.len() {
                         return Err(LimboError::InternalError(format!(
@@ -3325,11 +3407,11 @@ impl Pager {
 
         let page = Arc::new(Page::new(DatabaseHeader::PAGE_ID as i64));
         {
-            let inner = page.get();
+            let inner = page.get_mut();
             inner.set_buffer(Arc::new(Buffer::new_temporary(size.get() as usize)));
         }
 
-        page.get_contents().write_database_header(&header);
+        page.get_contents_mut().write_database_header(&header);
         page.set_loaded();
         page.clear_wal_tag();
 
@@ -4176,7 +4258,7 @@ impl Pager {
             self.before_images
                 .write()
                 .entry(number)
-                .or_insert_with(|| Arc::from(page.get_contents().as_ptr()));
+                .or_insert_with(|| Arc::from(page.get_contents().as_slice()));
         }
         self.pages_dirtied_count.fetch_add(1, Ordering::Relaxed);
         let mut dirty_pages = self.dirty_pages.write();
@@ -5176,7 +5258,7 @@ impl Pager {
                 ReplicatedPage {
                     number,
                     before,
-                    after: Arc::from(page.get_contents().as_ptr()),
+                    after: Arc::from(page.get_contents().as_slice()),
                 }
             })
             .collect::<Vec<_>>();
@@ -5353,8 +5435,8 @@ impl Pager {
             None
         };
         if let Some(page) = cached_page {
-            let content = page.get_contents();
-            content.as_ptr().copy_from_slice(raw_page);
+            let content = page.get_contents_mut();
+            content.as_mut_slice().copy_from_slice(raw_page);
             turso_assert!(
                 page.get().id() == header.page_number as usize,
                 "page has unexpected id"
@@ -6055,7 +6137,7 @@ impl Pager {
                         }
                         None => return_if_io!(self.read_page(page_id as i64)),
                     };
-                    page.get().overflow_cells.clear();
+                    page.get_mut().overflow_cells.clear();
                     header.freelist_pages = (header.freelist_pages.get() + 1).into();
 
                     let trunk_page_id = header.freelist_trunk_page.get();
@@ -6090,7 +6172,7 @@ impl Pager {
                     }
                     turso_assert!(trunk_page.is_loaded(), "trunk_page should be loaded");
 
-                    let trunk_page_contents = trunk_page.get_contents();
+                    let trunk_page_contents = trunk_page.get_contents_mut();
                     let number_of_leaf_pages =
                         trunk_page_contents.read_u32_no_offset(FREELIST_TRUNK_OFFSET_LEAF_COUNT);
 
@@ -6116,7 +6198,7 @@ impl Pager {
                         if self.secure_delete() == SecureDelete::On {
                             // A leaf is otherwise never written again: its bytes would stay.
                             self.add_dirty(page)?;
-                            page.get_contents().as_ptr().fill(0);
+                            page.get_contents_mut().as_mut_slice().fill(0);
                         }
 
                         // Unpin page before finishing - it's added to freelist
@@ -6134,9 +6216,9 @@ impl Pager {
 
                     let trunk_page_id = header.freelist_trunk_page.get();
 
-                    let contents = page.get_contents();
+                    let contents = page.get_contents_mut();
                     if self.secure_delete() == SecureDelete::On {
-                        contents.as_ptr().fill(0);
+                        contents.as_mut_slice().fill(0);
                     }
                     // Point to previous trunk
                     contents
@@ -6196,7 +6278,7 @@ impl Pager {
                     .finalize_with_page_size(default_header.page_size.get() as usize)?;
                 let page = allocate_new_page(1, &self.buffer_pool);
 
-                let contents = page.get_contents();
+                let contents = page.get_contents_mut();
                 contents.write_database_header(&default_header);
 
                 let page1 = page;
@@ -6378,7 +6460,7 @@ impl Pager {
                             trunk_page.get().id()
                         );
                     }
-                    trunk_page.get_contents().as_ptr().fill(0);
+                    trunk_page.get_contents_mut().as_mut_slice().fill(0);
                     let page_key = PageCacheKey::new(trunk_page.get().id());
                     {
                         let page_cache = self.page_cache.read();
@@ -6404,7 +6486,7 @@ impl Pager {
                         "Leaf page is not loaded",
                         { "page_id": leaf_page.get().id() }
                     );
-                    let page_contents = trunk_page.get_contents();
+                    let page_contents = trunk_page.get_contents_mut();
                     self.add_dirty(leaf_page)?;
                     if !leaf_page.get_contents().overflow_cells.is_empty() {
                         crate::bail_corrupt_error!(
@@ -6412,7 +6494,7 @@ impl Pager {
                             leaf_page.get().id()
                         );
                     }
-                    leaf_page.get_contents().as_ptr().fill(0);
+                    leaf_page.get_contents_mut().as_mut_slice().fill(0);
                     let page_key = PageCacheKey::new(leaf_page.get().id());
                     {
                         let page_cache = self.page_cache.read();
@@ -6429,7 +6511,7 @@ impl Pager {
                     // Shift left all the other leaf pages in the trunk page and subtract 1 from the leaf count
                     let remaining_leaves_count = (*number_of_freelist_leaves - 1) as usize;
                     {
-                        let buf = page_contents.as_ptr();
+                        let buf = page_contents.as_mut_slice();
                         // use copy within the same page
                         let offset_remaining_leaves_start =
                             FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR + FREELIST_LEAF_PTR_SIZE;
@@ -6668,7 +6750,10 @@ impl Pager {
             .into());
         }
         self.add_dirty(&header_ref.0)?;
-        header_ref.0.get_contents().write_database_header(&header);
+        header_ref
+            .0
+            .get_contents_mut()
+            .write_database_header(&header);
         // Update cached schema cookie after modification
         self.set_schema_cookie(Some(header.schema_cookie.get()));
         Ok(IOResult::Done(result))
@@ -6741,11 +6826,11 @@ pub fn allocate_new_page(page_id: i64, buffer_pool: &Arc<BufferPool>) -> PageRef
     let page = Arc::new(Page::new(page_id));
     {
         let buffer = buffer_pool.get_page();
-        let inner = page.get();
+        let inner = page.get_mut();
         inner.set_buffer(Arc::new(buffer));
         // A pooled buffer holds whatever page used it last: the new page starts empty, so no
         // byte of another page reaches the file through it.
-        inner.as_ptr().fill(0);
+        inner.as_mut_slice().fill(0);
         page.set_loaded();
         page.clear_wal_tag();
     }
@@ -6770,13 +6855,14 @@ pub(crate) fn default_page1_with_size(cipher: Option<&CipherMode>, size: PageSiz
     let page = Arc::new(Page::new(DatabaseHeader::PAGE_ID as i64));
 
     {
-        let inner = page.get();
+        let inner = page.get_mut();
         inner.set_buffer(Arc::new(Buffer::new_temporary(
             default_header.page_size.get() as usize,
         )));
     }
 
-    page.get_contents().write_database_header(&default_header);
+    page.get_contents_mut()
+        .write_database_header(&default_header);
     page.set_loaded();
     page.clear_wal_tag();
 
@@ -6996,6 +7082,88 @@ pub(crate) mod ptrmap {
 
 #[cfg(test)]
 mod tests {
+
+    fn shared_page(id: i64) -> PageRef {
+        let mut bytes = vec![0u8; 4096];
+        bytes[0] = 0x0d; // a table leaf
+        let mut data =
+            <crate::alloc::DynVec<u8> as crate::alloc::TursoVecInExt<
+                u8,
+                crate::alloc::DynAllocator,
+            >>::try_with_capacity_in(bytes.len(), crate::alloc::DynAllocator::default())
+            .expect("failed to allocate shared page test data");
+        data.extend_from_slice(&bytes);
+        Arc::new(Page::new_shared(
+            id,
+            Arc::new(Buffer::new_shared(Arc::new(data.into_boxed_slice()))),
+        ))
+    }
+
+    #[test]
+    fn a_shared_page_is_loaded_read_only_and_always_pinned_without_a_store() {
+        let page = shared_page(7);
+        assert!(page.is_shared() && page.is_loaded() && !page.is_dirty() && !page.is_locked());
+        assert_eq!(page.get().id(), 7);
+        assert_eq!(
+            page.get_contents().page_type().unwrap(),
+            super::PageType::TableLeaf
+        );
+        // Pins are no-ops that report pinned: the page's pin is its Arc count.
+        assert!(page.is_pinned());
+        page.pin();
+        page.pin();
+        page.unpin();
+        assert!(page.try_unpin());
+        assert!(page.is_pinned());
+        assert_eq!(
+            page.get()
+                .pin_count
+                .load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "no store was made"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "read-only")]
+    fn a_shared_page_refuses_mutable_access() {
+        let page = shared_page(7);
+        let _ = page.get_mut();
+    }
+
+    #[test]
+    #[should_panic(expected = "read-only")]
+    fn a_shared_page_refuses_mutable_contents() {
+        let page = shared_page(7);
+        let _ = page.get_contents_mut();
+    }
+
+    #[test]
+    #[should_panic(expected = "can never be dirty")]
+    fn a_shared_page_can_never_be_dirty() {
+        shared_page(7).set_dirty();
+    }
+
+    #[test]
+    fn a_shared_page_is_read_by_many_threads_at_once() {
+        let page = shared_page(9);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let page = page.clone();
+                scope.spawn(move || {
+                    for _ in 0..10_000 {
+                        page.pin();
+                        assert_eq!(
+                            page.get_contents().page_type().unwrap(),
+                            super::PageType::TableLeaf
+                        );
+                        assert_eq!(page.get_contents().as_slice().len(), 4096);
+                        page.unpin();
+                    }
+                });
+            }
+        });
+    }
     use crate::sync::Arc;
 
     use crate::sync::RwLock;
@@ -7034,9 +7202,9 @@ mod tests {
             assert_eq!(page.id(), id);
             let offset = if id == 1 { 100 } else { 0 };
             assert_eq!(page.offset(), offset);
-            page.as_ptr().fill(0);
+            page.as_mut_slice().fill(0);
             page.write_page_type(super::PageType::TableLeaf as u8);
-            assert_eq!(page.as_ptr()[offset], super::PageType::TableLeaf as u8);
+            assert_eq!(page.as_slice()[offset], super::PageType::TableLeaf as u8);
             assert_eq!(page.page_type().unwrap(), super::PageType::TableLeaf);
 
             let unloaded = super::PageInner::unloaded(id);
@@ -7048,7 +7216,7 @@ mod tests {
     #[test]
     fn unloaded_page_exposes_an_empty_data_slice() {
         let page = super::PageInner::unloaded(1);
-        assert!(page.as_ptr().is_empty());
+        assert!(page.as_slice().is_empty());
     }
 
     fn pager_with_cache_capacity(cache_capacity: usize, database_pages: u32) -> Arc<Pager> {

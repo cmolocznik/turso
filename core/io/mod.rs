@@ -698,6 +698,40 @@ pub type BufferData = Pin<Box<[u8]>>;
 pub enum SharedBufferData {
     Full(Arc<DynBoxedSlice<u8>>),
     View(SharedBufferView),
+    /// Bytes owned by one plain boxed slice, never recycled into a buffer cache, wiped when the
+    /// last owner drops them if they were made so (the shared page cache's pages: a reader that
+    /// holds a page past its eviction is the last owner, and it wipes).
+    Owned(Arc<OwnedSlice>),
+}
+
+/// A boxed slice shared through `Arc`, optionally wiped when its last owner drops it.
+pub struct OwnedSlice {
+    data: Box<[u8]>,
+    wipe: bool,
+}
+
+impl OwnedSlice {
+    pub fn new(data: Box<[u8]>, wipe: bool) -> Self {
+        Self { data, wipe }
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl Drop for OwnedSlice {
+    fn drop(&mut self) {
+        if self.wipe {
+            for byte in self.data.iter_mut() {
+                // SAFETY: a valid, exclusive `&mut u8`; volatile so the wipe is not elided.
+                unsafe { std::ptr::write_volatile(byte, 0) };
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            #[cfg(test)]
+            owned_slice_tests::note_wiped(&self.data);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -746,6 +780,7 @@ impl SharedBufferData {
         match self {
             Self::Full(data) => data.len(),
             Self::View(view) => view.len(),
+            Self::Owned(data) => data.as_slice().len(),
         }
     }
 
@@ -757,6 +792,7 @@ impl SharedBufferData {
         match self {
             Self::Full(data) => data.as_ref().as_ref(),
             Self::View(view) => view.as_slice(),
+            Self::Owned(data) => data.as_slice(),
         }
     }
 
@@ -764,6 +800,7 @@ impl SharedBufferData {
         match self {
             Self::Full(data) => data.as_ref().as_ptr(),
             Self::View(view) => view.as_ptr(),
+            Self::Owned(data) => data.as_slice().as_ptr(),
         }
     }
 }
@@ -828,6 +865,13 @@ impl Buffer {
 
     pub fn new_shared_data(data: SharedBufferData) -> Self {
         Self::Shared(data)
+    }
+
+    /// A read-only buffer over `data`, wiped when its last owner drops it if `wipe`.
+    pub fn new_owned(data: Box<[u8]>, wipe: bool) -> Self {
+        Self::Shared(SharedBufferData::Owned(Arc::new(OwnedSlice::new(
+            data, wipe,
+        ))))
     }
 
     /// Wraps `data` so that only bytes `[start..]` are visible via
@@ -938,6 +982,23 @@ impl Buffer {
 crate::thread::thread_local! {
     /// thread local cache to re-use temporary buffers to prevent churn when pool overflows
     pub static TEMP_BUFFER_CACHE: RefCell<TempBufferCache> = RefCell::new(TempBufferCache::new());
+}
+
+#[cfg(test)]
+pub(crate) mod owned_slice_tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Wiped slices dropped, and the bytes still not zero in them afterwards.
+    pub(crate) static WIPED_SLICES: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static LEFT_BEHIND: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn note_wiped(data: &[u8]) {
+        WIPED_SLICES.fetch_add(1, Ordering::SeqCst);
+        LEFT_BEHIND.fetch_add(
+            data.iter().filter(|b| **b != 0).count() as u64,
+            Ordering::SeqCst,
+        );
+    }
 }
 
 #[cfg(test)]

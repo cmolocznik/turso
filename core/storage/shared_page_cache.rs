@@ -27,9 +27,11 @@
 //! Nothing waits: a miss reads into a private buffer and inserts after the read; a refused
 //! admission leaves the page uncached for that reader.
 
+use crate::io::Buffer;
 use crate::storage::cache_pool::{
     Admission, DbConfig, DbHandle, Kind, OrgHandle, PoolError, PoolMember, Refusal,
 };
+use crate::storage::pager::{Page, PageRef};
 use crate::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use crate::sync::{Arc, OnceLock, RwLock, Weak};
 use rustc_hash::FxHashMap;
@@ -69,14 +71,20 @@ impl Version {
     }
 }
 
-/// A committed page's bytes, immutable once built.
+/// A committed page, immutable once built: its bytes (shared with every `Page` made over them),
+/// and a read-only `Arc<Page>` over those bytes, built the first time a reader asks for it (one
+/// allocation per entry, not per hit).
+///
+/// The ownership graph is a DAG: `SharedPage` -> `Page` -> the bytes' `Buffer`; the `Page` never
+/// points back, so there is no cycle. Who holds what decides whether the cache may evict it
+/// (`is_pinned`): a reader that keeps only the `Arc<Page>` (having dropped its `Arc<SharedPage>`)
+/// still pins the entry.
 pub struct SharedPage {
     page_no: u32,
-    data: Box<[u8]>,
+    bytes: Arc<Buffer>,
+    page: OnceLock<PageRef>,
     /// Hotness (GClock), bumped on a hit without any lock.
     refs: AtomicU8,
-    /// Decrypted or otherwise sensitive bytes are wiped when the page is freed.
-    wipe: bool,
 }
 
 impl SharedPage {
@@ -85,7 +93,35 @@ impl SharedPage {
     }
 
     pub fn bytes(&self) -> &[u8] {
-        &self.data
+        self.bytes.as_slice()
+    }
+
+    /// The read-only page over these bytes, made on first use. Every caller gets a clone of the
+    /// same `Arc<Page>`.
+    pub fn page_ref(&self) -> &PageRef {
+        self.page
+            .get_or_init(|| Arc::new(Page::new_shared(self.page_no as i64, self.bytes.clone())))
+    }
+
+    /// Whether anything outside the cache holds this entry: the slot's `Arc<SharedPage>` (the
+    /// caller's `this` is that one), a clone of the `Arc<Page>`, or a clone of the bytes' buffer
+    /// taken out of the page. Called with the shard's write lock held, so no `get` runs
+    /// concurrently and no new holder can appear except through a clone of something already
+    /// held. `Arc::strong_count` is a relaxed read, so an acquire fence orders each hop of the
+    /// graph after the count above it: a holder that dropped a count this reads as released
+    /// also released what it touched.
+    fn is_pinned(this: &Arc<SharedPage>) -> bool {
+        if Arc::strong_count(this) > 1 {
+            return true;
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        let page = this.page.get();
+        if page.is_some_and(|page| Arc::strong_count(page) > 1) {
+            return true;
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        // The bytes are owned by this entry, and by the `Page` once it exists.
+        Arc::strong_count(&this.bytes) > 1 + usize::from(page.is_some())
     }
 
     fn bump(&self) {
@@ -97,25 +133,12 @@ impl SharedPage {
     }
 }
 
-impl Drop for SharedPage {
-    fn drop(&mut self) {
-        if self.wipe {
-            for byte in self.data.iter_mut() {
-                // SAFETY: a valid, exclusive `&mut u8`.
-                unsafe { std::ptr::write_volatile(byte, 0) };
-            }
-            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-            #[cfg(test)]
-            tests::note_wiped(&self.data);
-        }
-    }
-}
-
 impl std::fmt::Debug for SharedPage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SharedPage")
             .field("page_no", &self.page_no)
-            .field("len", &self.data.len())
+            .field("len", &self.bytes.len())
+            .field("has_page", &self.page.get().is_some())
             .finish()
     }
 }
@@ -245,7 +268,7 @@ fn finish(mut guard: impl std::ops::DerefMut<Target = ShardInner>) {
 
 impl ShardInner {
     fn add_slot(&mut self, slot: Slot) -> u32 {
-        self.bytes += slot.page.data.len() as u64;
+        self.bytes += slot.page.bytes.len() as u64;
         self.entries += 1;
         match self.free.pop() {
             Some(id) => {
@@ -282,7 +305,7 @@ impl ShardInner {
             }
         }
         self.free.push(id);
-        let bytes = slot.page.data.len() as u64;
+        let bytes = slot.page.bytes.len() as u64;
         self.bytes -= bytes;
         self.entries -= 1;
         self.retired.push(slot.page);
@@ -425,9 +448,9 @@ impl SharedPageCache {
     fn build(&self, page_no: u32, data: Box<[u8]>) -> Arc<SharedPage> {
         Arc::new(SharedPage {
             page_no,
-            data,
+            bytes: Arc::new(Buffer::new_owned(data, self.wipe)),
+            page: OnceLock::new(),
             refs: AtomicU8::new(0),
-            wipe: self.wipe,
         })
     }
 
@@ -508,7 +531,7 @@ impl SharedPageCache {
                     continue;
                 }
                 hotness = hotness.max(slot.page.refs.load(Ordering::Relaxed));
-                if Arc::strong_count(&slot.page) == 1 {
+                if !SharedPage::is_pinned(&slot.page) {
                     older.push(*id);
                 }
             }
@@ -517,7 +540,7 @@ impl SharedPageCache {
                 .map(|id| {
                     guard.slots[*id as usize]
                         .as_ref()
-                        .map_or(0, |s| s.page.data.len() as u64)
+                        .map_or(0, |s| s.page.bytes.len() as u64)
                 })
                 .sum();
             let need = bytes.saturating_sub(freed);
@@ -685,7 +708,7 @@ impl SharedPageCache {
             for slot in guard.slots.iter().flatten() {
                 listed += slot.count();
                 assert!(slot.count() >= 1, "shard {n}: a slot with no version");
-                bytes += slot.page.data.len() as u64;
+                bytes += slot.page.bytes.len() as u64;
                 entries += 1;
             }
             assert_eq!(indexed, listed, "shard {n}: index and slots disagree");
@@ -738,7 +761,7 @@ impl SharedPageCache {
                 let Some(slot) = guard.slots[at].as_ref() else {
                     continue;
                 };
-                if Arc::strong_count(&slot.page) > 1 {
+                if SharedPage::is_pinned(&slot.page) {
                     if revolution == 0 {
                         skipped += 1;
                     }
@@ -752,7 +775,7 @@ impl SharedPageCache {
                     }
                     continue;
                 }
-                if freed + slot.page.data.len() as u64 > limit {
+                if freed + slot.page.bytes.len() as u64 > limit {
                     continue;
                 }
                 freed += guard.free_slot(at as u32);
@@ -836,17 +859,11 @@ impl PoolMember for SharedPageCache {
 mod tests {
     use super::*;
     use crate::storage::cache_pool::{CachePool, OrgConfig, PoolConfig};
-    use std::sync::atomic::AtomicU64 as StdAtomicU64;
 
-    /// Pages freed with the wipe on, and the bytes still not zero in them afterwards.
-    static WIPED_PAGES: StdAtomicU64 = StdAtomicU64::new(0);
-    static LEFT_BEHIND: StdAtomicU64 = StdAtomicU64::new(0);
+    use crate::io::owned_slice_tests::{LEFT_BEHIND, WIPED_SLICES as WIPED_PAGES};
 
-    pub(super) fn note_wiped(data: &[u8]) {
-        WIPED_PAGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let left = data.iter().filter(|b| **b != 0).count() as u64;
-        LEFT_BEHIND.fetch_add(left, std::sync::atomic::Ordering::SeqCst);
-    }
+    /// The wipe counters are global: tests that read them run one at a time.
+    static WIPE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     const PAGE: usize = 4096;
     const KIB: u64 = 1024;
@@ -1149,6 +1166,7 @@ mod tests {
 
     #[test]
     fn wiped_caches_zero_pages_when_they_are_freed() {
+        let _serial = WIPE_SERIAL.lock().unwrap();
         let pool = pool(MIB);
         let org = org(&pool, 0);
         let cache = SharedPageCache::open(
@@ -1184,6 +1202,194 @@ mod tests {
             0,
             "no byte of a wiped page was left"
         );
+    }
+
+    fn wiped_cache(pool: &Arc<CachePool>, org: &OrgHandle) -> Arc<SharedPageCache> {
+        SharedPageCache::open(
+            org,
+            DbConfig {
+                floor: 0,
+                cap: pool.budget(),
+                readers_floor: 0,
+            },
+            PAGE,
+            2,
+            true,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_reader_that_holds_a_page_past_its_removal_reads_it_and_the_last_drop_wipes_it() {
+        // A-594 / A-595 (6): the last owner wipes, whoever it is.
+        let _serial = WIPE_SERIAL.lock().unwrap();
+        let pool = pool(MIB);
+        let org = org(&pool, 0);
+        let cache = wiped_cache(&pool, &org);
+        let v = Version::frame(1, 1);
+        put(&cache, 1, v);
+        let held = cache.get(1, v).unwrap().page_ref().clone();
+        let before = WIPED_PAGES.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            cache.remove(1, v),
+            PAGE as u64,
+            "the cache lets go (and pays the pool back)"
+        );
+        drop(cache);
+        assert_eq!(pool.used(), 0);
+        assert_eq!(
+            WIPED_PAGES.load(std::sync::atomic::Ordering::SeqCst),
+            before,
+            "the reader still holds the bytes: nothing is wiped yet"
+        );
+        assert_eq!(
+            held.get_contents().as_slice(),
+            &*page_bytes(1, v),
+            "and they are still the right bytes"
+        );
+        drop(held);
+        assert_eq!(
+            WIPED_PAGES.load(std::sync::atomic::Ordering::SeqCst) - before,
+            1,
+            "the last owner wiped them"
+        );
+        assert_eq!(LEFT_BEHIND.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn the_page_over_a_cached_entry_is_made_once_and_reads_the_cached_bytes() {
+        let (_pool, _org, cache) = solo(MIB);
+        let v = Version::frame(1, 1);
+        put(&cache, 5, v);
+        let shared = cache.get(5, v).unwrap();
+        let first = shared.page_ref().clone();
+        let second = cache.get(5, v).unwrap().page_ref().clone();
+        assert!(Arc::ptr_eq(&first, &second), "one Page per entry");
+        assert!(first.is_shared() && first.is_loaded() && first.is_pinned());
+        assert_eq!(first.get().id(), 5);
+        assert_eq!(first.get_contents().as_slice(), shared.bytes());
+        assert_eq!(
+            first.get_contents().as_slice().as_ptr(),
+            shared.bytes().as_ptr(),
+            "no copy"
+        );
+    }
+
+    #[test]
+    fn an_entry_whose_page_was_asked_for_is_evictable_once_nobody_holds_it() {
+        // A-596: the Page's own clone of the bytes must not pin the entry for ever.
+        let (pool, _org, cache) = solo(MIB);
+        let v = Version::frame(1, 1);
+        put(&cache, 5, v);
+        drop(cache.get(5, v).unwrap().page_ref().clone());
+        assert_eq!(cache.evict_bytes(PAGE as u64, PAGE as u64), PAGE as u64);
+        assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
+    fn a_reader_that_kept_only_the_page_pins_the_entry_after_dropping_the_shared_page() {
+        // A-591: the Arc<SharedPage> is dropped at once; the Arc<Page> is what the reader keeps.
+        let (pool, _org, cache) = solo(MIB);
+        let v = Version::frame(1, 1);
+        put(&cache, 5, v);
+        let held = cache.get(5, v).unwrap().page_ref().clone();
+        for _ in 0..4 {
+            assert_eq!(
+                cache.evict_bytes(PAGE as u64, PAGE as u64),
+                0,
+                "a held page is not evicted"
+            );
+        }
+        assert_eq!(pool.used(), PAGE as u64, "and it stays charged");
+        assert!(cache.stats().pinned_skipped > 0);
+        assert_eq!(held.get_contents().as_slice(), &*page_bytes(5, v));
+        drop(held);
+        assert_eq!(cache.evict_bytes(PAGE as u64, PAGE as u64), PAGE as u64);
+    }
+
+    #[test]
+    fn a_buffer_cloned_out_of_the_page_pins_the_entry_too() {
+        // The WAL clones the Arc<Buffer> out of a page to write it: that is a holder.
+        let (_pool, _org, cache) = solo(MIB);
+        let v = Version::frame(1, 1);
+        put(&cache, 5, v);
+        let buffer = cache
+            .get(5, v)
+            .unwrap()
+            .page_ref()
+            .get()
+            .buffer()
+            .unwrap()
+            .clone();
+        assert_eq!(cache.evict_bytes(PAGE as u64, PAGE as u64), 0);
+        drop(buffer);
+        assert_eq!(cache.evict_bytes(PAGE as u64, PAGE as u64), PAGE as u64);
+    }
+
+    #[test]
+    fn a_donation_keeps_an_older_version_whose_page_a_reader_holds() {
+        let (pool, _org, cache) = solo(MIB);
+        let old = Version::frame(1, 1);
+        let new = Version::frame(2, 1);
+        put(&cache, 5, old);
+        let held = cache.get(5, old).unwrap().page_ref().clone();
+        assert_eq!(cache.donate(5, new, page_bytes(5, new)), Donation::Donated);
+        assert!(
+            matches(&cache.get(5, old).unwrap(), 5, old),
+            "the held version stays cached"
+        );
+        assert!(matches(&cache.get(5, new).unwrap(), 5, new));
+        assert_eq!(pool.used(), 2 * PAGE as u64);
+        drop(held);
+    }
+
+    #[test]
+    fn readers_holding_pages_while_the_cache_evicts_never_lose_or_corrupt_one() {
+        // A-595 (4): many readers on a few hot pages under eviction pressure.
+        let pool = pool(64 * PAGE as u64);
+        let org = org(&pool, 0);
+        let cache = cache_in(&org, 0, 64 * PAGE as u64);
+        let v = Version::frame(1, 1);
+        for page in 0..32u32 {
+            put(&cache, page, v);
+        }
+        std::thread::scope(|scope| {
+            for t in 0..6u64 {
+                let cache = &cache;
+                scope.spawn(move || {
+                    let mut x = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(t + 1);
+                    for _ in 0..4000 {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        let page = (x % 32) as u32;
+                        match cache.get(page, v) {
+                            Some(shared) => {
+                                let held = shared.page_ref().clone();
+                                drop(shared);
+                                std::thread::yield_now();
+                                assert_eq!(held.get_contents().as_slice(), &*page_bytes(page, v));
+                                assert_eq!(held.get().id(), page as usize);
+                            }
+                            None => {
+                                put(cache, page, v);
+                            }
+                        }
+                    }
+                });
+            }
+            let cache = &cache;
+            scope.spawn(move || {
+                for _ in 0..3000 {
+                    cache.evict_bytes(4 * PAGE as u64, 4 * PAGE as u64);
+                    std::thread::yield_now();
+                }
+            });
+        });
+        cache.check_invariants();
+        assert_eq!(pool.used(), cache.stats().bytes);
+        drop(cache);
+        assert_eq!(pool.used(), 0);
     }
 
     #[test]

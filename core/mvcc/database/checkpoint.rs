@@ -4,15 +4,15 @@ use crate::alloc::{
 };
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::database::{
-    DeleteRowStateMachine, ExplicitCheckpointWait, IndexRowsEntry, MVTableId, MvStore, RowID, RowKey, RowVersion,
-    RowVersions, RunningCheckpoint, SortableIndexKey, TxTimestampOrID, WalPos,
-    WriteRowStateMachine,
-    MVCC_META_KEY_PERSISTENT_TX_TS_MAX, MVCC_META_TABLE_NAME, SQLITE_SCHEMA_MVCC_TABLE_ID,
+    DeleteRowStateMachine, ExplicitCheckpointWait, IndexRowsEntry, MVTableId, MvStore, RowID,
+    RowKey, RowVersion, RowVersions, RunningCheckpoint, SortableIndexKey, TxTimestampOrID, WalPos,
+    WriteRowStateMachine, MVCC_META_KEY_PERSISTENT_TX_TS_MAX, MVCC_META_TABLE_NAME,
+    SQLITE_SCHEMA_MVCC_TABLE_ID,
 };
+use crate::mvcc::persistent_storage::LogicalLogHold;
 use crate::mvcc::sqlite_schema_row::{
     types_table_root_page, SqliteSchemaRow, SQLITE_SCHEMA_COLUMN_COUNT,
 };
-use crate::mvcc::persistent_storage::LogicalLogHold;
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
 use crate::mvcc::yield_points::{inject_transition_failure, inject_transition_yield};

@@ -2,8 +2,8 @@ use crate::alloc::{
     ConcurrentAllocator, DynAllocator, DynVec, TryReserveError, TursoAllocator, TursoVecInExt,
     ALLOC_ERR_MSG,
 };
-use crate::io::SharedBufferData;
 use crate::ast::SortOrder;
+use crate::io::SharedBufferData;
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::cursor::{counted_mvcc_iterator, static_iterator_hack, MvccIterator};
 use crate::mvcc::log_replicator::{LogReplicator, ReplicatedFrame};
@@ -4094,7 +4094,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
 fn frame_of(written: &SharedBufferData) -> Arc<[u8]> {
     let bytes = written.as_slice();
     match written {
-        SharedBufferData::Full(_) => Arc::from(&bytes[LOG_HDR_SIZE..]),
+        SharedBufferData::Full(_) | SharedBufferData::Owned(_) => Arc::from(&bytes[LOG_HDR_SIZE..]),
         SharedBufferData::View(_) => Arc::from(bytes),
     }
 }
@@ -9434,7 +9434,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         min_reader_mark: WalPos,
         drop_current_if_in_btree: bool,
     ) -> usize {
-        self.gc_chain_at_floor(versions, lwm, ckpt_max, min_reader_mark, drop_current_if_in_btree, true)
+        self.gc_chain_at_floor(
+            versions,
+            lwm,
+            ckpt_max,
+            min_reader_mark,
+            drop_current_if_in_btree,
+            true,
+        )
     }
 
     /// [`Self::gc_chain_now`] for an index chain. Its lone current copy is dropped only while no
@@ -9450,7 +9457,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         min_reader_mark: WalPos,
         drop_current_if_in_btree: bool,
     ) -> usize {
-        self.gc_chain_at_floor(versions, lwm, ckpt_max, min_reader_mark, drop_current_if_in_btree, false)
+        self.gc_chain_at_floor(
+            versions,
+            lwm,
+            ckpt_max,
+            min_reader_mark,
+            drop_current_if_in_btree,
+            false,
+        )
     }
 
     fn gc_chain_at_floor(

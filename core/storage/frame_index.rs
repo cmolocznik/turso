@@ -280,6 +280,8 @@ struct Writer {
     entries: Vec<usize>,
     /// The newest frame inserted (a frame at or below it is a rewind).
     high_water: u64,
+    /// Tables copied at growth (for tests and metrics).
+    table_copies: u64,
 }
 
 impl Writer {
@@ -289,6 +291,7 @@ impl Writer {
             live: Vec::new(),
             entries: vec![0; shards],
             high_water: 0,
+            table_copies: 0,
         }
     }
 
@@ -501,6 +504,11 @@ impl FrameIndex {
         self.writer.lock().nodes
     }
 
+    /// Tables copied at growth since the last clear.
+    pub fn table_copies(&self) -> u64 {
+        self.writer.lock().table_copies
+    }
+
     /// Test only: slots in all the shards' tables.
     #[cfg(test)]
     fn table_slots(&self) -> usize {
@@ -562,6 +570,7 @@ impl FrameIndex {
         if new_page && (writer.entries[shard_no] + 1) * 2 > table_ref.slots.len() {
             let (bigger, kept) = Self::grown(table_ref);
             writer.entries[shard_no] = kept;
+            writer.table_copies += 1;
             let old = shard
                 .table
                 .swap(Owned::new(bigger), Ordering::AcqRel, guard);
@@ -1135,6 +1144,11 @@ mod tests {
             index.table_slots() <= 8192,
             "tombstones were dropped at growth: {} slots",
             index.table_slots()
+        );
+        assert!(
+            index.table_copies() < 2000,
+            "a table is copied when its slots run out, not at every insert: {} copies",
+            index.table_copies()
         );
         for frame in 1..=50u64 {
             assert_eq!(index.latest(frame, 0, 100), Some(frame));

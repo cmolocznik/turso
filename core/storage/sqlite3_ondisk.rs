@@ -1566,8 +1566,7 @@ impl BuildSharedWal {
                 initialized: AtomicBool::new(false),
             },
             runtime: WalSharedRuntime {
-                frame_cache: Arc::new(SpinLock::new(FxHashMap::default())),
-                frame_cache_high_water: AtomicU64::new(0),
+                frame_index: Arc::new(crate::storage::frame_index::FrameIndex::default()),
                 frame_pages: SpinLock::new(FramePages::default()),
                 write_grants: AtomicU64::new(0),
                 write_refusals: AtomicU64::new(0),
@@ -1582,8 +1581,6 @@ impl BuildSharedWal {
                 overflow_fallback_coverage: Arc::new(SpinLock::new(
                     OverflowFallbackCoverage::default(),
                 )),
-                #[cfg(test)]
-                frames_compared: AtomicU64::new(0),
             },
         }));
 
@@ -1992,23 +1989,29 @@ impl StreamingWalReader {
             return;
         }
         let wfs = self.wal_shared.read();
-        let mut frame_cache = wfs.runtime.frame_cache.lock();
-        for (page, mut frames) in state.pending_frames.drain() {
+        // The scan groups frames by page, in hash order: the index sorts them by frame and
+        // refuses a batch that would rewind (recovery never does). Recovery populates the
+        // index directly (not via `cache_frame`); the index keeps the newest recovered frame as
+        // its high-water mark, so the first post-recovery rewind/slot-reuse is still detected.
+        let mut recovered: Vec<(u64, u64)> = Vec::new();
+        for (page, frames) in state.pending_frames.drain() {
             // Only include frames up to last valid commit
-            frames.retain(|&f| f <= state.last_valid_frame);
-            if !frames.is_empty() {
-                frame_cache.entry(page).or_default().extend(frames);
-            }
+            recovered.extend(
+                frames
+                    .into_iter()
+                    .filter(|&f| f <= state.last_valid_frame)
+                    .map(|f| (page, f)),
+            );
         }
+        let inserted = wfs.runtime.frame_index.insert_recovered(recovered);
+        turso_assert!(
+            inserted.is_ok(),
+            "the frame index refused recovered frames",
+            {"error": format!("{inserted:?}")}
+        );
         wfs.metadata
             .max_frame
             .store(state.last_valid_frame, Ordering::Release);
-        // Recovery populates `frame_cache` directly (not via `cache_frame`), so
-        // seed the high-water with the recovered frames; otherwise the first
-        // post-recovery rewind/slot-reuse could go undetected.
-        wfs.runtime
-            .frame_cache_high_water
-            .fetch_max(state.last_valid_frame, Ordering::AcqRel);
     }
 
     /// Finalizes the loading process
@@ -2024,11 +2027,7 @@ impl StreamingWalReader {
 
         let max_frame = st.last_valid_frame;
         if max_frame > 0 {
-            let mut frame_cache = wfs.runtime.frame_cache.lock();
-            for frames in frame_cache.values_mut() {
-                frames.retain(|&f| f <= max_frame);
-            }
-            frame_cache.retain(|_, frames| !frames.is_empty());
+            wfs.runtime.frame_index.truncate_from(max_frame + 1);
             let header = wfs.metadata.wal_header.lock();
             wfs.runtime.overflow_fallback_coverage.lock().record(
                 header.checkpoint_seq,
@@ -2751,9 +2750,8 @@ mod tests {
         // checksum should only include committed frame.
         assert_ne!(guard.metadata.last_checksum, after_frame3_checksum);
 
-        let frame_cache = guard.runtime.frame_cache.lock();
-        assert_eq!(frame_cache.get(&1), Some(&vec![1u64]));
-        assert!(frame_cache.get(&2).is_none());
+        assert_eq!(guard.runtime.frame_index.all_frames(), vec![(1, 1)]);
+        assert_eq!(guard.runtime.frame_index.latest(2, 0, u64::MAX), None);
     }
 
     #[quickcheck_macros::quickcheck]

@@ -74,6 +74,11 @@ struct Node {
     /// `page << 32 | prev`: the page this frame holds and the node of the page's previous (older)
     /// frame, as an arena index plus one (0 for none).
     link: AtomicU64,
+    /// `depth << 32 | jump`: this node's place in its page's chain (the first frame is 1), and a
+    /// second, longer link to an older node chosen by the skew-binary rule, so a search for the
+    /// newest frame at or below a bound takes a logarithmic number of steps, not one per frame
+    /// the page has since been written.
+    skip: AtomicU64,
 }
 
 impl Node {
@@ -81,7 +86,16 @@ impl Node {
         Node {
             frame: AtomicU64::new(0),
             link: AtomicU64::new(0),
+            skip: AtomicU64::new(0),
         }
+    }
+
+    fn depth(&self) -> u32 {
+        (self.skip.load(Ordering::Relaxed) >> 32) as u32
+    }
+
+    fn jump(&self) -> u32 {
+        self.skip.load(Ordering::Relaxed) as u32
     }
 
     fn frame(&self) -> u64 {
@@ -205,24 +219,37 @@ impl Generation {
         &self.shards[shard_of(page, self.shards.len())]
     }
 
-    /// The newest frame of `page` at or below `max_frame` and at or above `min_frame`.
-    fn latest(&self, page: u32, min_frame: u64, max_frame: u64, guard: &Guard) -> Option<u64> {
+    /// The newest frame of `page` at or below `max_frame` and at or above `min_frame`; `visited`
+    /// counts the chain nodes looked at.
+    fn latest(
+        &self,
+        page: u32,
+        min_frame: u64,
+        max_frame: u64,
+        guard: &Guard,
+        visited: &mut usize,
+    ) -> Option<u64> {
         let table = self.shard(page).table.load(Ordering::Acquire, guard);
         // SAFETY: a table is freed only by `defer_destroy` under the epoch, after it was
         // replaced, and `guard` pins the epoch for as long as this reference lives.
         let table = unsafe { table.as_ref() }.expect("a shard always has a table");
         let (_, slot) = table.probe(page);
-        if slot == 0 {
-            return None;
-        }
         let mut next = slot as u32;
         while next != 0 {
+            *visited += 1;
             let node = self.arena.get(next - 1);
             let frame = node.frame();
             if frame <= max_frame {
                 return (frame >= min_frame).then_some(frame);
             }
-            next = node.prev();
+            // Frames fall along the chain: when the long link's frame is still above the bound,
+            // everything between is too, so take it; otherwise step to the previous frame.
+            let jump = node.jump();
+            next = if jump != 0 && self.arena.get(jump - 1).frame() > max_frame {
+                jump
+            } else {
+                node.prev()
+            };
         }
         None
     }
@@ -275,6 +302,10 @@ pub struct FrameIndex {
     generation: Atomic<Generation>,
     shards: usize,
     writer: Mutex<Writer>,
+    /// Test only: chain nodes examined by `latest` and `iter_latest`, so a test can assert that a
+    /// path does no work and that a search takes few steps.
+    #[cfg(test)]
+    examined: AtomicU64,
 }
 
 impl Default for FrameIndex {
@@ -291,7 +322,15 @@ impl FrameIndex {
             generation: Atomic::new(Generation::new(shards)),
             shards,
             writer: Mutex::new(Writer::new(shards)),
+            #[cfg(test)]
+            examined: AtomicU64::new(0),
         }
+    }
+
+    /// Test only: the chain nodes examined since the last call.
+    #[cfg(test)]
+    pub(crate) fn take_examined_for_tests(&self) -> u64 {
+        self.examined.swap(0, Ordering::Relaxed)
     }
 
     fn page(page: u64) -> Result<u32, IndexError> {
@@ -309,7 +348,11 @@ impl FrameIndex {
         // SAFETY: a generation is freed only by `defer_destroy` after it was replaced; `guard`
         // pins the epoch for as long as this reference lives.
         let generation = unsafe { generation.as_ref() }.expect("an index always has a generation");
-        generation.latest(page, min_frame, max_frame, &guard)
+        let mut visited = 0;
+        let found = generation.latest(page, min_frame, max_frame, &guard, &mut visited);
+        #[cfg(test)]
+        self.examined.fetch_add(visited as u64, Ordering::Relaxed);
+        found
     }
 
     /// The newest frame of every page within `min_frame..=max_frame`, by page number.
@@ -330,7 +373,11 @@ impl FrameIndex {
                 }
                 let page = (slot >> 32) as u32;
                 // A tombstone (an empty chain) answers None and is skipped.
-                if let Some(frame) = generation.latest(page, min_frame, max_frame, &guard) {
+                let mut visited = 0;
+                let found = generation.latest(page, min_frame, max_frame, &guard, &mut visited);
+                #[cfg(test)]
+                self.examined.fetch_add(visited as u64, Ordering::Relaxed);
+                if let Some(frame) = found {
                     out.push((page as u64, frame));
                 }
             }
@@ -529,10 +576,35 @@ impl FrameIndex {
         }
         let prev = slot as u32;
         let index = writer.nodes;
+        // The skew-binary rule: with `p` the previous node, `j` its long link and `jj` that
+        // node's, this node's long link is `jj` when the two gaps are equal and `p` otherwise.
+        let depth_of = |n: u32| {
+            if n == 0 {
+                0
+            } else {
+                generation.arena.get(n - 1).depth()
+            }
+        };
+        let jump_of = |n: u32| {
+            if n == 0 {
+                0
+            } else {
+                generation.arena.get(n - 1).jump()
+            }
+        };
+        let (depth, jump) = {
+            let j = jump_of(prev);
+            let jj = jump_of(j);
+            let gap_p = depth_of(prev) - depth_of(j);
+            let gap_j = depth_of(j) - depth_of(jj);
+            (depth_of(prev) + 1, if gap_p == gap_j { jj } else { prev })
+        };
         let node = generation.arena.get_or_make(index);
         node.frame.store(frame, Ordering::Relaxed);
         node.link
             .store(((page as u64) << 32) | prev as u64, Ordering::Relaxed);
+        node.skip
+            .store(((depth as u64) << 32) | jump as u64, Ordering::Relaxed);
         writer.nodes += 1;
         // Publish: one Release store of the whole slot makes the node's fields visible to a
         // reader that loads the slot (Acquire), and shows a new page together with its head.
@@ -949,6 +1021,37 @@ mod tests {
                     "round {round} step {step}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_lookup_in_a_long_chain_takes_a_logarithmic_number_of_steps() {
+        for frames in [10u64, 100, 1000, 5000, 100_000] {
+            let index = FrameIndex::default();
+            for frame in 1..=frames {
+                index.insert(7, frame).unwrap();
+            }
+            index.take_examined_for_tests();
+            let mut worst = 0;
+            let mut total = 0;
+            let probes = (1..=frames).step_by((frames / 997).max(1) as usize);
+            let mut count = 0;
+            for bound in probes {
+                assert_eq!(index.latest(7, 0, bound), Some(bound));
+                let steps = index.take_examined_for_tests();
+                worst = worst.max(steps);
+                total += steps;
+                count += 1;
+            }
+            let log = u64::from(frames.ilog2() + 1);
+            println!(
+                "{frames} frames: worst {worst} steps, mean {:.1}, log2 {log}",
+                total as f64 / count as f64
+            );
+            assert!(
+                worst <= 3 * log,
+                "{frames} frames: {worst} steps against log2 {log}"
+            );
         }
     }
 

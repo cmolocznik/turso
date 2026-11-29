@@ -18,7 +18,6 @@ pub use btree::{BTreeWriteYieldPoint, BTREE_WRITE_YIELD_FAMILY};
 pub(crate) mod buffer_pool;
 #[cfg(feature = "shared_cache")]
 pub mod cache_pool;
-#[cfg(feature = "shared_cache")]
 pub mod frame_index;
 #[cfg(feature = "shared_cache")]
 pub mod shared_page_cache;

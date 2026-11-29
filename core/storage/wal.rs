@@ -6,7 +6,7 @@ use crate::sync::OnceLock;
 use crate::types::IOResultOr;
 use crate::{turso_assert, turso_assert_greater_than, turso_debug_assert};
 use branches::mark_unlikely;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use std::array;
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroUsize;
@@ -20,6 +20,7 @@ use std::fmt::{Debug, Formatter};
 use std::{fmt, sync::Arc};
 
 use super::buffer_pool::BufferPool;
+use super::frame_index::FrameIndex;
 use super::pager::{PageRef, Pager};
 use super::sqlite3_ondisk::{
     self, checksum_wal, DatabaseHeader, WalHeader, WAL_MAGIC_BE, WAL_MAGIC_LE,
@@ -564,6 +565,13 @@ trait WalCoordination: Debug + Send + Sync {
     /// Load the current authoritative WAL snapshot.
     fn load_snapshot(&self) -> WalSnapshot;
 
+    /// Whether a lookup must first make sure the process-local frame index covers the reader's
+    /// snapshot (`ensure_local_frame_cache_covers`): only a backend whose local index can be
+    /// partial. Asked on every first get, so it must not lock.
+    fn needs_frame_index_coverage_check(&self) -> bool {
+        false
+    }
+
     /// Ensure any process-local fallback cache is complete for `snapshot`.
     fn ensure_local_frame_cache_covers(
         &self,
@@ -1022,12 +1030,19 @@ pub trait Wal: Debug + Send + Sync {
 #[derive(Debug)]
 struct InProcessWalCoordination {
     shared: Arc<RwLock<WalFileShared>>,
+    /// The frame index, held directly so a lookup never takes `shared`'s lock (it is the same
+    /// index `WalSharedRuntime` holds; a restore swaps its generation in place, never the `Arc`).
+    frame_index: Arc<FrameIndex>,
 }
 
 impl InProcessWalCoordination {
     /// Build the in-process coordination backend over the existing shared WAL state.
     fn new(shared: Arc<RwLock<WalFileShared>>) -> Self {
-        Self { shared }
+        let frame_index = shared.read().runtime.frame_index.clone();
+        Self {
+            shared,
+            frame_index,
+        }
     }
 
     #[cfg(test)]
@@ -1185,29 +1200,16 @@ impl WalCoordination for InProcessWalCoordination {
         max_frame: u64,
         frame_watermark: Option<u64>,
     ) -> Option<u64> {
-        let shared = self.shared.read();
-        let frame_cache = shared.runtime.frame_cache.lock();
-        let range = frame_watermark
-            .map(|x| 0..=x)
-            .unwrap_or(min_frame..=max_frame);
-        let result = frame_cache
-            .get(&page_id)
-            .and_then(|frames| shared.runtime.latest_frame_in_range(frames, &range));
-        result
+        // No lock, no shared store: see `FrameIndex`.
+        let (min, max) = match frame_watermark {
+            Some(watermark) => (0, watermark),
+            None => (min_frame, max_frame),
+        };
+        self.frame_index.latest(page_id, min, max)
     }
 
     fn iter_latest_frames(&self, min_frame: u64, max_frame: u64) -> Vec<(u64, u64)> {
-        let shared = self.shared.read();
-        let frame_cache = shared.runtime.frame_cache.lock();
-        let mut list = Vec::with_capacity(frame_cache.len());
-        let range = min_frame..=max_frame;
-        for (&page_id, frames) in frame_cache.iter() {
-            if let Some(frame_id) = shared.runtime.latest_frame_in_range(frames, &range) {
-                list.push((page_id, frame_id));
-            }
-        }
-        list.sort_unstable_by_key(|&(page_id, _)| page_id);
-        list
+        self.frame_index.iter_latest(min_frame, max_frame)
     }
 
     fn read_changes(&self, from: WalSnapshot, epoch: u64, to: WalSnapshot) -> (ReadChanges, u64) {
@@ -1582,69 +1584,37 @@ impl WalCoordination for InProcessWalCoordination {
     }
 
     fn cache_frame(&self, page_id: u64, frame_id: u64) {
-        let shared = self.shared.read();
-        let mut frame_cache = shared.runtime.frame_cache.lock();
-        // Frame-slot reuse / append-position rewind guard. Within a WAL
-        // generation frames are appended with strictly increasing numbers, so
-        // a `frame_id` that does not exceed the current high-water means the
-        // slots from `frame_id` upward are being overwritten: by frames from a
-        // prior uncommitted/aborted append that was never rolled back out of
-        // the cache, or by another connection reusing the slots after a
-        // rewind. Drop every stale `page -> frame` mapping for those slots
-        // before recording the new one, otherwise `find_frame` can return a
-        // frame slot that now physically holds a different page (corruption).
-        // (Per-page frame lists are kept ascending, so popping the tail
-        // `>= frame_id` removes exactly the overwritten suffix.)
-        let high_water = shared
+        // The index keeps the frame-slot reuse / append-position rewind guard: within a WAL
+        // generation frames are appended with strictly increasing numbers, so a `frame_id` that
+        // does not exceed the newest recorded means the slots from `frame_id` upward are being
+        // overwritten (by frames from a prior uncommitted/aborted append that was never rolled
+        // back, or by another connection reusing the slots after a rewind); it drops every
+        // stale `page -> frame` mapping for those slots before recording the new one, otherwise
+        // `find_frame` could return a slot that now physically holds a different page.
+        let recorded = self.frame_index.insert(page_id, frame_id);
+        turso_assert!(
+            recorded.is_ok(),
+            "the frame index refused a frame",
+            {"page_id": page_id, "frame_id": frame_id, "error": format!("{recorded:?}")}
+        );
+        self.shared
+            .read()
             .runtime
-            .frame_cache_high_water
-            .load(Ordering::Acquire);
-        if frame_id <= high_water {
-            frame_cache.retain(|_page_id, frames| {
-                while frames.last().is_some_and(|&frame| frame >= frame_id) {
-                    frames.pop();
-                }
-                !frames.is_empty()
-            });
-        }
-        match frame_cache.get_mut(&page_id) {
-            Some(frames) => {
-                frames.push(frame_id);
-            }
-            None => {
-                frame_cache.insert(page_id, vec![frame_id]);
-            }
-        }
-        shared.runtime.frame_pages.lock().record(page_id, frame_id);
-        shared
-            .runtime
-            .frame_cache_high_water
-            .store(frame_id, Ordering::Release);
+            .frame_pages
+            .lock()
+            .record(page_id, frame_id);
     }
 
     fn rollback_cache(&self, max_frame: u64) {
-        let shared = self.shared.read();
-        let mut frame_cache = shared.runtime.frame_cache.lock();
-        frame_cache.retain(|_page_id, frames| {
-            while frames.last().is_some_and(|&frame| frame > max_frame) {
-                frames.pop();
-            }
-            !frames.is_empty()
-        });
-        shared.runtime.frame_pages.lock().rollback(max_frame);
-        // Keep the high-water consistent with the truncation so a subsequent
-        // append at `max_frame + 1` is not misread as a rewind.
-        if shared
+        // Drops every frame above `max_frame`; the index lowers its newest-frame mark with it,
+        // so a subsequent append at `max_frame + 1` is not misread as a rewind.
+        self.frame_index.truncate_from(max_frame + 1);
+        self.shared
+            .read()
             .runtime
-            .frame_cache_high_water
-            .load(Ordering::Acquire)
-            > max_frame
-        {
-            shared
-                .runtime
-                .frame_cache_high_water
-                .store(max_frame, Ordering::Release);
-        }
+            .frame_pages
+            .lock()
+            .rollback(max_frame);
     }
 
     fn should_checkpoint_on_close(&self) -> bool {
@@ -1813,29 +1783,14 @@ impl ShmWalCoordination {
         let mut shared = self.shared.write();
         Self::install_local_snapshot(&mut shared, snapshot, true);
         shared.metadata.initialized.store(false, Ordering::Release);
-        shared.runtime.frame_cache.lock().clear();
+        shared.runtime.frame_index.clear();
         shared.runtime.frame_pages.lock().forget();
-        shared
-            .runtime
-            .frame_cache_high_water
-            .store(0, Ordering::Release);
         shared.runtime.overflow_fallback_coverage.lock().clear();
     }
 
     fn sync_authority_frames_from_local(&self) {
-        let entries = {
-            let shared = self.shared.read();
-            let frame_cache = shared.runtime.frame_cache.lock();
-            let mut entries = Vec::new();
-            for (&page_id, frames) in frame_cache.iter() {
-                for &frame_id in frames {
-                    entries.push((frame_id, page_id));
-                }
-            }
-            entries
-        };
-        let mut entries = entries;
-        entries.sort_unstable();
+        // Every live (frame, page), by frame.
+        let entries = self.shared.read().runtime.frame_index.all_frames();
         for (frame_id, page_id) in entries {
             self.authority.record_frame(page_id, frame_id);
         }
@@ -2109,12 +2064,8 @@ impl ShmWalCoordination {
             let mut shared = self.shared.write();
             Self::install_local_snapshot(&mut shared, restarted, true);
             shared.metadata.initialized.store(false, Ordering::Release);
-            shared.runtime.frame_cache.lock().clear();
+            shared.runtime.frame_index.clear();
             shared.runtime.frame_pages.lock().forget();
-            shared
-                .runtime
-                .frame_cache_high_water
-                .store(0, Ordering::Release);
             shared.runtime.overflow_fallback_coverage.lock().clear();
             turso_assert!(
                 shared.runtime.read_locks[0].get_value() == 0,
@@ -2177,6 +2128,11 @@ impl WalCoordination for ShmWalCoordination {
             checkpoint_seq: snapshot.checkpoint_seq,
             transaction_count: snapshot.transaction_count,
         }
+    }
+
+    fn needs_frame_index_coverage_check(&self) -> bool {
+        // The check returns at once unless the shared index overflowed.
+        self.authority.frame_index_overflowed()
     }
 
     fn ensure_local_frame_cache_covers(
@@ -3290,23 +3246,13 @@ pub struct WalSharedMetadata {
 
 /// Process-local coordination and caches layered around the shared WAL metadata.
 pub struct WalSharedRuntime {
-    // Frame cache maps a Page to all the frames it has stored in WAL in ascending order.
-    // This is to easily find the frame it must checkpoint each connection if a checkpoint is
-    // necessary.
-    // One difference between SQLite and limbo is that we will never support multi process, meaning
-    // we don't need WAL's index file. So we can do stuff like this without shared memory.
-    // TODO: this will need refactoring because this is incredible memory inefficient.
-    pub frame_cache: Arc<SpinLock<FxHashMap<u64, Vec<u64>>>>,
-    /// Highest frame number currently recorded in `frame_cache` for the active
-    /// WAL generation. Used to detect frame-slot reuse / append-position
-    /// rewinds: within a generation frames are appended with strictly
-    /// increasing numbers, so caching a frame that is not above this watermark
-    /// means the slots from that frame upward are being overwritten and any
-    /// stale `page -> frame` mappings for them must be purged (otherwise
-    /// `find_frame` can return a frame slot that now holds a different page).
-    /// Only read/written while holding the `frame_cache` lock.
-    pub frame_cache_high_water: AtomicU64,
-    /// The page each frame holds, kept beside `frame_cache` and changed under its lock.
+    /// Maps a page to the frames it has stored in the WAL, newest first, with lock-free reads
+    /// (see `FrameIndex`): a first get of a page never takes a lock or writes shared memory.
+    /// It also keeps the newest recorded frame (the frame-slot reuse / append-position rewind
+    /// guard). Shared by `Arc` with the coordination backends: a restore swaps its generation in
+    /// place, never the `Arc`.
+    pub frame_index: Arc<FrameIndex>,
+    /// The page each frame holds, kept beside `frame_index`.
     pub frame_pages: SpinLock<FramePages>,
     /// How many times a connection of this process took the write lock, and how many times one
     /// was refused it because another held it.
@@ -3340,32 +3286,9 @@ pub struct WalSharedRuntime {
     /// Increments on each checkpoint, used to prevent stale cached pages being used for
     /// backfilling.
     pub epoch: AtomicU32,
-    /// Tracks how far the process-local `frame_cache` is known to be complete
+    /// Tracks how far the process-local frame index is known to be complete
     /// for overflow fallback in the current WAL generation.
     pub overflow_fallback_coverage: Arc<SpinLock<OverflowFallbackCoverage>>,
-    #[cfg(test)]
-    pub(crate) frames_compared: AtomicU64,
-}
-
-impl WalSharedRuntime {
-    fn latest_frame_in_range(
-        &self,
-        frames: &[u64],
-        range: &std::ops::RangeInclusive<u64>,
-    ) -> Option<u64> {
-        let end = frames.partition_point(|&frame| {
-            #[cfg(test)]
-            self.frames_compared.fetch_add(1, Ordering::Relaxed);
-            frame <= *range.end()
-        });
-        let frame = *frames[..end].last()?;
-        range.contains(&frame).then_some(frame)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn take_frames_compared_for_tests(&self) -> u64 {
-        self.frames_compared.swap(0, Ordering::Relaxed)
-    }
 }
 
 /// What a connection's read finds changed since its previous read, for its page cache.
@@ -3590,7 +3513,7 @@ impl fmt::Debug for WalFileShared {
             .field("min_frame", &self.metadata.min_frame)
             .field("max_frame", &self.metadata.max_frame)
             .field("nbackfills", &self.metadata.nbackfills)
-            .field("frame_cache", &self.runtime.frame_cache)
+            .field("frame_index", &self.runtime.frame_index)
             .field("last_checksum", &self.metadata.last_checksum)
             // Excluding `file`, `read_locks`, and `write_lock`
             .finish()
@@ -4621,11 +4544,15 @@ impl Wal for WalFile {
         //
         // if it's not, than pages from WAL range [frame_watermark..nBackfill] are already in the DB file,
         // and in case if page first occurrence in WAL was after frame_watermark - we will be unable to read proper previous version of the page
-        let nbackfills = self.load_coordination_snapshot().nbackfills;
-        if frame_watermark.is_some_and(|watermark| watermark < nbackfills) {
-            return Err(LimboError::InvalidArgument(format!(
-                "frame_watermark {frame_watermark:?} is smaller than WAL backfill amount {nbackfills}"
-            )));
+        //
+        // Only a watermark needs it: a lookup without one does not take the shared snapshot.
+        if let Some(watermark) = frame_watermark {
+            let nbackfills = self.load_coordination_snapshot().nbackfills;
+            if watermark < nbackfills {
+                return Err(LimboError::InvalidArgument(format!(
+                    "frame_watermark {frame_watermark:?} is smaller than WAL backfill amount {nbackfills}"
+                )));
+            }
         }
 
         // A fully backfilled snapshot (max_frame < min_frame, that is
@@ -4646,16 +4573,20 @@ impl Wal for WalFile {
         }
         let min_frame = self.min_frame.load(Ordering::Acquire);
         let max_frame = self.max_frame.load(Ordering::Acquire);
-        self.coordination.ensure_local_frame_cache_covers(
-            &self.io,
-            WalSnapshot {
-                max_frame,
-                nbackfills: self.min_frame.load(Ordering::Acquire).saturating_sub(1),
-                last_checksum: self.last_checksum(),
-                checkpoint_seq: self.coordination.wal_header().checkpoint_seq,
-                transaction_count: self.transaction_count.load(Ordering::Acquire),
-            },
-        )?;
+        // Only a backend whose local index can be partial has anything to check (and building
+        // the snapshot for it takes the shared header's lock): not every lookup pays for it.
+        if self.coordination.needs_frame_index_coverage_check() {
+            self.coordination.ensure_local_frame_cache_covers(
+                &self.io,
+                WalSnapshot {
+                    max_frame,
+                    nbackfills: self.min_frame.load(Ordering::Acquire).saturating_sub(1),
+                    last_checksum: self.last_checksum(),
+                    checkpoint_seq: self.coordination.wal_header().checkpoint_seq,
+                    transaction_count: self.transaction_count.load(Ordering::Acquire),
+                },
+            )?;
+        }
         tracing::debug!(
             "find_frame(page_id={}, frame_watermark={:?}): min_frame={}, max_frame={}",
             page_id,
@@ -7005,8 +6936,7 @@ impl WalFileShared {
                 initialized: AtomicBool::new(wal_is_initialized),
             },
             runtime: WalSharedRuntime {
-                frame_cache: Arc::new(SpinLock::new(FxHashMap::default())),
-                frame_cache_high_water: AtomicU64::new(0),
+                frame_index: Arc::new(FrameIndex::default()),
                 frame_pages: SpinLock::new(FramePages::default()),
                 write_grants: AtomicU64::new(0),
                 write_refusals: AtomicU64::new(0),
@@ -7021,8 +6951,6 @@ impl WalFileShared {
                 overflow_fallback_coverage: Arc::new(SpinLock::new(
                     OverflowFallbackCoverage::default(),
                 )),
-                #[cfg(test)]
-                frames_compared: AtomicU64::new(0),
             },
         };
         Ok(Arc::new(RwLock::new(shared)))
@@ -7092,8 +7020,7 @@ impl WalFileShared {
                 initialized: AtomicBool::new(false),
             },
             runtime: WalSharedRuntime {
-                frame_cache: Arc::new(SpinLock::new(FxHashMap::default())),
-                frame_cache_high_water: AtomicU64::new(0),
+                frame_index: Arc::new(FrameIndex::default()),
                 frame_pages: SpinLock::new(FramePages::default()),
                 write_grants: AtomicU64::new(0),
                 write_refusals: AtomicU64::new(0),
@@ -7108,8 +7035,6 @@ impl WalFileShared {
                 overflow_fallback_coverage: Arc::new(SpinLock::new(
                     OverflowFallbackCoverage::default(),
                 )),
-                #[cfg(test)]
-                frames_compared: AtomicU64::new(0),
             },
         }
     }
@@ -7140,8 +7065,7 @@ impl WalFileShared {
                 initialized: AtomicBool::new(false),
             },
             runtime: WalSharedRuntime {
-                frame_cache: Arc::new(SpinLock::new(FxHashMap::default())),
-                frame_cache_high_water: AtomicU64::new(0),
+                frame_index: Arc::new(FrameIndex::default()),
                 frame_pages: SpinLock::new(FramePages::default()),
                 write_grants: AtomicU64::new(0),
                 write_refusals: AtomicU64::new(0),
@@ -7156,8 +7080,6 @@ impl WalFileShared {
                 overflow_fallback_coverage: Arc::new(SpinLock::new(
                     OverflowFallbackCoverage::default(),
                 )),
-                #[cfg(test)]
-                frames_compared: AtomicU64::new(0),
             },
         };
         Ok(Arc::new(RwLock::new(shared)))
@@ -7200,14 +7122,11 @@ impl WalFileShared {
             self.metadata.initialized.store(false, Ordering::Release);
         }
 
-        self.runtime.frame_cache.lock().clear();
+        self.runtime.frame_index.clear();
         self.runtime
             .frame_pages
             .lock()
             .restart(retired_seq, retired_max_frame);
-        self.runtime
-            .frame_cache_high_water
-            .store(0, Ordering::Release);
         // Read marks 1 to 4, which the restarting writer holds. Read mark 0 is the database
         // file's and stays 0: its readers read through the restart, as in SQLite's
         // `walRestartHdr`.
@@ -7233,16 +7152,13 @@ impl WalFileShared {
     #[cfg(feature = "conn_raw_api")]
     pub fn replace_after_external_restore(&mut self, restored: WalFileShared) {
         self.metadata = restored.metadata;
-        self.runtime.frame_cache = restored.runtime.frame_cache;
+        // The generation is swapped inside the index every coordination backend already holds,
+        // so each of them sees the restored frames at once, with no lock of theirs.
+        self.runtime
+            .frame_index
+            .replace_from(&restored.runtime.frame_index);
         self.runtime.frame_pages.lock().forget();
         self.runtime.file = restored.runtime.file;
-        self.runtime.frame_cache_high_water.store(
-            restored
-                .runtime
-                .frame_cache_high_water
-                .load(Ordering::Acquire),
-            Ordering::Release,
-        );
         self.runtime.epoch.store(
             restored.runtime.epoch.load(Ordering::Acquire),
             Ordering::Release,
@@ -7407,7 +7323,7 @@ pub mod test {
     fn replace_after_external_restore_preserves_lock_identity() {
         let shared = WalFileShared::new_noop();
         let restored = WalFileShared::new_noop();
-        let old_cache = Arc::downgrade(&shared.read().runtime.frame_cache);
+        let index_before = shared.read().runtime.frame_index.clone();
 
         let read_lock_ptrs = {
             let shared = shared.read();
@@ -7427,10 +7343,7 @@ pub mod test {
         {
             let restored = restored.read();
             restored.metadata.max_frame.store(42, Ordering::Release);
-            restored
-                .runtime
-                .frame_cache_high_water
-                .store(42, Ordering::Release);
+            restored.runtime.frame_index.insert(6, 42).unwrap();
             assert!(restored.runtime.read_locks[1].write());
             restored.runtime.read_locks[1].set_value_exclusive(99);
             restored.runtime.read_locks[1].unlock();
@@ -7441,15 +7354,17 @@ pub mod test {
         shared
             .write()
             .replace_after_external_restore(restored_state);
-        assert!(old_cache.upgrade().is_none());
+        // The index every coordination backend holds is the same object, now holding the
+        // restored generation.
+        assert!(Arc::ptr_eq(
+            &index_before,
+            &shared.read().runtime.frame_index
+        ));
 
         let shared = shared.read();
         assert_eq!(shared.metadata.max_frame.load(Ordering::Acquire), 42);
-        let high_water = shared
-            .runtime
-            .frame_cache_high_water
-            .load(Ordering::Acquire);
-        assert_eq!(high_water, 42);
+        assert_eq!(shared.runtime.frame_index.high_water(), 42);
+        assert_eq!(index_before.latest(6, 0, u64::MAX), Some(42));
         assert_eq!(shared.runtime.read_locks[1].get_value(), 7);
         for (idx, lock) in shared.runtime.read_locks.iter().enumerate() {
             assert_eq!(std::ptr::from_ref(lock), read_lock_ptrs[idx]);
@@ -7537,7 +7452,8 @@ pub mod test {
             db.shared_wal
                 .read()
                 .runtime
-                .take_frames_compared_for_tests()
+                .frame_index
+                .take_examined_for_tests()
         };
         frames_compared();
         let checkpoint = run_checkpoint_until_done(&pager, passive);
@@ -9765,26 +9681,6 @@ pub mod test {
     }
 
     #[test]
-    fn latest_frame_in_range_returns_the_newest_frame_inside_the_range() {
-        let shared = WalFileShared::new_noop();
-        let shared = shared.read();
-        let latest_frame_in_range = |frames: &[u64], range: &std::ops::RangeInclusive<u64>| {
-            shared.runtime.latest_frame_in_range(frames, range)
-        };
-        let frames = [2, 5, 9, 14];
-        assert_eq!(latest_frame_in_range(&frames, &(0..=20)), Some(14));
-        assert_eq!(latest_frame_in_range(&frames, &(0..=13)), Some(9));
-        assert_eq!(latest_frame_in_range(&frames, &(5..=8)), Some(5));
-        assert_eq!(latest_frame_in_range(&frames, &(9..=9)), Some(9));
-        assert_eq!(latest_frame_in_range(&frames, &(6..=8)), None);
-        assert_eq!(latest_frame_in_range(&frames, &(15..=20)), None);
-        assert_eq!(latest_frame_in_range(&frames, &(0..=1)), None);
-        let empty_range = std::ops::RangeInclusive::new(9, 5);
-        assert_eq!(latest_frame_in_range(&frames, &empty_range), None);
-        assert_eq!(latest_frame_in_range(&[], &(0..=20)), None);
-    }
-
-    #[test]
     fn in_process_frame_lookups_compare_few_frames_when_a_page_has_many_frames() {
         let shared = WalFileShared::new_noop();
         let coordination = make_test_coordination(&shared);
@@ -9792,8 +9688,10 @@ pub mod test {
         for frame_id in 1..=frame_count {
             coordination.cache_frame(7, frame_id);
         }
-        let max_frames_compared = 2 * u64::from(frame_count.ilog2() + 1);
-        let frames_compared = || shared.read().runtime.take_frames_compared_for_tests();
+        // A skew-binary search along the page's chain: logarithmic, a little over a binary
+        // search's steps.
+        let max_frames_compared = 3 * u64::from(frame_count.ilog2() + 1);
+        let frames_compared = || shared.read().runtime.frame_index.take_examined_for_tests();
         frames_compared();
 
         for (min_frame, max_frame) in [(1, 10), (500, 990)] {
@@ -9825,11 +9723,11 @@ pub mod test {
         {
             let guard = shared.write();
             guard.runtime.epoch.store(5, Ordering::Release);
-            guard.runtime.frame_cache.lock().extend([
-                (1, vec![1, 4, 8]),
-                (2, vec![2, 6]),
-                (3, vec![3]),
-            ]);
+            guard
+                .runtime
+                .frame_index
+                .insert_recovered(vec![(1, 1), (1, 4), (1, 8), (2, 2), (2, 6), (3, 3)])
+                .unwrap();
         }
 
         assert_eq!(coordination.load_snapshot(), snapshot);
@@ -9874,9 +9772,9 @@ pub mod test {
             guard.runtime.epoch.store(5, Ordering::Release);
             guard
                 .runtime
-                .frame_cache
-                .lock()
-                .extend([(1, vec![1, 4, 8]), (2, vec![2, 6])]);
+                .frame_index
+                .insert_recovered(vec![(1, 1), (1, 4), (1, 8), (2, 2), (2, 6)])
+                .unwrap();
         }
 
         coordination.publish_backfill(8);
@@ -9901,7 +9799,7 @@ pub mod test {
         for lock in &guard.runtime.read_locks[2..] {
             assert_eq!(lock.get_value(), READMARK_NOT_USED);
         }
-        assert!(guard.runtime.frame_cache.lock().is_empty());
+        assert_eq!(guard.runtime.frame_index.live_frames(), 0);
         assert!(!guard.metadata.initialized.load(Ordering::Acquire));
     }
 
@@ -9924,8 +9822,16 @@ pub mod test {
         assert_eq!(coordination.find_frame(7, 0, 5, None), Some(2));
         assert_eq!(coordination.iter_latest_frames(0, 5), vec![(7, 2), (9, 4)]);
         assert_eq!(
-            shared.read().runtime.frame_cache.lock().get(&7),
-            Some(&vec![2])
+            shared
+                .read()
+                .runtime
+                .frame_index
+                .all_frames()
+                .into_iter()
+                .filter(|(_, page)| *page == 7)
+                .collect::<Vec<_>>(),
+            vec![(2, 7)],
+            "page 7 has exactly the one frame"
         );
     }
 
@@ -10715,7 +10621,7 @@ pub mod test {
         );
         assert_eq!(shared.runtime.epoch.load(Ordering::Acquire), 5);
         assert!(!shared.metadata.initialized.load(Ordering::Acquire));
-        assert!(shared.runtime.frame_cache.lock().is_empty());
+        assert_eq!(shared.runtime.frame_index.live_frames(), 0);
     }
 
     #[cfg(host_shared_wal)]
@@ -10838,7 +10744,7 @@ pub mod test {
             .metadata
             .loaded_from_disk_scan
             .load(Ordering::Acquire));
-        assert!(shared.runtime.frame_cache.lock().is_empty());
+        assert_eq!(shared.runtime.frame_index.live_frames(), 0);
     }
 
     #[cfg(host_shared_wal)]
@@ -10864,7 +10770,7 @@ pub mod test {
             &open_test_db_file_for_wal(&io, &wal_path),
         )
         .unwrap();
-        assert!(shared.read().runtime.frame_cache.lock().is_empty());
+        assert_eq!(shared.read().runtime.frame_index.live_frames(), 0);
 
         let buffer_pool = BufferPool::begin_init(&io, BufferPool::TEST_ARENA_SIZE);
         buffer_pool.finalize_with_page_size(4096).unwrap();
@@ -10883,8 +10789,9 @@ pub mod test {
             matches!(wal.find_frame(7, None), Err(LimboError::Busy)),
             "page lookup must refuse the overflowed path instead of rescanning the WAL synchronously"
         );
-        assert!(
-            shared.read().runtime.frame_cache.lock().is_empty(),
+        assert_eq!(
+            shared.read().runtime.frame_index.live_frames(),
+            0,
             "refusing the overflow refresh must leave the local fallback cache untouched"
         );
 
@@ -10977,8 +10884,9 @@ pub mod test {
             .loaded_from_disk_scan
             .load(Ordering::Acquire));
         assert_eq!(
-            shared.runtime.frame_cache.lock().get(&7).cloned(),
-            Some(vec![1])
+            shared.runtime.frame_index.all_frames(),
+            vec![(1, 7)],
+            "page 7 has exactly the one frame"
         );
     }
 
@@ -11068,8 +10976,9 @@ pub mod test {
             .loaded_from_disk_scan
             .load(Ordering::Acquire));
         assert_eq!(
-            shared.runtime.frame_cache.lock().get(&7).cloned(),
-            Some(vec![1])
+            shared.runtime.frame_index.all_frames(),
+            vec![(1, 7)],
+            "page 7 has exactly the one frame"
         );
     }
 
@@ -11188,8 +11097,9 @@ pub mod test {
             !coordination.wal_is_initialized(),
             "preserving a newer zero-frame generation must require the first append to rewrite the WAL header"
         );
-        assert!(
-            shared.read().runtime.frame_cache.lock().is_empty(),
+        assert_eq!(
+            shared.read().runtime.frame_index.live_frames(),
+            0,
             "older WAL frames from a prior generation must not survive zero-frame authority recovery"
         );
     }
@@ -11610,7 +11520,7 @@ pub mod test {
             header.salt_2 = 23;
             header.checksum_1 = stale.last_checksum.0;
             header.checksum_2 = stale.last_checksum.1;
-            shared.runtime.frame_cache.lock().insert(7, vec![2]);
+            shared.runtime.frame_index.insert(7, 2).unwrap();
         }
 
         let (_authority_b, coordination_b) = make_test_shm_coordination(&shared_b, &shm_path);
@@ -11679,9 +11589,8 @@ pub mod test {
             header.salt_2 = 23;
             header.checksum_1 = authoritative.last_checksum.0;
             header.checksum_2 = authoritative.last_checksum.1;
-            let mut frame_cache = shared.runtime.frame_cache.lock();
-            frame_cache.insert(7, vec![2]);
-            frame_cache.insert(9, vec![5]);
+            shared.runtime.frame_index.insert(7, 2).unwrap();
+            shared.runtime.frame_index.insert(9, 5).unwrap();
         }
 
         let (_authority_b, coordination_b) = make_test_shm_coordination(&shared_b, &shm_path);
@@ -11759,8 +11668,8 @@ pub mod test {
             header.salt_2 = 23;
             header.checksum_1 = authoritative.last_checksum.0;
             header.checksum_2 = authoritative.last_checksum.1;
-            shared.runtime.frame_cache.lock().insert(7, vec![2]);
-            shared.runtime.frame_cache.lock().insert(9, vec![5]);
+            shared.runtime.frame_index.insert(7, 2).unwrap();
+            shared.runtime.frame_index.insert(9, 5).unwrap();
         }
 
         let (authority, coordination_b) = make_test_shm_coordination(&shared_b, &shm_path);

@@ -244,7 +244,11 @@ impl CachePool {
     /// The Database to ask for bytes for `requester`, with the most it may be asked for: never
     /// one the floors protect, never one with nothing evictable; cold first, then by distance
     /// above the floor.
-    fn pick_victim(&self, requester: &DbNode) -> Option<(Arc<DbNode>, u64)> {
+    fn pick_victim(
+        &self,
+        requester: &DbNode,
+        asked_in_vain: &[Arc<DbNode>],
+    ) -> Option<(Arc<DbNode>, u64)> {
         let now = self.now();
         let orgs = self.orgs.read();
         let mut best: Option<Candidate> = None;
@@ -263,7 +267,9 @@ impl CachePool {
             let org_excess = org_used.saturating_sub(org.cfg.floor) as u128;
             let dbs = org.dbs.read();
             for db in dbs.iter() {
-                if std::ptr::eq(Arc::as_ptr(db), requester as *const DbNode) {
+                if std::ptr::eq(Arc::as_ptr(db), requester as *const DbNode)
+                    || asked_in_vain.iter().any(|asked| Arc::ptr_eq(asked, db))
+                {
                     continue;
                 }
                 let evictable = db
@@ -301,22 +307,24 @@ impl CachePool {
     /// Takes `need` bytes back from others for `requester`; returns the bytes freed.
     fn make_room(&self, requester: &DbNode, need: u64) -> u64 {
         let mut freed = 0;
+        // Members that had nothing to give when asked: not asked again in this admission (their
+        // hint is theirs to keep: pages unpin, and they can give later).
+        let mut asked_in_vain: Vec<Arc<DbNode>> = Vec::new();
         for _ in 0..MAX_ROUNDS {
             if freed >= need {
                 break;
             }
             // The pool's locks are released before the victim is asked.
-            let Some((victim, allowance)) = self.pick_victim(requester) else {
+            let Some((victim, allowance)) = self.pick_victim(requester, &asked_in_vain) else {
                 break;
             };
             let Some(member) = victim.member.upgrade() else {
-                victim.evictable.store(0, Ordering::Release);
+                asked_in_vain.push(victim);
                 continue;
             };
             let got = member.evict_bytes((need - freed).min(allowance), allowance);
             if got == 0 {
-                // It has nothing it can give right now: not a candidate until its hint says so.
-                victim.evictable.store(0, Ordering::Release);
+                asked_in_vain.push(victim);
             }
             freed += got;
         }
@@ -632,10 +640,15 @@ mod tests {
     struct Mock {
         handle: OnceLock<DbHandle>,
         clean: AtomicU64,
+        /// While set, every page is pinned: asked to evict, it gives nothing.
+        pinned: crate::sync::atomic::AtomicBool,
     }
 
     impl PoolMember for Mock {
         fn evict_bytes(&self, want: u64, limit: u64) -> u64 {
+            if self.pinned.load(Ordering::Acquire) {
+                return 0;
+            }
             let want = want.min(limit);
             let handle = self.handle.get().expect("registered");
             let mut clean = self.clean.load(Ordering::Acquire);
@@ -693,6 +706,7 @@ mod tests {
         let mock = Arc::new(Mock {
             handle: OnceLock::new(),
             clean: AtomicU64::new(0),
+            pinned: Default::default(),
         });
         let member: Weak<dyn PoolMember> = Arc::downgrade(&mock) as Weak<dyn PoolMember>;
         let handle = org
@@ -1111,6 +1125,7 @@ mod tests {
             let inner = Arc::new(Mock {
                 handle: OnceLock::new(),
                 clean: AtomicU64::new(0),
+                pinned: Default::default(),
             });
             let busy = Arc::new(Busy {
                 pool,
@@ -1139,6 +1154,67 @@ mod tests {
             Ok(Admission::Granted),
             "evicting while another registers must not deadlock"
         );
+    }
+
+    #[test]
+    fn a_database_whose_pages_were_pinned_lends_again_once_they_unpin() {
+        let pool = pool(100 * MIB);
+        let a = org(&pool, 0, 100 * MIB);
+        let b = org(&pool, 0, 100 * MIB);
+        let lender = db(&a, 0, 100 * MIB);
+        let asker = db(&b, 0, 100 * MIB);
+        assert_eq!(lender.load(100 * MIB), Admission::Granted);
+        lender.pinned.store(true, Ordering::Release);
+        assert_eq!(asker.load(10 * MIB), Admission::Refused(Refusal::PoolFull));
+        // The readers finish: nothing told the pool, yet the next admission can take from it.
+        lender.pinned.store(false, Ordering::Release);
+        assert_eq!(asker.load(10 * MIB), Admission::Granted);
+        assert_eq!(lender.handle.get().unwrap().tier1(), 90 * MIB);
+    }
+
+    #[test]
+    fn a_member_that_gives_nothing_is_passed_over_for_the_next_victim() {
+        let pool = pool(100 * MIB);
+        let a = org(&pool, 0, 100 * MIB);
+        let b = org(&pool, 0, 100 * MIB);
+        let c = org(&pool, 0, 100 * MIB);
+        let stuck = db(&a, 0, 100 * MIB);
+        let lender = db(&b, 0, 100 * MIB);
+        let asker = db(&c, 0, 100 * MIB);
+        assert_eq!(stuck.load(60 * MIB), Admission::Granted); // the better victim: more excess
+        assert_eq!(lender.load(40 * MIB), Admission::Granted);
+        stuck.pinned.store(true, Ordering::Release);
+        assert_eq!(asker.load(10 * MIB), Admission::Granted);
+        assert_eq!(lender.handle.get().unwrap().tier1(), 30 * MIB);
+        assert_eq!(stuck.handle.get().unwrap().tier1(), 60 * MIB);
+    }
+
+    #[test]
+    fn a_member_that_is_gone_but_not_yet_unregistered_is_passed_over() {
+        let pool = pool(100 * MIB);
+        let a = org(&pool, 0, 100 * MIB);
+        let b = org(&pool, 0, 100 * MIB);
+        let c = org(&pool, 0, 100 * MIB);
+        // A Database whose cache is dropping: its handle is still registered, its member gone.
+        let gone: Weak<dyn PoolMember> = Weak::<Mock>::new() as Weak<dyn PoolMember>;
+        let handle = a
+            .register_db(
+                DbConfig {
+                    floor: 0,
+                    cap: 100 * MIB,
+                    readers_floor: 0,
+                },
+                gone,
+            )
+            .unwrap();
+        assert_eq!(handle.admit(60 * MIB, Kind::Tier1), Admission::Granted);
+        handle.set_evictable(60 * MIB);
+        let lender = db(&b, 0, 100 * MIB);
+        let asker = db(&c, 0, 100 * MIB);
+        assert_eq!(lender.load(40 * MIB), Admission::Granted);
+        assert_eq!(asker.load(10 * MIB), Admission::Granted);
+        assert_eq!(lender.handle.get().unwrap().tier1(), 30 * MIB);
+        drop(handle);
     }
 
     /// The oracle: random admissions, releases, idleness and Database churn across organizations,

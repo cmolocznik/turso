@@ -152,36 +152,33 @@ enum Progress {
         first: i64,
     },
     Swap,
-    /// Removing the sources' rows and the merge's own: the next is at or after `resume`.
-    Cleanup(Resume),
+    /// Removing the sources' rows and the merge's own: from the start (a row of the shape a
+    /// cleanup had before it had a cursor, phase 3 with an empty place and no cursor, which a
+    /// merge begun by an earlier build left, and is read as it was), or where `Resume` says.
+    Cleanup(Option<Resume>),
 }
 
-/// Where a cleanup goes on: the part it is in, and the last entry of it removed by a step that
-/// ended before the part did (its trigram and first number for a list, its number for a text), or
-/// none, which is the part's first entry. Each step starts there, not at the part's first entry: a
-/// step that began again at the first walked every row the steps before it had removed.
+/// Where a cleanup goes on: the part it is in, and the last entry of it a step that ended before
+/// the part did removed (its trigram and first number for a list, its number for a text). Each
+/// step starts there, not at the part's first entry: a step that began again at the first walked
+/// every row the steps before it had removed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Resume {
     part: Cleanup,
-    after: Option<(i64, i64)>,
+    after: (i64, i64),
 }
 
 impl Resume {
-    /// The start of a cleanup.
-    const START: Self = Self {
-        part: Cleanup::Postings(0),
-        after: None,
-    };
-
     /// The columns after the owner's at which a reader of the part goes on.
     fn rest(&self) -> Vec<Value> {
-        match (self.part, self.after) {
-            (_, None) => Vec::new(),
-            (Cleanup::Postings(_), Some((trigram, first))) => vec![
-                Value::from_i64(trigram),
-                Value::from_i64(first.saturating_add(1)),
+        match self.part {
+            Cleanup::Postings(_) => vec![
+                Value::from_i64(self.after.0),
+                Value::from_i64(self.after.1.saturating_add(1)),
             ],
-            (_, Some((number, _))) => vec![Value::from_i64(number.saturating_add(1))],
+            Cleanup::Docs(_) | Cleanup::Dropped => {
+                vec![Value::from_i64(self.after.0.saturating_add(1))]
+            }
         }
     }
 }
@@ -208,7 +205,8 @@ impl Progress {
                 (1, place, trigram)
             }
             Self::Swap => (2, Vec::new(), 0),
-            Self::Cleanup(resume) => {
+            Self::Cleanup(None) => (3, Vec::new(), 0),
+            Self::Cleanup(Some(resume)) => {
                 let (tag, source) = match resume.part {
                     Cleanup::Postings(source) => (0u8, source),
                     Cleanup::Docs(source) => (1, source),
@@ -216,10 +214,8 @@ impl Progress {
                 };
                 let mut place = vec![tag];
                 place.extend_from_slice(&(source as u64).to_be_bytes());
-                let (after, second) = resume.after.unwrap_or((0, 0));
-                place.push(u8::from(resume.after.is_some()));
-                place.extend_from_slice(&second.to_be_bytes());
-                (3, place, after)
+                place.extend_from_slice(&resume.after.1.to_be_bytes());
+                (3, place, resume.after.0)
             }
         }
     }
@@ -243,26 +239,26 @@ impl Progress {
                 }
             }
             2 => Self::Swap,
+            3 if place.is_empty() => Self::Cleanup(None),
             3 => {
-                // The part's tag, its source, whether a step left an entry, and that entry's
-                // second number (its first is the cursor).
-                if place.len() != 1 + 8 + 1 + 8 {
+                // The part's tag, its source, and the last entry's second number (its first is
+                // the cursor).
+                if place.len() != 1 + 8 + 8 {
                     return Err(bad());
                 }
-                let (tag, has) = (&place[0], &place[9]);
                 let source: [u8; 8] = place[1..9].try_into().map_err(|_| bad())?;
-                let second: [u8; 8] = place[10..18].try_into().map_err(|_| bad())?;
+                let second: [u8; 8] = place[9..17].try_into().map_err(|_| bad())?;
                 let source = usize::try_from(u64::from_be_bytes(source)).map_err(|_| bad())?;
-                let part = match *tag {
+                let part = match place[0] {
                     0 => Cleanup::Postings(source),
                     1 => Cleanup::Docs(source),
                     2 => Cleanup::Dropped,
                     _ => return Err(bad()),
                 };
-                Self::Cleanup(Resume {
+                Self::Cleanup(Some(Resume {
                     part,
-                    after: (*has != 0).then(|| (cursor, i64::from_be_bytes(second))),
-                })
+                    after: (cursor, i64::from_be_bytes(second)),
+                }))
             }
             _ => return Err(*corrupt("a merge's phase")),
         })
@@ -864,10 +860,8 @@ impl Step {
                                 unreachable!("in Cleanup");
                             };
                             let (merge, from) = (merge.clone(), merge.progress);
-                            let to = Progress::Cleanup(Resume {
-                                part: *part,
-                                after: *last,
-                            });
+                            let after = last.expect("an entry was just removed");
+                            let to = Progress::Cleanup(Some(Resume { part: *part, after }));
                             self.advance_to(&merge, from, to)?;
                         }
                         continue;
@@ -1003,14 +997,15 @@ impl Step {
                     );
                 }
                 self.delete(Tree::Merges, merge.progress_key(Progress::Swap)?);
-                self.insert(
-                    Tree::Merges,
-                    merge.progress_key(Progress::Cleanup(Resume::START))?,
-                );
+                self.insert(Tree::Merges, merge.progress_key(Progress::Cleanup(None))?);
                 State::Write
             }
             Progress::Cleanup(resume) => {
-                let owner = match resume.part {
+                let (part, rest) = match resume {
+                    None => (Cleanup::Postings(0), Vec::new()),
+                    Some(resume) => (resume.part, resume.rest()),
+                };
+                let owner = match part {
                     Cleanup::Postings(source) | Cleanup::Docs(source) => merge
                         .sources
                         .get(source)
@@ -1020,9 +1015,9 @@ impl Step {
                     Cleanup::Dropped => merge.id.clone(),
                 };
                 State::Cleanup {
-                    reader: source_reader(&owner, &resume.rest())?,
+                    reader: source_reader(&owner, &rest)?,
                     merge,
-                    part: resume.part,
+                    part,
                     last: None,
                 }
             }
@@ -1115,5 +1110,38 @@ mod tests {
         );
         // A minimum of one text is a level of the segment's own size.
         assert!(rewritten_per_text(1000, 1) < 5.0);
+    }
+
+    /// A merge's progress is read back as it was written, and a cleanup begun by a build that kept
+    /// no cursor (phase 3, an empty place, none) is still a cleanup from its start, which its own
+    /// row key deletes as it was.
+    #[test]
+    fn a_cleanups_progress_round_trips_and_an_older_one_is_read_as_the_start() {
+        let progress = [
+            Progress::Cleanup(None),
+            Progress::Cleanup(Some(Resume {
+                part: Cleanup::Postings(7),
+                after: (0x61_6263, 12),
+            })),
+            Progress::Cleanup(Some(Resume {
+                part: Cleanup::Docs(2),
+                after: (40, 0),
+            })),
+            Progress::Cleanup(Some(Resume {
+                part: Cleanup::Dropped,
+                after: (3, 0),
+            })),
+            Progress::Swap,
+        ];
+        for each in progress {
+            let (phase, place, cursor) = each.encode();
+            assert_eq!(Progress::decode(phase, &place, cursor).unwrap(), each);
+        }
+        assert_eq!(Progress::Cleanup(None).encode(), (3, Vec::new(), 0));
+        assert_eq!(
+            Progress::decode(3, &[], 0).unwrap(),
+            Progress::Cleanup(None)
+        );
+        assert!(Progress::decode(3, &[0; 5], 0).is_err());
     }
 }

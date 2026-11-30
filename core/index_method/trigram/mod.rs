@@ -483,6 +483,9 @@ impl Writes {
             let cursor = cursors.get(*tree)?;
             match self.phase {
                 WritePhase::Seek => {
+                    // The cursors are shared with the readers of a merge or a query, whose bounds
+                    // end at one segment: an entry is written wherever its key is.
+                    cursor.set_prefix_bound(None).map_err(Box::new)?;
                     let result = return_if_io!(cursor.seek(
                         SeekKey::IndexKey(key.as_record_ref()),
                         SeekOp::GE { eq_only: true },

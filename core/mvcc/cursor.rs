@@ -975,7 +975,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         let MvccCursorType::Index(index_info) = &self.mv_cursor_type else {
             panic!("a key of columns needs an Index cursor type");
         };
-        let num_cols = record.column_count();
+        let num_cols = record.column_count().min(index_info.key_info.len());
         // A key with all the columns of the index has the cursor's own IndexInfo.
         let info = if num_cols == index_info.num_cols {
             index_info.clone()
@@ -1457,14 +1457,29 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                     }
                 }
                 SeekBtreeState::AdvanceBTree => {
-                    return_if_io!(match direction {
-                        IterationDirection::Forwards => {
-                            self.advance_btree_forward_from_current()
+                    // An eq-only seek on an index key goes one row at a time: `CheckRow` ends it
+                    // at the first row that does not share the key's columns, where the advance
+                    // that skips shadowed rows would walk them all, and every dead row after the
+                    // key, to find a visible one that is no match.
+                    if direction == IterationDirection::Forwards
+                        && op.eq_only()
+                        && matches!(seek_key, SeekKey::IndexKey(_))
+                    {
+                        return_if_io!(self.btree_cursor.next());
+                        if !self.btree_cursor.has_record() {
+                            self.dual_peek.btree_peek = CursorPeek::Exhausted;
+                            return Ok(IOResult::Done(()));
                         }
-                        IterationDirection::Backwards => {
-                            self.advance_btree_backward_from_current()
-                        }
-                    });
+                    } else {
+                        return_if_io!(match direction {
+                            IterationDirection::Forwards => {
+                                self.advance_btree_forward_from_current()
+                            }
+                            IterationDirection::Backwards => {
+                                self.advance_btree_backward_from_current()
+                            }
+                        });
+                    }
                     self.state.replace(MvccLazyCursorState::Seek(
                         SeekState::SeekBtree(SeekBtreeState::CheckRow),
                         direction,
@@ -1473,8 +1488,13 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 }
                 SeekBtreeState::CheckRow => {
                     let key = self.get_btree_current_key()?;
-                    // A seek that began in the rows past its prefix bound finds none.
-                    if direction == IterationDirection::Forwards && self.past_prefix_bound(&key) {
+                    // A range seek that began in the rows past its prefix bound finds none. An
+                    // eq-only seek ignores the bound, as `seek_index` does: a bound set for the
+                    // scans before it must not hide the row a point lookup is for.
+                    if direction == IterationDirection::Forwards
+                        && !op.eq_only()
+                        && self.past_prefix_bound(&key)
+                    {
                         self.dual_peek.btree_peek = CursorPeek::Exhausted;
                         return Ok(IOResult::Done(()));
                     }

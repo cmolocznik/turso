@@ -2513,9 +2513,15 @@ What: (1) an index cursor takes an optional prefix bound (`set_prefix_bound`): a
 the last entry whose first columns are the bound's, in the B-tree (`CheckRow` and `_advance_btree_forward`)
 and in the skiplist (`seek_index`'s range ends at it, as an eq-only seek's does); a B-tree cursor
 reads on, and a reader checks its rows. The trigram `Reader` sets it to the segment, merge or origin
-it reads (`Reader::within`). (2) An `eq_only` seek on an index key ends at the first row that does not
-share its columns. (3) The cleanup's progress row records the part, the source and the last entry
-removed (`Resume`), and each step goes on after it. (4) A merge's postings step marks a source
+it reads (`Reader::within`); the writes of a step (`Writes::drain`) clear it, and an eq-only seek
+ignores it, as `seek_index` does: a bound set for a read must not hide the row a point lookup is for
+(the auditor's A-659: a policy merge of checkpointed segments ended `Corrupt`, "an entry to remove is
+missing", the sources coming in descending id order). (2) An `eq_only` seek on an index key goes one
+row at a time past a shadowed one and ends at the first row that does not share its columns
+(A-660: the advance that skips shadowed rows walked every dead row after the key). (3) The cleanup's
+progress row records the part, the source and the last entry removed (`Resume`), and each step goes
+on after it; a cleanup begun by an earlier build (phase 3, an empty place) is read and deleted as it
+was (A-661). (4) A merge's postings step marks a source
 exhausted when its look for a trigram finds none of its entries at or after it, and looks in it no
 more. (5) `CREATE INDEX .. USING trigram (text) WITH (min_layer = N)`, N from 1 to 10,000,000 (default
 10,000, as before): a segment of fewer than N texts is of N to the policy; refused otherwise. The
@@ -2528,11 +2534,17 @@ four, a merge 692,103 and 2,064,518; now 60 and 92, 4,249 and 4,476, whatever th
 2,000-list segments in steps of 4,000 bytes examined 168,000 entries, 38,000 with the cursor, against
 28,700 in big steps); `a_merge_looks_no_more_in_a_source_that_has_nothing_after_the_trigram` (10,938
 seeks, 7,466);
+`a_merge_by_the_policy_of_checkpointed_segments_ends_and_answers_as_before` (three rounds of nine
+checkpointed segments merged by the policy, the answers those of a plain scan: `Corrupt` without A-659's
+two parts); `an_eq_only_index_seek_does_not_walk_the_shadowed_rows_after_its_key` (a unique index's
+inserts over checkpointed, deleted rows: 22,800 entries for 150 and 361,201 for 600, now 449 and 1,799);
 `an_index_takes_one_column_and_the_option_min_layer_only` and
 `the_smallest_level_is_kept_by_the_index_across_a_reopen` (the option's range, and a policy that
 holds after the database is closed and opened); and in `turso_core`
 `a_minimum_level_that_fits_the_segments_bounds_the_rewriting` (71.2 and 2.5 texts rewritten per text
-at 1,000 segments of ten, with the level of 10,000 and of 100). The whole `index_method::trigram`
+at 1,000 segments of ten, with the level of 10,000 and of 100) and
+`a_cleanups_progress_round_trips_and_an_older_one_is_read_as_the_start`. The tests that read the
+counters are for debug builds (the counters count nothing in a release build). The whole `index_method::trigram`
 module of `tests/integration` passes (16, the two random-history merge tests over a minute each in a
 debug build).
 Not done: the other index methods take no bound (`fts`, `ivf_rq`, `path_trie` read as before); a

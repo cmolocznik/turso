@@ -271,6 +271,7 @@ impl std::fmt::Debug for BackingStore {
 }
 
 impl BackingStore {
+    #[cfg(feature = "fts")]
     pub(crate) fn lookup(
         connection: &Arc<Connection>,
         database_id: usize,

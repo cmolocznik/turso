@@ -2333,8 +2333,23 @@ impl<'a> ValueIterator<'a> {
         Some((text, header_len, size))
     }
 
-    /// Moves the iterator past a value that [Self::peek_integer] or
-    /// [Self::peek_text] gave, which has `header_len` serial type bytes and
+    /// The next value, its number of serial type bytes and its number of
+    /// data bytes, if the value is a BLOB whose bytes are all in the record.
+    /// Else None, also for a corrupt record: [Iterator::next] then gives the
+    /// error. The iterator does not move.
+    #[inline(always)]
+    pub fn peek_blob(&self) -> Option<(&'a [u8], usize, usize)> {
+        let (serial_type, header_len) = read_varint(self.header_section.get()).ok()?;
+        if serial_type < 12 || serial_type % 2 == 1 {
+            return None;
+        }
+        let size = usize::try_from((serial_type - 12) / 2).ok()?;
+        let bytes = self.data_section.get().get(..size)?;
+        Some((bytes, header_len, size))
+    }
+
+    /// Moves the iterator past a value that [Self::peek_integer],
+    /// [Self::peek_text] or [Self::peek_blob] gave, which has `header_len` serial type bytes and
     /// `data_len` data bytes.
     #[inline(always)]
     pub fn skip_value(&self, header_len: usize, data_len: usize) {

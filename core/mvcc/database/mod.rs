@@ -210,6 +210,18 @@ impl std::fmt::Display for MVTableId {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many column comparisons this thread's [SortableIndexKey]s made through the general
+    /// path, decoding both values: what a test of the fast paths counts.
+    static GENERAL_PATH_COMPARES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn general_path_compared() {
+    GENERAL_PATH_COMPARES.with(|count| count.set(count.get() + 1));
+}
+
 /// Wrapper for index keys that implements collation-aware, ASC/DESC-aware ordering.
 #[derive(Debug, Clone)]
 pub struct SortableIndexKey {
@@ -339,8 +351,32 @@ impl SortableIndexKey {
                         continue;
                     }
                 }
+                // Two blobs compare by their bytes under every text collation, as SQLite
+                // compares them (a collation orders texts only): the keys of the forge's object
+                // store and of the trigram index are blobs, which would otherwise go through
+                // `ValueRef` and the collation for each comparison of the skip list's walk.
+                if matches!(key_info.collation, CollationSeq::Text(_)) {
+                    if let (
+                        Some((lhs_bytes, lhs_header_len, lhs_size)),
+                        Some((rhs_bytes, rhs_header_len, rhs_size)),
+                    ) = (lhs.peek_blob(), rhs.peek_blob())
+                    {
+                        lhs.skip_value(lhs_header_len, lhs_size);
+                        rhs.skip_value(rhs_header_len, rhs_size);
+                        let cmp = match key_info.sort_order {
+                            SortOrder::Asc => lhs_bytes.cmp(rhs_bytes),
+                            SortOrder::Desc => lhs_bytes.cmp(rhs_bytes).reverse(),
+                        };
+                        if cmp != std::cmp::Ordering::Equal {
+                            return Ok(cmp);
+                        }
+                        continue;
+                    }
+                }
             }
 
+            #[cfg(test)]
+            general_path_compared();
             let lhs_value = lhs.next().expect("we already checked length")?;
             let rhs_value = rhs.next().expect("we already checked length")?;
 

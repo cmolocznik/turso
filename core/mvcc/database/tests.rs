@@ -308,6 +308,15 @@ fn index_key_order_matches_compare_immutable() {
         Value::build_text("x".repeat(100)),
         Value::build_text(format!("{}y", "x".repeat(99))),
         Value::from_slice(b"1").unwrap(),
+        // Blobs: empty, a prefix of another, bytes above a text's, and two whose serial types take
+        // two bytes.
+        Value::from_slice(b"").unwrap(),
+        Value::from_slice(b"a").unwrap(),
+        Value::from_slice(b"ab").unwrap(),
+        Value::from_slice(b"b").unwrap(),
+        Value::from_slice(&[0xff, 0x00]).unwrap(),
+        Value::from_slice(&[7u8; 100]).unwrap(),
+        Value::from_slice(&[[7u8; 99].as_slice(), &[8]].concat()).unwrap(),
     ]);
 
     let index_info = |sort_orders: &[SortOrder], collation: CollationSeq, num_cols: usize| {
@@ -4228,4 +4237,100 @@ fn empty_version_chain() -> RowVersionChain<TursoAllocator> {
     <RowVersionChain<TursoAllocator> as TursoVecInExt<RowVersion, TursoAllocator>>::new_in(
         TursoAllocator,
     )
+}
+
+/// Two blobs compare by their bytes, in both sort orders, and a blob against a value of another
+/// kind goes through the general path: the keys of the object store and the trigram index are
+/// blobs, and decoding both for every comparison of a skip list's walk was a third of an index's
+/// CPU. A text key counts none either, and a custom type's order is the general path's.
+#[test]
+fn blob_keys_compare_without_the_general_path() {
+    use crate::ast::SortOrder;
+    use crate::translate::collate::CollationSeq;
+
+    let blobs: Vec<Value> = [
+        b"".as_slice(),
+        b"a",
+        b"ab",
+        b"b",
+        &[0xff, 0x00],
+        &[7u8; 100],
+        &[[7u8; 99].as_slice(), &[8]].concat(),
+    ]
+    .iter()
+    .map(|bytes| Value::from_slice(bytes).unwrap())
+    .collect();
+    for (order, collation) in [
+        (SortOrder::Asc, CollationSeq::BINARY),
+        (SortOrder::Desc, CollationSeq::BINARY),
+        (SortOrder::Asc, CollationSeq::NOCASE),
+    ] {
+        let info = Arc::new(
+            IndexInfo::new(
+                [
+                    crate::types::KeyInfo {
+                        sort_order: order,
+                        collation,
+                        nulls_order: None,
+                    },
+                    crate::types::KeyInfo {
+                        sort_order: order,
+                        collation,
+                        nulls_order: None,
+                    },
+                ],
+                false,
+                2,
+                false,
+            )
+            .unwrap(),
+        );
+        let key = |first: &Value, second: &Value| {
+            let values = [first.clone(), second.clone()];
+            let record = ImmutableRecord::from_values(&values, 2).unwrap();
+            SortableIndexKey::new_from_payload_in(&record, info.clone(), TursoAllocator).unwrap()
+        };
+        let before = GENERAL_PATH_COMPARES.with(|count| count.get());
+        for first in &blobs {
+            for second in &blobs {
+                for (other_first, other_second) in [(&blobs[1], &blobs[2]), (first, &blobs[3])] {
+                    let (lhs, rhs) = (key(first, second), key(other_first, other_second));
+                    let expected = {
+                        let (l, r) = (lhs.key.get_values().unwrap(), rhs.key.get_values().unwrap());
+                        compare_immutable(&l, &r, &lhs.metadata.key_info)
+                    };
+                    assert_eq!(lhs.cmp(&rhs), expected, "{first:?} {second:?}");
+                }
+            }
+        }
+        let general = GENERAL_PATH_COMPARES.with(|count| count.get()) - before;
+        assert_eq!(
+            general, 0,
+            "{general} column comparisons of blobs took the general path ({order:?}, {collation:?})"
+        );
+    }
+    // A blob against an integer or a text is the general path's.
+    let info = Arc::new(
+        IndexInfo::new(
+            [crate::types::KeyInfo {
+                sort_order: SortOrder::Asc,
+                collation: CollationSeq::BINARY,
+                nulls_order: None,
+            }],
+            false,
+            1,
+            false,
+        )
+        .unwrap(),
+    );
+    let one = |value: Value| {
+        let record = ImmutableRecord::from_values(&[value], 1).unwrap();
+        SortableIndexKey::new_from_payload_in(&record, info.clone(), TursoAllocator).unwrap()
+    };
+    let (blob, text) = (
+        one(Value::from_slice(b"a").unwrap()),
+        one(Value::build_text("a")),
+    );
+    assert_eq!(blob.cmp(&text), std::cmp::Ordering::Greater);
+    assert_eq!(text.cmp(&blob), std::cmp::Ordering::Less);
 }

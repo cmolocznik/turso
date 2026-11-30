@@ -2461,6 +2461,24 @@ Modules: `core/storage/cache_pool.rs`, `shared_page_cache.rs`, `frame_index.rs`;
 design is in `autonomy-design/shared-page-cache.md` of the scm-explore notes. Open: the scratch buffer a
 cache miss reads into is not wiped before reuse (matters for encrypted databases only).
 
+### Two blobs of an index key compare without decoding them
+2026-11-30, in the commit that adds this entry.
+`core/types.rs` (`ValueIterator::peek_blob`), `core/mvcc/database/mod.rs` (`SortableIndexKey::compare_columns`).
+Why: the forge's keys are blobs: every object id, every segment id of the `trigram` index. The
+comparison of the MVCC skiplist's keys had fast paths for integers and for texts under a text
+collation and none for a blob, so each comparison of a blob column decoded both values and went
+through the collation: in a single catch-up of 600 texts, 61% of the CPU was comparing index keys,
+and the general path's own lines (`ValueRef::cmp`, `read_value_serial_type`, `compare_payload_generic`,
+`cmp_in_column`) 15.6% of it.
+What: two blobs, under a `CollationSeq::Text` collation (a collation orders texts only; SQLite compares
+blobs by their bytes), compare by their bytes, in both sort orders. A blob against another kind, a
+custom type's order and a corrupt record take the general path as before.
+Tests: `mvcc::database::tests::blob_keys_compare_without_the_general_path` counts a thread's
+general-path column comparisons (a test build's counter) over blob keys of every length class, both
+orders, BINARY and NOCASE, and the answers against `compare_immutable`; it fails (154 comparisons on
+the general path) with the new path left out. `index_key_order_matches_compare_immutable` has blobs of
+one and two serial-type bytes, empty, a prefix of another, and above a text's bytes.
+
 ## Taken upstream
 
 ### Lost wakeup in `Completion::set_waker`

@@ -2441,6 +2441,26 @@ Test: `statement_lifecycle::a_done_statement_s_reset_ends_a_transaction_left_on_
 early return ignores the other databases). The early return's conditions on a state a `Done` statement
 never holds are guards no test reaches.
 
+### A shared page cache and a cache pool
+
+Readers of a database that was given a cache pool (`Database::use_cache_pool`) read pages from one
+immutable, versioned cache that all its connections share (Tier 1), and a writer's private pages (Tier 2)
+are counted in the same pool, so memory flows between databases by floors and caps. Without a pool
+nothing changes for readers or writers. The pool is a tree (pool, organization, database); a
+writer's pages are charged to it through a ledger on the connection's page cache; `PRAGMA cache_size`
+changes nothing for a pooled database. `PoolConfig::spill_high_water` counts PRIVATE bytes (writers' pages
+and spill buffers), not the pool's total use: a warm pool of cached pages makes a writer borrow, not spill.
+
+What this changes for EVERY WAL database, pooled or not: the in-process WAL finds a page's frame
+through a lock-free `FrameIndex` instead of the old frame cache; the `Page` API is split (`get_contents`
+reads through `&`, `get_contents_mut` writes through `&mut`); a failed checkpoint that wrote to the
+database file tells the cache (a no-op without one); `checksum_buffer` copies a shared buffer instead
+of writing into it. Refused with a pool: MVCC mode, a WAL other processes share, a second call.
+Modules: `core/storage/cache_pool.rs`, `shared_page_cache.rs`, `frame_index.rs`; tests in
+`tests/integration/storage/shared_cache.rs`. Audited piece by piece (the auditor's A-559 to A-616); the
+design is in `autonomy-design/shared-page-cache.md` of the scm-explore notes. Open: the scratch buffer a
+cache miss reads into is not wiped before reuse (matters for encrypted databases only).
+
 ## Taken upstream
 
 ### Lost wakeup in `Completion::set_waker`

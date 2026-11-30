@@ -794,58 +794,22 @@ struct PortableTableRef {
     name: String,
 }
 
+/// The name of the table that `root_page` is the root of, looked up in `schema` by that page
+/// exactly: a placeholder (negative) is the table's own id, and no table's real root is
+/// negative, so the key of one table is never the key of another.
 #[cfg(feature = "conn_raw_api")]
-fn rootpage_for_mv_table_id<Clock: LogicalClock, A: ConcurrentAllocator>(
-    mvcc_store: &MvStore<Clock, A>,
-    table_id: MVTableId,
-) -> i64 {
-    mvcc_store
-        .table_id_to_rootpage
-        .get(&table_id)
-        .and_then(|entry| entry.value().root_page)
-        .map(|rootpage| rootpage as i64)
-        .unwrap_or_else(|| i64::from(table_id))
-}
-
-#[cfg(feature = "conn_raw_api")]
-fn table_name_for_rootpage_in_schema(schema: &Schema, rootpage: i64) -> Option<String> {
-    if rootpage == 0 {
-        return None;
-    }
-    if let Some(name) = schema.table_name_for_root_page(rootpage) {
-        return Some(name.to_string());
-    }
-    let alternate_rootpage = -rootpage;
-    if alternate_rootpage == 0 {
-        return None;
-    }
+fn table_name_for_exact_rootpage_in_schema(schema: &Schema, root_page: i64) -> Option<String> {
     schema
-        .table_name_for_root_page(alternate_rootpage)
+        .table_name_for_root_page(root_page)
         .map(ToString::to_string)
 }
 
+/// The name of the table whose live `sqlite_schema` row in the MVCC store says `root_page`.
 #[cfg(feature = "conn_raw_api")]
-fn table_name_for_rootpage(connection: &Connection, rootpage: i64) -> Option<String> {
-    {
-        let schema = connection.schema.read();
-        if let Some(name) = table_name_for_rootpage_in_schema(&schema, rootpage) {
-            return Some(name);
-        }
-    }
-
-    let schema = connection.db.schema.lock();
-    table_name_for_rootpage_in_schema(&schema, rootpage)
-}
-
-#[cfg(feature = "conn_raw_api")]
-fn table_name_for_rootpage_in_mvcc_schema<Clock: LogicalClock, A: ConcurrentAllocator>(
+fn table_name_for_exact_rootpage_in_mvcc_schema<Clock: LogicalClock, A: ConcurrentAllocator>(
     mvcc_store: &MvStore<Clock, A>,
-    rootpage: i64,
+    root_page: i64,
 ) -> Option<String> {
-    if rootpage == 0 {
-        return None;
-    }
-    let alternate_rootpage = -rootpage;
     for entry in mvcc_store.rows.iter() {
         if entry.key().table_id != SQLITE_SCHEMA_MVCC_TABLE_ID {
             continue;
@@ -859,7 +823,7 @@ fn table_name_for_rootpage_in_mvcc_schema<Clock: LogicalClock, A: ConcurrentAllo
             else {
                 continue;
             };
-            if row.root_page == rootpage || row.root_page == alternate_rootpage {
+            if row.root_page == root_page && row.row_type == "table" {
                 return Some(row.name.to_string());
             }
         }
@@ -867,30 +831,44 @@ fn table_name_for_rootpage_in_mvcc_schema<Clock: LogicalClock, A: ConcurrentAllo
     None
 }
 
+/// The name of the table `table_id` of a write-set entry stands for.
+///
+/// Read the table by the id it was made with, never by the id a log record carries for it (see
+/// `canonical_log_id`): the record's id is read from `table_id_to_rootpage` and can be the
+/// table's root page once a checkpoint has bound it, while the schemas still say the id.
+///
+/// A checkpoint publishes a table's root in three steps, each after the one before and none
+/// undone: it binds the root in `table_id_to_rootpage`, patches the table's `sqlite_schema` row in
+/// the MVCC store, then patches the shared schema. A store therefore says a table's own id until
+/// a step passes it and its root after. Each store is read by the table's own id and then, if it
+/// does not have it, by the root the map binds the table to, read after that miss: a store that
+/// does not have the id because the publication passed it has the root, and the map has bound the
+/// root by then. The connection's own schema is the one of its transaction and does not change
+/// during it; it is read first, as it is the cheapest, and the rows of the MVCC store last, as
+/// they are all of its rows.
 #[cfg(feature = "conn_raw_api")]
-fn portable_table_name_for_mv_table_id<Clock: LogicalClock, A: ConcurrentAllocator>(
+fn table_name_for_mv_table_id<Clock: LogicalClock, A: ConcurrentAllocator>(
     connection: &Connection,
     mvcc_store: &MvStore<Clock, A>,
     table_id: MVTableId,
 ) -> Option<String> {
-    // `table_id` is the id as serialized into the log (see
-    // `canonicalize_table_id`), so interpret it directly as a rootpage first;
-    // `table_id_to_rootpage` is keyed by in-memory counter ids and a canonical
-    // -(root_page) id can alias an unrelated object's counter id. The map is
-    // only a fallback for a stale id serialized before a concurrent checkpoint
-    // published new roots.
-    let direct = i64::from(table_id);
-    if let Some(name) = table_name_for_rootpage(connection, direct)
-        .or_else(|| table_name_for_rootpage_in_mvcc_schema(mvcc_store, direct))
-    {
-        return Some(name);
-    }
-    let rootpage = rootpage_for_mv_table_id(mvcc_store, table_id);
-    if rootpage == direct {
-        return None;
-    }
-    table_name_for_rootpage(connection, rootpage)
-        .or_else(|| table_name_for_rootpage_in_mvcc_schema(mvcc_store, rootpage))
+    let in_store = |lookup: &dyn Fn(i64) -> Option<String>| {
+        lookup(i64::from(table_id)).or_else(|| {
+            let root_page = mvcc_store.current_root_page(&table_id)?;
+            lookup(root_page as i64)
+        })
+    };
+    in_store(&|root_page| {
+        table_name_for_exact_rootpage_in_schema(&connection.schema.read(), root_page)
+    })
+    .or_else(|| {
+        in_store(&|root_page| {
+            table_name_for_exact_rootpage_in_schema(&connection.db.schema.lock(), root_page)
+        })
+    })
+    .or_else(|| {
+        in_store(&|root_page| table_name_for_exact_rootpage_in_mvcc_schema(mvcc_store, root_page))
+    })
 }
 
 #[cfg(feature = "conn_raw_api")]
@@ -919,8 +897,7 @@ fn portable_delete_op_extension_for_row_version<Clock: LogicalClock, A: Concurre
         return Ok((!extension.is_empty()).then_some(extension));
     }
 
-    let Some(table_name) = portable_table_name_for_mv_table_id(connection, mvcc_store, id.table_id)
-    else {
+    let Some(table_name) = table_name_for_mv_table_id(connection, mvcc_store, id.table_id) else {
         return Ok(None);
     };
     if !is_portable_logical_name(&table_name) {
@@ -1692,6 +1669,44 @@ pub struct BuildLogRecordCtx {
     /// transaction leaves the Active state, so the later steps read these
     /// entries instead of all the entries of the write set.
     pub schema_entries: Option<Vec<usize>>,
+    /// The id each table of the log record was made with, by the id the record carries for it.
+    pub table_origins: TableOrigins,
+}
+
+/// The ids of the tables a log record names, by the id the record carries (its log id, see
+/// `canonical_log_id`) to the id the table was made with (its origin). The log id of a table is
+/// read from `table_id_to_rootpage` as each entry is built, and a checkpoint may bind the table's
+/// root page between two entries, so one table can have two log ids in a record; the portable
+/// changes name each table by its origin, which never changes.
+#[derive(Debug, Default)]
+pub struct TableOrigins {
+    by_log_id: HashMap<MVTableId, MVTableId>,
+    /// The last pair noted: the entries of one table come together, so most notes are this one.
+    last: Option<(MVTableId, MVTableId)>,
+}
+
+impl TableOrigins {
+    /// Notes that the record carries `log_id` for the table made with `origin`. A log id that
+    /// stands for two tables cannot be told apart in the record, or by a database that applies
+    /// it: that is an error, not a table named for another's.
+    fn note(&mut self, log_id: MVTableId, origin: MVTableId) -> Result<()> {
+        if self.last == Some((log_id, origin)) {
+            return Ok(());
+        }
+        self.last = Some((log_id, origin));
+        match self.by_log_id.insert(log_id, origin) {
+            Some(other) if other != origin => Err(LimboError::InternalError(format!(
+                "the tables made as {other} and {origin} are both logged as {log_id}"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// The id the table that the record carries `log_id` for was made with.
+    #[cfg(feature = "conn_raw_api")]
+    fn origin_of(&self, log_id: MVTableId) -> MVTableId {
+        self.by_log_id.get(&log_id).copied().unwrap_or(log_id)
+    }
 }
 
 /// Iteration state for the chunked `RewriteLiveVersions` step.
@@ -2240,6 +2255,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
             schema_process: true,
             pending_header,
             schema_entries: None,
+            table_origins: TableOrigins::default(),
         });
         Ok(())
     }
@@ -2658,6 +2674,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         let write_set_len = tx.write_set.lock().entries.len();
         #[cfg(feature = "conn_raw_api")]
         let connection = Arc::clone(&self.connection);
+        // Only the portable changes of a record name its tables (`populate_portable_changes`).
+        #[cfg(feature = "conn_raw_api")]
+        let notes_origins =
+            connection.portable_logical_changes_enabled() || self.log_replicator().is_some();
+        #[cfg(not(feature = "conn_raw_api"))]
+        let notes_origins = false;
         let CommitState::BuildLogRecord(ctx) = &mut self.state else {
             unreachable!("step_build_log_record requires BuildLogRecord state")
         };
@@ -2773,7 +2795,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
 
         let collect_versions = |id: &RowID,
                                 row_versions: &RowVersions<A>,
-                                log_record: &mut LogRecord|
+                                log_record: &mut LogRecord,
+                                table_origins: &mut TableOrigins|
          -> Result<()> {
             // `log_record.row_versions` is the logical transaction log. Recovery
             // replays it in this order. `insert_version_raw` is for the versions
@@ -2958,12 +2981,21 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                 entry_versions.push(committed_version);
             }
             let log_id = canonical_log_id(id);
+            if notes_origins
+                && !entry_versions.is_empty()
+                && matches!(id.row_id, RowKey::Int(_))
+                && id.table_id != SQLITE_SCHEMA_MVCC_TABLE_ID
+            {
+                table_origins.note(log_id.table_id, id.table_id)?;
+            }
             for committed_version in &entry_versions {
+                // A delete names its table by the id the table was made with, not by the
+                // log's (see `table_name_for_mv_table_id`).
                 #[cfg(feature = "conn_raw_api")]
                 let portable_extension = portable_delete_op_extension_for_row_version(
                     &connection,
                     mvcc_store,
-                    &log_id,
+                    id,
                     committed_version,
                 )?;
                 #[cfg(not(feature = "conn_raw_api"))]
@@ -2995,7 +3027,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                 !is_schema
             };
             if process {
-                collect_versions(id, row_versions, &mut ctx.log_record)?;
+                collect_versions(
+                    id,
+                    row_versions,
+                    &mut ctx.log_record,
+                    &mut ctx.table_origins,
+                )?;
             }
             ctx.cursor += 1;
             iterations += 1;
@@ -3025,7 +3062,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
             &mut ctx.log_record,
             LogRecord::empty(end_ts, mvcc_store.logical_log_allocator()),
         );
-        self.populate_portable_changes(mvcc_store, &mut log_record)?;
+        let table_origins = std::mem::take(&mut ctx.table_origins);
+        self.populate_portable_changes(mvcc_store, &mut log_record, &table_origins)?;
         if let Some(replicator) = self.log_replicator() {
             // Refused before any of it is written, so the commit rolls back
             // as one that failed validation does.
@@ -3097,11 +3135,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         &self,
         mvcc_store: &Arc<MvStore<Clock, A>>,
         log_record: &mut LogRecord,
+        table_origins: &TableOrigins,
     ) -> Result<()> {
         log_record.replicated = self.log_replicator().is_some();
         #[cfg(not(feature = "conn_raw_api"))]
         {
-            let _ = mvcc_store;
+            let _ = (mvcc_store, table_origins);
             Ok(())
         }
 
@@ -3234,71 +3273,47 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                 }
             }
 
-            // A data table id parsed back out of the serialized payload is
-            // already in its log form: either the schema's negative rootpage
-            // placeholder (table not yet checkpointed) or the canonical
-            // -(root_page) written by `canonicalize_table_id`. Interpret it
-            // directly as a rootpage first. Consulting `table_id_to_rootpage`
-            // first is wrong: its keys are the original in-memory counter ids,
-            // so a canonical id like -159 can alias an unrelated object whose
-            // counter id happened to be -159 (and now has a checkpointed root
-            // page), sending resolution to the wrong rootpage. The map is only
-            // a fallback for a payload id serialized before a concurrent
-            // checkpoint published new roots.
-            let rootpage_for_table_id = |table_id: MVTableId| -> i64 {
-                let direct = i64::from(table_id);
-                if table_name_for_rootpage(&self.connection, direct)
-                    .or_else(|| table_name_for_rootpage_in_mvcc_schema(mvcc_store, direct))
-                    .is_some()
-                {
-                    return direct;
-                }
-                mvcc_store
-                    .table_id_to_rootpage
-                    .get(&table_id)
-                    .and_then(|entry| entry.value().root_page)
-                    .map(|rootpage| rootpage as i64)
-                    .unwrap_or(direct)
-            };
-
-            let mut unresolved_data_tables = Vec::new();
-            let mut needed_rootpages = HashSet::default();
+            // A data table id parsed back out of the serialized payload is in its log form: the id
+            // the table was made with, or the -(root_page) that `canonical_log_id` wrote once a
+            // checkpoint had bound a root page, read from the map at whatever moment the entry
+            // was built. A log id is not what a table is looked up by: a checkpoint publishes
+            // the root in the map before any schema shows it, and a log id can be the id another
+            // table was made with. Each table is named by the id it was made with (`origin`):
+            // by this frame's own schema rows, which are keyed by the id a table had when the
+            // frame's transaction changed it; else by the stores (`table_name_for_mv_table_id`);
+            // else, for a table this frame drops or alters, by the schema row of its root.
+            let mut resolved_data_tables = Vec::new();
             for table_id in &data_table_ids {
-                if table_refs_by_id.contains_key(table_id) {
+                let origin = table_origins.origin_of(*table_id);
+                let table_ref = table_refs_by_id
+                    .get(&origin)
+                    .cloned()
+                    .or_else(|| {
+                        table_name_for_mv_table_id(&self.connection, mvcc_store, origin)
+                            .map(|name| PortableTableRef { name })
+                    })
+                    .or_else(|| {
+                        let root_page = mvcc_store.current_root_page(&origin)?;
+                        table_refs_by_id
+                            .get(&portable_table_id_from_rootpage(root_page as i64))
+                            .cloned()
+                    });
+                let Some(table_ref) = table_ref else {
                     continue;
-                }
-                let rootpage = rootpage_for_table_id(*table_id);
-                if rootpage == 0 {
-                    continue;
-                }
-                let root_table_id = portable_table_id_from_rootpage(rootpage);
-                if let Some(table_ref) = table_refs_by_id.get(&root_table_id).cloned() {
-                    table_refs_by_id.insert(*table_id, table_ref);
-                    continue;
-                }
-                needed_rootpages.insert(rootpage);
-                unresolved_data_tables.push((*table_id, root_table_id));
-            }
-
-            if !needed_rootpages.is_empty() {
-                for rootpage in needed_rootpages {
-                    let Some(name) = table_name_for_rootpage(&self.connection, rootpage)
-                        .or_else(|| table_name_for_rootpage_in_mvcc_schema(mvcc_store, rootpage))
-                    else {
-                        continue;
-                    };
-                    let resolved_rootpage = if rootpage < 0 { -rootpage } else { rootpage };
-                    let resolved_table_id = portable_table_id_from_rootpage(resolved_rootpage);
-                    let table_ref = PortableTableRef { name };
-                    table_refs_by_id.insert(resolved_table_id, table_ref);
-                }
-
-                for (table_id, root_table_id) in unresolved_data_tables {
-                    if let Some(table_ref) = table_refs_by_id.get(&root_table_id).cloned() {
-                        table_refs_by_id.insert(table_id, table_ref);
+                };
+                match table_refs_by_id.get(table_id) {
+                    // One id, two tables: the frame's object map cannot hold both.
+                    Some(named) if named.name != table_ref.name => {
+                        return Err(LimboError::InternalError(format!(
+                            "portable changes name the table id {table_id} for both {} and {}",
+                            named.name, table_ref.name
+                        )));
                     }
+                    Some(_) => {}
+                    None => resolved_data_tables.push((*table_id, table_ref)),
                 }
             }
+            table_refs_by_id.extend(resolved_data_tables);
 
             for (table_id, table_ref) in &table_refs_by_id {
                 if !is_portable_logical_name(&table_ref.name) {
@@ -3731,6 +3746,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     schema_process: true,
                     pending_header,
                     schema_entries: None,
+                    table_origins: TableOrigins::default(),
                 });
                 return Ok(TransitionResult::Continue);
             }
@@ -4671,6 +4687,32 @@ impl Debug for ReadMarkHook {
     }
 }
 
+/// A step of a checkpoint's publication that the test seam `MvStore::publish_hook` reports.
+/// A checkpoint publishes in this order and no reader may see it go back: the root bindings of
+/// the new B-trees in `table_id_to_rootpage`, then the `sqlite_schema` versions of the MVCC store,
+/// then the shared schema.
+#[cfg(any(test, feature = "test_helper"))]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishPoint {
+    /// The root bindings are in `table_id_to_rootpage`; nothing else shows the new roots.
+    RootsBound,
+    /// The `sqlite_schema` versions of the MVCC store say the new roots; the shared schema does not.
+    SchemaRowsPatched,
+}
+
+/// The test seam's hook (see `MvStore::publish_hook`).
+#[cfg(any(test, feature = "test_helper"))]
+#[doc(hidden)]
+pub struct PublishHook(pub Box<dyn FnMut(PublishPoint) + Send>);
+
+#[cfg(any(test, feature = "test_helper"))]
+impl Debug for PublishHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PublishHook")
+    }
+}
+
 /// `durable_txid_max` values paired with the WAL position at which their rows are in the B-tree.
 #[derive(Debug, Clone, Copy)]
 struct DurableBound {
@@ -5122,6 +5164,11 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     #[cfg(any(test, feature = "test_helper"))]
     #[doc(hidden)]
     pub after_read_mark_hook: std::sync::Mutex<Option<ReadMarkHook>>,
+    /// Test seam: called, on the checkpointing thread, at each [`PublishPoint`] of a checkpoint's
+    /// publication, so a test can run another transaction's step between two of them.
+    #[cfg(any(test, feature = "test_helper"))]
+    #[doc(hidden)]
+    pub publish_hook: std::sync::Mutex<Option<PublishHook>>,
     /// The timestamp of the last committed schema change.
     /// Schema changes always cause a [SchemaUpdated] error.
     last_committed_schema_change_ts: AtomicU64,
@@ -5318,6 +5365,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             durable_bound: RwLock::new(DurableBound::default()),
             #[cfg(any(test, feature = "test_helper"))]
             after_read_mark_hook: std::sync::Mutex::new(None),
+            #[cfg(any(test, feature = "test_helper"))]
+            publish_hook: std::sync::Mutex::new(None),
             blocking_checkpoint_lock: Arc::new(TursoRwLock::new()),
             checkpoint_publish_in_progress: AtomicBool::new(false),
             schema_generation: AtomicU64::new(0),
@@ -7015,6 +7064,20 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             let hook = self.after_read_mark_hook.lock().unwrap().take();
             if let Some(hook) = hook {
                 (hook.0)();
+            }
+        }
+    }
+
+    /// Reports `point` to the test seam's hook, if one is set. The hook runs without the seam's
+    /// lock held, so it may install another.
+    #[cfg(any(test, feature = "test_helper"))]
+    pub(crate) fn run_publish_hook(&self, point: PublishPoint) {
+        let hook = self.publish_hook.lock().unwrap().take();
+        if let Some(mut hook) = hook {
+            (hook.0)(point);
+            let mut slot = self.publish_hook.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(hook);
             }
         }
     }

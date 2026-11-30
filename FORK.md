@@ -585,6 +585,46 @@ that opens as the database before it, and an encrypted spilling commit recovered
 its key) and one in `test_commit_replicator.rs` (a spilling commit's pages reach the replicator
 once each, in page order).
 
+### A commit's frame named its tables by an id a checkpoint could unbind
+2026-11-30, on branch `fix-table-id`, in the commit that adds this entry.
+`core/mvcc/database/mod.rs` (`populate_portable_changes`, `table_name_for_mv_table_id`,
+`TableOrigins`), `core/mvcc/database/checkpoint.rs`.
+Why: under full suite load a commit to the forge's state database failed with `portable changes
+cannot resolve user data table id MVTableId(-165)` (`-139` on an earlier run) while a checkpoint
+ran, and passed on a rerun (the auditor's A-665). A commit entry's table is logged as the id the
+table was made with or, once a checkpoint has bound its root page in `table_id_to_rootpage`, as
+the negative of that root page (`canonical_log_id`), read as the entry is built; the commit then
+named each logged id for its frame by reading it as a root page in the connection's schema, the
+shared schema and the live `sqlite_schema` versions of the MVCC store, and by the map last, which is
+keyed by the id the table was made with. A checkpoint publishes in three steps beside commits (a
+passive one, and a TRUNCATE one in a database opened with passive checkpoints, whose transactions
+take no checkpoint lock): the root in the map, then the table's `sqlite_schema` version, then the
+shared schema. A commit that read the map after the first and looked up the id before the second
+found no table with that root page, and nothing under the negative in the map. The same race
+wrote a delete without its row's key (its table found nowhere, and no error), and a logged id
+that is also the id another table was made with named the commit's rows for that table: ids and
+root pages are one number space, and ids are handed out before root pages are known.
+What: a table is named by the id it was made with, kept from the write set (`TableOrigins`, only
+when the commit writes portable changes), never by the id the log carries: by the frame's own
+schema rows, then by the stores, each read by the table's own id and, on a miss, by the root the map
+binds it to, read after the miss (a store that the publication passed between its reads has the
+root, and the map has bound it by then: the order of the lookups is the order of the publication,
+which `apply_checkpoint_publish_window` states and no reader may see go back), then, for a table the
+frame drops or alters, by the schema row of its root. A delete names its table by the same id. A commit
+whose entries give one log id to two tables, or that makes a table with the log id of one it writes,
+is refused with an internal error, as its frame's object map could name only one. No lock and no
+retry; the log format and the API are unchanged. `MvStore::publish_hook` (under `cfg(test)` and
+`test_helper`) reports each step of a publication (`PublishPoint`) to a hook that can run another
+transaction's steps in the middle of it.
+Tests: in `tests/integration/mvcc_log_replicator.rs`, each run in about a second and none by timing:
+a commit parked after its end timestamp builds its frame in the hook of a real passive checkpoint
+after the map binds the root (it failed with `Corrupt(... MVTableId(-16))`) and after the
+`sqlite_schema` version is patched; a commit of 1,100 deletes builds its first step's deletes
+there (a frame 10,609 bytes long against 20,659 for one built after the checkpoint: the deletes had
+lost their keys); a commit that builds across a checkpoint logs one table as two ids and its frame
+names both; and the two refusals. Seen failing without the change: the first, the deletes and the
+two refusals.
+
 ## Additions
 
 ### Background checkpoint (`PRAGMA mvcc_background_checkpoint`)

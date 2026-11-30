@@ -10,7 +10,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use turso_core::{Completion, DatabaseOpts, LimboError, LogReplicator, ReplicatedFrame};
+use turso_core::mvcc::database::{CommitYieldPoint, PublishHook, PublishPoint};
+use turso_core::mvcc::yield_hooks::YieldPointMarker;
+use turso_core::mvcc::yield_points::{YieldInjector, YieldPoint};
+use turso_core::{
+    Completion, DatabaseOpts, LimboError, LogReplicator, ReplicatedFrame, StepResult,
+};
 
 use crate::common::{limbo_exec_rows, TempDatabase};
 
@@ -1108,4 +1113,405 @@ fn a_checkpoint_during_a_file_copy_changes_neither_its_pages_nor_its_cut() {
     let expected: Vec<(i64, String)> = (1..=20).map(|id| (id, format!("before {id}"))).collect();
     assert_eq!(rows(&read), expected);
     assert_eq!(integrity(&read), "ok");
+}
+
+/// Stops a state machine once at each of the points it is given.
+#[derive(Debug)]
+struct ParkAt(Mutex<Vec<YieldPoint>>);
+
+impl YieldInjector for ParkAt {
+    fn should_yield(&self, _instance_id: u64, _selection_key: u64, point: YieldPoint) -> bool {
+        let mut left = self.0.lock().unwrap();
+        match left.iter().position(|p| *p == point) {
+            Some(at) => {
+                left.remove(at);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// A replicated database with a table `things` of `rows` rows that no checkpoint has given a
+/// root page, made after a table and a checkpoint that use pages of the file, so that the root
+/// page the next checkpoint gives `things` is not the negative of its id (a table made first has
+/// that id).
+fn database_with_a_table_awaiting_its_root(
+    name: &str,
+    rows: usize,
+) -> (TempDatabase, Arc<Recorder>) {
+    let (db, recorder) = leader(name);
+    let setup = db.connect_limbo();
+    setup
+        .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    setup
+        .execute("CREATE TABLE filler (id INTEGER PRIMARY KEY, text TEXT)")
+        .unwrap();
+    setup.execute("BEGIN CONCURRENT").unwrap();
+    for id in 0..60 {
+        setup
+            .execute(format!(
+                "INSERT INTO filler VALUES ({id}, '{}')",
+                "filler ".repeat(100)
+            ))
+            .unwrap();
+    }
+    setup.execute("COMMIT").unwrap();
+    setup.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    setup
+        .execute("CREATE TABLE things (id INTEGER PRIMARY KEY, name TEXT)")
+        .unwrap();
+    setup.execute("BEGIN CONCURRENT").unwrap();
+    for id in 1..=rows {
+        setup
+            .execute(format!("INSERT INTO things VALUES ({id}, 'row {id}')"))
+            .unwrap();
+    }
+    setup.execute("COMMIT").unwrap();
+    (db, recorder)
+}
+
+/// A commit of `write` that has its end timestamp and has not begun to build its frame, parked,
+/// and a passive checkpoint that gives `things` its root page. At `at` in the checkpoint's
+/// publication the commit takes `steps_in_publication` steps, then it finishes after the
+/// checkpoint. Returns what the steps in the publication returned and the frames the replicator
+/// got.
+fn commit_beside_a_publish(
+    name: &str,
+    rows: usize,
+    write: &str,
+    at: PublishPoint,
+    steps_in_publication: usize,
+) -> (Vec<Result<StepResult, LimboError>>, Vec<ReplicatedFrame>) {
+    let (db, recorder) = database_with_a_table_awaiting_its_root(name, rows);
+    let writer = db.connect_limbo();
+    writer.execute("BEGIN CONCURRENT").unwrap();
+    writer.execute(write).unwrap();
+    writer.set_yield_injector(Some(Arc::new(ParkAt(Mutex::new(vec![
+        CommitYieldPoint::BuildLogRecordStart.point(),
+        CommitYieldPoint::LogRecordPrepared.point(),
+    ])))));
+    let commit = Arc::new(Mutex::new(writer.prepare("COMMIT").unwrap()));
+    let first = commit.lock().unwrap().step();
+    assert!(
+        matches!(first, Ok(StepResult::Yield)),
+        "the commit parks before it builds its frame: {first:?}"
+    );
+
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let (hook_commit, hook_steps) = (commit.clone(), steps.clone());
+    let store = db.db.get_mv_store().clone().unwrap();
+    *store.publish_hook.lock().unwrap() = Some(PublishHook(Box::new(move |reached| {
+        if reached == at {
+            for _ in 0..steps_in_publication {
+                let step = hook_commit.lock().unwrap().step();
+                hook_steps.lock().unwrap().push(step);
+            }
+        }
+    })));
+    db.connect_limbo()
+        .execute("PRAGMA wal_checkpoint(PASSIVE)")
+        .unwrap();
+    *store.publish_hook.lock().unwrap() = None;
+    let steps = std::mem::take(&mut *steps.lock().unwrap());
+    if steps.iter().all(|step| step.is_ok()) {
+        commit.lock().unwrap().run_ignore_rows().unwrap();
+    }
+    let frames = recorder.frames.lock().unwrap().clone();
+    (steps, frames)
+}
+
+/// The frames of the same commit of `write` after the checkpoint, beside no other step.
+fn commit_after_a_checkpoint(name: &str, rows: usize, write: &str) -> Vec<ReplicatedFrame> {
+    let (db, recorder) = database_with_a_table_awaiting_its_root(name, rows);
+    db.connect_limbo()
+        .execute("PRAGMA wal_checkpoint(PASSIVE)")
+        .unwrap();
+    let writer = db.connect_limbo();
+    writer.execute("BEGIN CONCURRENT").unwrap();
+    writer.execute(write).unwrap();
+    writer.execute("COMMIT").unwrap();
+    let frames = recorder.frames.lock().unwrap().clone();
+    frames
+}
+
+/// A passive checkpoint publishes the root it gave a table in three steps (the root map, then the
+/// `sqlite_schema` versions of the MVCC store, then the shared schema), and a commit that is
+/// building its frame beside it may read the table's id from the map after the first and name
+/// it from the schemas before the second. The commit still names its table.
+#[test]
+fn a_commit_building_its_frame_as_a_checkpoint_binds_its_tables_root_still_names_it() {
+    let (steps, frames) = commit_beside_a_publish(
+        "table_id_race_bound.db",
+        2,
+        "INSERT INTO things VALUES (100, 'raced')",
+        PublishPoint::RootsBound,
+        1,
+    );
+    assert!(
+        matches!(steps.as_slice(), [Ok(StepResult::Yield)]),
+        "the commit's build did not end: {steps:?}"
+    );
+    let frame = frames.last().unwrap();
+    assert!(
+        contains(&frame.bytes, b"things") && contains(&frame.bytes, b"raced"),
+        "the frame does not name its table"
+    );
+}
+
+/// The same, with the `sqlite_schema` versions already patched and the shared schema not.
+#[test]
+fn a_commit_building_its_frame_as_a_checkpoint_patches_its_tables_schema_row_still_names_it() {
+    let (steps, frames) = commit_beside_a_publish(
+        "table_id_race_patched.db",
+        2,
+        "INSERT INTO things VALUES (100, 'raced')",
+        PublishPoint::SchemaRowsPatched,
+        1,
+    );
+    assert!(
+        matches!(steps.as_slice(), [Ok(StepResult::Yield)]),
+        "the commit's build did not end: {steps:?}"
+    );
+    let frame = frames.last().unwrap();
+    assert!(
+        contains(&frame.bytes, b"things") && contains(&frame.bytes, b"raced"),
+        "the frame does not name its table"
+    );
+}
+
+/// A delete names its table to carry the key of its row (`portable_delete_op_extension...`), and
+/// a miss there is no error: the delete is written without its key. A commit of more entries than
+/// one step of its build takes builds the deletes of its first step beside the publication, and
+/// ends its build after it, when every store names the table: the frame still has every delete's
+/// key, as one built after the checkpoint has.
+#[test]
+fn deletes_built_as_a_checkpoint_binds_their_tables_root_still_carry_their_keys() {
+    const ROWS: usize = 1100;
+    let (steps, frames) = commit_beside_a_publish(
+        "table_id_race_deletes.db",
+        ROWS,
+        "DELETE FROM things",
+        PublishPoint::RootsBound,
+        2,
+    );
+    assert!(
+        steps.iter().all(|step| step.is_ok()),
+        "the commit's build failed: {steps:?}"
+    );
+    let raced = frames.last().unwrap();
+    let after = commit_after_a_checkpoint("table_id_race_control.db", ROWS, "DELETE FROM things");
+    let after = after.last().unwrap();
+    assert!(
+        raced.bytes.len().abs_diff(after.bytes.len()) < ROWS,
+        "the raced frame is {} bytes, one built after the checkpoint {}: deletes lost their keys",
+        raced.bytes.len(),
+        after.bytes.len()
+    );
+}
+
+/// The root page `sqlite_schema` gives table `name`: negative until a checkpoint gives it a page.
+fn root_page_of(conn: &Arc<turso_core::Connection>, name: &str) -> i64 {
+    match &limbo_exec_rows(
+        conn,
+        &format!("SELECT rootpage FROM sqlite_schema WHERE name = '{name}'"),
+    )[..]
+    {
+        [row] => match row[0] {
+            rusqlite::types::Value::Integer(root) => root,
+            ref other => panic!("{name}'s root page is {other:?}"),
+        },
+        rows => panic!("{name} is not a table: {rows:?}"),
+    }
+}
+
+/// A commit of the first `taken_before` steps of its build, a checkpoint, then the rest of the
+/// commit: the entries built before the checkpoint carry the id a table was made with, those
+/// built after it the negative of the root page the checkpoint gave. Returns the frames.
+fn commit_across_a_checkpoint(
+    name: &str,
+    rows: usize,
+    write: &str,
+    taken_before: usize,
+) -> Vec<ReplicatedFrame> {
+    let (db, recorder) = database_with_a_table_awaiting_its_root(name, rows);
+    let writer = db.connect_limbo();
+    writer.execute("BEGIN CONCURRENT").unwrap();
+    writer.execute(write).unwrap();
+    writer.set_yield_injector(Some(Arc::new(ParkAt(Mutex::new(vec![
+        CommitYieldPoint::BuildLogRecordStart.point(),
+        CommitYieldPoint::LogRecordPrepared.point(),
+    ])))));
+    let mut commit = writer.prepare("COMMIT").unwrap();
+    assert!(
+        matches!(commit.step(), Ok(StepResult::Yield)),
+        "the commit parks before it builds its frame"
+    );
+    for _ in 0..taken_before {
+        commit.step().unwrap();
+    }
+    db.connect_limbo()
+        .execute("PRAGMA wal_checkpoint(PASSIVE)")
+        .unwrap();
+    commit.run_ignore_rows().unwrap();
+    let frames = recorder.frames.lock().unwrap().clone();
+    frames
+}
+
+/// A table is named for each id its commit's entries carry it as: built across a checkpoint, a
+/// commit's entries carry a table as the id it was made with and then as its root page's negative,
+/// and the frame's object map holds an entry for each (a few bytes), none lost with the keys of
+/// the deletes.
+#[test]
+fn a_commit_that_logs_a_table_as_two_ids_names_it_for_both() {
+    const ROWS: usize = 1100;
+    let frame_len = |frames: Vec<ReplicatedFrame>| frames.last().unwrap().bytes.len();
+    let before = frame_len(commit_across_a_checkpoint(
+        "table_id_race_ids_before.db",
+        ROWS,
+        "DELETE FROM things",
+        3,
+    ));
+    let after = frame_len(commit_after_a_checkpoint(
+        "table_id_race_ids_after.db",
+        ROWS,
+        "DELETE FROM things",
+    ));
+    let across = frame_len(commit_across_a_checkpoint(
+        "table_id_race_ids_across.db",
+        ROWS,
+        "DELETE FROM things",
+        2,
+    ));
+    assert!(
+        before.abs_diff(after) < 3,
+        "a frame of one id is {before} bytes, or {after}"
+    );
+    assert!(
+        across > after && across - after < 16,
+        "a frame of both ids is {across} bytes, of one {after}"
+    );
+}
+
+/// The root page a passive checkpoint gives `things` in a database made by
+/// `database_with_a_table_awaiting_its_root`.
+fn root_page_the_checkpoint_gives_things(name: &str) -> i64 {
+    let (db, _) = database_with_a_table_awaiting_its_root(name, 2);
+    let conn = db.connect_limbo();
+    conn.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    root_page_of(&conn, "things")
+}
+
+/// `things` awaiting its root page, and a transaction that makes empty tables, up to the one whose
+/// id is `offset` from the negative of the root page the checkpoint will give `things`, and
+/// writes `things`; its commit parked after its end timestamp. An id and a root page of two tables
+/// can be the same number: ids are handed out before root pages are known, and a checkpoint moves
+/// the next id below a root page only when it publishes it. Returns the database, its replicator,
+/// the connection with the transaction open, the parked commit's statement and that root page.
+fn a_commit_that_made_tables_up_to_the_id_of_things_root(
+    name: &str,
+    writes_the_last_table: bool,
+) -> (TempDatabase, Arc<Recorder>, turso_core::Statement, i64) {
+    let offset = 0;
+    let root = root_page_the_checkpoint_gives_things(&format!("{name}.probe"));
+    let (db, recorder) = database_with_a_table_awaiting_its_root(name, 2);
+    let writer = db.connect_limbo();
+    writer.execute("BEGIN CONCURRENT").unwrap();
+    let mut made_up_to = None;
+    for made in 0..root {
+        let table = format!("made_{made}");
+        writer
+            .execute(format!(
+                "CREATE TABLE {table} (id INTEGER PRIMARY KEY, name TEXT)"
+            ))
+            .unwrap();
+        let id = root_page_of(&writer, &table);
+        assert!(id < 0, "a table made after the checkpoint has no root page");
+        assert!(
+            id >= -root + offset,
+            "no table was made with the id {}",
+            -root + offset
+        );
+        if id == -root + offset {
+            made_up_to = Some(table);
+            break;
+        }
+    }
+    let last = made_up_to.unwrap_or_else(|| panic!("no table was made with the id {}", -root));
+    if writes_the_last_table {
+        writer
+            .execute(format!("INSERT INTO {last} VALUES (1, 'other')"))
+            .unwrap();
+    }
+    writer
+        .execute("INSERT INTO things VALUES (100, 'one')")
+        .unwrap();
+    let commit = parked_commit(&writer);
+    (db, recorder, commit, root)
+}
+
+/// `conn`'s transaction's commit, parked after its end timestamp and before it builds its frame.
+fn parked_commit(conn: &Arc<turso_core::Connection>) -> turso_core::Statement {
+    conn.set_yield_injector(Some(Arc::new(ParkAt(Mutex::new(vec![
+        CommitYieldPoint::BuildLogRecordStart.point(),
+    ])))));
+    let mut commit = conn.prepare("COMMIT").unwrap();
+    assert!(
+        matches!(commit.step(), Ok(StepResult::Yield)),
+        "the commit parks before it builds its frame"
+    );
+    commit
+}
+
+/// A table made by the commit with the id that is the negative of `things`' root page has a
+/// schema row of the frame that names that id, and so does `things`' data: the frame's object map
+/// cannot name both, so the commit is refused, and leaves nothing.
+#[test]
+fn a_commit_that_makes_a_table_with_the_log_id_of_another_is_refused() {
+    let (db, recorder, mut commit, root) =
+        a_commit_that_made_tables_up_to_the_id_of_things_root("table_id_race_made_table.db", false);
+    db.connect_limbo()
+        .execute("PRAGMA wal_checkpoint(PASSIVE)")
+        .unwrap();
+    let refused = commit.run_ignore_rows();
+    assert!(
+        matches!(&refused, Err(LimboError::InternalError(why)) if why.contains("for both")),
+        "the table made with the id {} is not refused: {refused:?}",
+        -root
+    );
+    assert!(
+        recorder
+            .frames
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|frame| !contains(&frame.bytes, b"made_")),
+        "a refused commit has a frame"
+    );
+}
+
+/// The same table, written: two tables of the commit's entries have the one log id.
+#[test]
+fn a_commit_of_two_tables_with_one_log_id_is_refused() {
+    let (db, recorder, mut commit, root) =
+        a_commit_that_made_tables_up_to_the_id_of_things_root("table_id_race_two_tables.db", true);
+    db.connect_limbo()
+        .execute("PRAGMA wal_checkpoint(PASSIVE)")
+        .unwrap();
+    let refused = commit.run_ignore_rows();
+    assert!(
+        matches!(&refused, Err(LimboError::InternalError(why)) if why.contains("both logged as")),
+        "the table written with the id {} is not refused: {refused:?}",
+        -root
+    );
+    assert!(
+        recorder
+            .frames
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|frame| !contains(&frame.bytes, b"other")),
+        "a refused commit has a frame"
+    );
 }

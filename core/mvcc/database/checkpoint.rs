@@ -2167,6 +2167,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     .insert_version_raw(&mut row_versions, row_version)?;
             }
         }
+        #[cfg(any(test, feature = "test_helper"))]
+        self.mvstore
+            .run_publish_hook(crate::mvcc::database::PublishPoint::SchemaRowsPatched);
 
         if !self.has_unpublished_schema_changes()
             && self.ended_created_roots.is_empty()
@@ -2262,6 +2265,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     /// Apply deferred root-map mutations, advance `durable_txid_max`, and publish the staged
     /// page-1 header + schema roots. Caller must either hold `blocking_checkpoint_lock` write
     /// (truncate / explicit passive) or run inside `MvStore::finish_passive_publish_window`.
+    ///
+    /// A new root is published in three steps, in this order and never undone: it is bound in
+    /// `table_id_to_rootpage`, then the table's `sqlite_schema` version in the MVCC store says
+    /// it, then the shared schema does (`publish_checkpointed_schema_roots`). Commits run beside
+    /// this, and readers rely on the order: a cursor on a published root asks the map for its
+    /// table, so the map comes first, and a store says a table's own id until a step has passed
+    /// it and its root after (`table_name_for_mv_table_id` reads each store by the id and then by
+    /// the root, so a step that passes a store between the two reads is seen).
     fn apply_checkpoint_publish_window(
         &mut self,
         materialized_at: WalPos,
@@ -2291,6 +2302,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     .record_rootpage_alloc(*id, *root, self.snapshot_ts, WalPos::STAGED);
             }
         }
+        #[cfg(any(test, feature = "test_helper"))]
+        self.mvstore
+            .run_publish_hook(crate::mvcc::database::PublishPoint::RootsBound);
         self.pending_alloc_roots.clear();
         for table_id in std::mem::replace(&mut self.staged_roots, crate::alloc::vec![]) {
             self.mvstore

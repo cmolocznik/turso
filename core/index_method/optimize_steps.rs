@@ -139,6 +139,8 @@ pub(crate) struct OptimizeSteps {
     lock_wait_over: bool,
     /// The sleep the statement asks of its caller before it is stepped again, while it gives way.
     wait: Option<Duration>,
+    /// What the cursors of the steps run so far examined, for the statement's metrics.
+    work: crate::vdbe::metrics::CursorWork,
 }
 
 enum Phase {
@@ -218,6 +220,7 @@ impl OptimizeSteps {
             refusals: 0,
             lock_wait_over: false,
             wait: None,
+            work: crate::vdbe::metrics::CursorWork::default(),
         }
     }
 
@@ -230,6 +233,11 @@ impl OptimizeSteps {
     /// asked.
     pub(crate) fn take_wait(&mut self) -> Option<Duration> {
         self.wait.take()
+    }
+
+    /// What the cursors of the steps run since last asked examined.
+    pub(crate) fn take_work(&mut self) -> crate::vdbe::metrics::CursorWork {
+        std::mem::take(&mut self.work)
     }
 
     fn steps(&self) -> Result<&Arc<Connection>> {
@@ -276,7 +284,10 @@ impl OptimizeSteps {
                             self.phase = Phase::Whole(statement);
                             return Ok(IOResult::IO(io));
                         }
-                        Ok(IOResult::Done(())) => return Ok(IOResult::Done(())),
+                        Ok(IOResult::Done(())) => {
+                            self.work.merge(&whole.metrics().cursor_work);
+                            return Ok(IOResult::Done(()));
+                        }
                         Err(error) => return Err(error),
                     }
                 }
@@ -331,6 +342,7 @@ impl OptimizeSteps {
                             return Ok(IOResult::IO(io));
                         }
                         Ok(IOResult::Done(())) => {
+                            self.work.merge(&step.metrics().cursor_work);
                             self.left = recorded_progress(&steps);
                             self.phase = Phase::Commit(None);
                         }

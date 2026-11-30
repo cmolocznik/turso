@@ -264,7 +264,7 @@ fn an_expression_that_is_not_one_is_refused(tmp_db: TempDatabase) {
 }
 
 #[turso_macros::test]
-fn an_index_takes_one_column_and_no_option(tmp_db: TempDatabase) {
+fn an_index_takes_one_column_and_the_option_min_layer_only(tmp_db: TempDatabase) {
     let conn = tmp_db.connect_limbo();
     conn.execute(TABLE).unwrap();
     assert!(conn
@@ -273,6 +273,66 @@ fn an_index_takes_one_column_and_no_option(tmp_db: TempDatabase) {
     assert!(conn
         .execute("CREATE INDEX opt ON docs USING trigram (text) WITH (depth = 2)")
         .is_err());
+    // The merge policy's smallest level, in texts, from 1 to 10,000,000.
+    for refused in ["0", "-5", "'x'", "10000001", "1.5", "NULL"] {
+        assert!(
+            conn.execute(format!(
+                "CREATE INDEX bad ON docs USING trigram (text) WITH (min_layer = {refused})"
+            ))
+            .is_err(),
+            "min_layer = {refused} was taken"
+        );
+    }
+    conn.execute("CREATE INDEX leveled ON docs USING trigram (text) WITH (min_layer = 100)")
+        .unwrap();
+}
+
+/// The option sets the merge policy, and it is the index's after a reopen of the database: with a
+/// smallest level of one text, the merged segment of eight and seven of one are of two levels and
+/// merge no more, which the default level (everything under 10,000 texts is one) does not do.
+#[test]
+fn the_smallest_level_is_kept_by_the_index_across_a_reopen() {
+    let tmp_db = mvcc_index_db("trigram-min-layer.db");
+    let conn = tmp_db.connect_limbo();
+    conn.execute(TABLE).unwrap();
+    conn.execute("CREATE INDEX docs_by_trigram ON docs USING trigram (text) WITH (min_layer = 1)")
+        .unwrap();
+    let insert = |conn: &Arc<turso_core::Connection>, n: u32| {
+        conn.execute(format!(
+            "INSERT INTO docs VALUES ('p{n}', 'text number {n} of the segments')"
+        ))
+        .unwrap();
+    };
+    for n in 0..8 {
+        insert(&conn, n);
+    }
+    conn.execute("OPTIMIZE INDEX docs_by_trigram").unwrap();
+    for n in 8..15 {
+        insert(&conn, n);
+    }
+    let path = tmp_db.path.clone();
+    drop(conn);
+    drop(tmp_db);
+    let reopened = TempDatabase::builder()
+        .with_db_path(&path)
+        .with_opts(turso_core::DatabaseOpts::new().with_index_method(true))
+        .with_mvcc(true)
+        .build();
+    let conn = reopened.connect_limbo();
+    let examined = run_counting(&conn, "OPTIMIZE INDEX docs_by_trigram");
+    // Seven segments of one text and one of eight are two levels: nothing to merge, and the run
+    // reads the list of segments only.
+    assert!(
+        examined < 100,
+        "the reopened index merged: {examined} entries examined"
+    );
+    // An eighth segment of one text makes a level of eight.
+    insert(&conn, 15);
+    let examined = run_counting(&conn, "OPTIMIZE INDEX docs_by_trigram");
+    assert!(
+        examined > 300,
+        "eight segments of a level were not merged: {examined}"
+    );
 }
 
 fn mvcc_index_db(name: &str) -> TempDatabase {
@@ -808,4 +868,218 @@ fn a_whole_merge_drops_every_removed_text_where_the_policy_merges_nothing() {
         "a lone segment: {second} waits for the removed word, {never} for never, {held} held"
     );
     assert_eq!(matching(&conn, "keep w7$").len(), 2);
+}
+
+/// What `OPTIMIZE INDEX` and queries examine, counted by the cursors of the index method as the
+/// statement's metrics count them (a debug build's counters): the entries of the MVCC skiplist and
+/// the rows of the B-tree they looked at, visible or not.
+fn run_counting(conn: &Arc<turso_core::Connection>, sql: &str) -> u64 {
+    let mut statement = conn.prepare(sql).unwrap();
+    loop {
+        match statement.step().unwrap() {
+            turso_core::StepResult::Done => break,
+            turso_core::StepResult::Row => {}
+            _ => statement.wait_io().unwrap(),
+        }
+    }
+    statement.metrics().cursor_work.entries_examined()
+}
+
+/// A statement's metrics count what its index method's cursors examine, a query's and an
+/// `OPTIMIZE INDEX` step's too (a debug build's counters): they counted the statement's own
+/// cursors only.
+#[test]
+fn a_statement_counts_what_its_index_method_cursors_examine() {
+    let tmp_db = mvcc_index_db("trigram-counted.db");
+    let conn = tmp_db.connect_limbo();
+    conn.execute(TABLE).unwrap();
+    conn.execute(INDEX).unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(5);
+    for n in 0..3 {
+        conn.execute(format!(
+            "INSERT INTO docs VALUES ('p{n}', {})",
+            quoted(&words_text(&mut rng))
+        ))
+        .unwrap();
+    }
+    assert!(run_counting(&conn, "SELECT path FROM docs WHERE code_match(text, 'w1')") > 0);
+    conn.set_index_merges_whole(true);
+    assert!(run_counting(&conn, "OPTIMIZE INDEX docs_by_trigram") > 0);
+}
+
+/// A text of words from a small vocabulary: the trigrams of each text are shared with many.
+fn words_text(rng: &mut ChaCha8Rng) -> String {
+    (0..60)
+        .map(|_| format!("w{}", rng.next_u32() % 400))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A database whose `postings` rows of `dead` segments are dead: checkpointed into the B-tree, the
+/// texts they held then removed, and a merge of every segment (which drops the removed texts and
+/// deletes the segments' rows) not yet checkpointed, so the rows are shadowed in the B-tree and
+/// have tombstones in the skiplist. Then two segments of the same live texts whatever `dead` is.
+fn with_dead_segments(dead: usize) -> (TempDatabase, Arc<turso_core::Connection>) {
+    let tmp_db = mvcc_index_db(&format!("trigram-dead-{dead}.db"));
+    let conn = tmp_db.connect_limbo();
+    conn.execute(TABLE).unwrap();
+    conn.execute(INDEX).unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(21);
+    for n in 0..dead {
+        let rows: Vec<String> = (0..6)
+            .map(|m| format!("('dead{n}_{m}', {})", quoted(&words_text(&mut rng))))
+            .collect();
+        conn.execute(format!("INSERT INTO docs VALUES {}", rows.join(", ")))
+            .unwrap();
+    }
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    conn.execute("DELETE FROM docs").unwrap();
+    conn.set_index_merges_whole(true);
+    conn.execute("OPTIMIZE INDEX docs_by_trigram").unwrap();
+    conn.set_index_merges_whole(false);
+    // The same live texts whatever `dead` was: two segments.
+    let mut live = ChaCha8Rng::seed_from_u64(22);
+    for n in 0..2 {
+        let rows: Vec<String> = (0..6)
+            .map(|m| format!("('live{n}_{m}', {})", quoted(&words_text(&mut live))))
+            .collect();
+        conn.execute(format!("INSERT INTO docs VALUES {}", rows.join(", ")))
+            .unwrap();
+    }
+    (tmp_db, conn)
+}
+
+/// A merge, and a query, read the segments they read and no more: what they examine does not grow
+/// with the segments whose rows were deleted before them and are not yet out of the B-tree
+/// (`FORK.md`, "trigram: reads bounded to a segment"). Walking past the dead rows made a merge of
+/// ten-text segments take minutes after two merges.
+#[test]
+fn a_merge_and_a_query_examine_no_dead_segment() {
+    let (_few, few) = with_dead_segments(2);
+    let (_many, many) = with_dead_segments(12);
+    let query = "SELECT path FROM docs WHERE code_match(text, 'w7 w11 w13')";
+    let few_query = run_counting(&few, query);
+    let many_query = run_counting(&many, query);
+    few.set_index_merges_whole(true);
+    many.set_index_merges_whole(true);
+    let optimize = "OPTIMIZE INDEX docs_by_trigram";
+    let (few_merge, many_merge) = (run_counting(&few, optimize), run_counting(&many, optimize));
+    eprintln!(
+        "examined: a query {few_query} with 2 dead segments, {many_query} with 12; a merge {few_merge} and {many_merge}"
+    );
+    assert!(
+        many_query <= few_query + few_query / 4 + 64,
+        "a query examined {few_query} entries beside 2 dead segments and {many_query} beside 12"
+    );
+    assert!(
+        many_merge <= few_merge + few_merge / 4 + 64,
+        "a merge examined {few_merge} entries beside 2 dead segments and {many_merge} beside 12"
+    );
+}
+
+/// Eight segments of three texts each; segment `k` uses its own four letters, so the trigrams of
+/// the segments are disjoint and, in order, one block of 64 after another. Checkpointed into the
+/// B-tree.
+fn eight_segments_of_their_own_letters(name: &str) -> (TempDatabase, Arc<turso_core::Connection>) {
+    let tmp_db = mvcc_index_db(name);
+    let conn = tmp_db.connect_limbo();
+    conn.execute(TABLE).unwrap();
+    conn.execute(INDEX).unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(31);
+    for k in 0..8u8 {
+        let letters: Vec<char> = (0..4).map(|n| (b'a' + 4 * k + n) as char).collect();
+        let rows: Vec<String> = (0..3)
+            .map(|m| {
+                let text: String = (0..400)
+                    .map(|_| letters[rng.next_u32() as usize % 4])
+                    .collect();
+                format!("('s{k}_{m}', '{text}')")
+            })
+            .collect();
+        conn.execute(format!("INSERT INTO docs VALUES {}", rows.join(", ")))
+            .unwrap();
+    }
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    (tmp_db, conn)
+}
+
+/// Makes a merge's steps hold at most `bytes`, on this thread, until it is dropped.
+struct StepBytes;
+
+impl StepBytes {
+    fn of(bytes: usize) -> Self {
+        turso_core::index_method::trigram::set_trigram_step_bytes_for_test(Some(bytes));
+        Self
+    }
+}
+
+impl Drop for StepBytes {
+    fn drop(&mut self) {
+        turso_core::index_method::trigram::set_trigram_step_bytes_for_test(None);
+    }
+}
+
+/// Three segments of one text each, of 12,000 letters of thirteen: about 2,000 lists each, which
+/// a merge's cleanup removes in a few hundred steps of 1,000 bytes. Checkpointed into the B-tree.
+fn three_large_segments(name: &str) -> (TempDatabase, Arc<turso_core::Connection>) {
+    let tmp_db = mvcc_index_db(name);
+    let conn = tmp_db.connect_limbo();
+    conn.execute(TABLE).unwrap();
+    conn.execute(INDEX).unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(41);
+    for k in 0..3u8 {
+        let text: String = (0..12_000)
+            .map(|_| (b'a' + 13 * (k % 2) + (rng.next_u32() % 13) as u8) as char)
+            .collect();
+        conn.execute(format!("INSERT INTO docs VALUES ('big{k}', '{text}')"))
+            .unwrap();
+    }
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    (tmp_db, conn)
+}
+
+/// A merge in small steps examines little more than a merge in one: a step of the cleanup of the
+/// merged segments' rows goes on after the rows the step before it removed, and does not walk
+/// them again (it walked all of them: 168,000 entries in steps of 4,000 bytes, against 38,000).
+#[test]
+fn a_cleanup_in_small_steps_does_not_walk_what_the_steps_before_it_removed() {
+    let (_whole_db, whole) = three_large_segments("trigram-cleanup-whole.db");
+    let (_small_db, small) = three_large_segments("trigram-cleanup-small.db");
+    whole.set_index_merges_whole(true);
+    small.set_index_merges_whole(true);
+    let optimize = "OPTIMIZE INDEX docs_by_trigram";
+    let one_step = run_counting(&whole, optimize);
+    let many_steps = {
+        let _steps = StepBytes::of(4000);
+        run_counting(&small, optimize)
+    };
+    eprintln!("examined: a merge in big steps {one_step}, in steps of 4000 bytes {many_steps}");
+    assert!(
+        many_steps <= one_step * 2,
+        "a merge examined {one_step} entries in big steps and {many_steps} in steps of 4000 bytes"
+    );
+}
+
+/// A source whose entries are all behind the trigram a merge is at is looked in no more: of eight
+/// sources of disjoint trigrams, 512 trigrams in all, a merge makes (counting an mvcc and a
+/// B-tree seek for each, and those of its writes) 7,500 seeks, and 10,900 when each source is
+/// looked in for every trigram.
+#[test]
+fn a_merge_looks_no_more_in_a_source_that_has_nothing_after_the_trigram() {
+    let (_db, conn) = eight_segments_of_their_own_letters("trigram-exhausted.db");
+    conn.set_index_merges_whole(true);
+    let mut statement = conn.prepare("OPTIMIZE INDEX docs_by_trigram").unwrap();
+    loop {
+        match statement.step().unwrap() {
+            turso_core::StepResult::Done => break,
+            turso_core::StepResult::Row => {}
+            _ => statement.wait_io().unwrap(),
+        }
+    }
+    let seeks = statement.metrics().cursor_work.seeks();
+    eprintln!("seeks of a merge of eight sources of 64 trigrams each: {seeks}");
+    assert!(
+        seeks < 9_000,
+        "a merge of eight sources and 512 trigrams made {seeks} seeks"
+    );
 }

@@ -7350,6 +7350,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         direction: IterationDirection,
         snapshot: MvccReadSnapshot,
         index_iterator: &mut Option<MvccIterator<'static, Arc<SortableIndexKey>, A>>,
+        // A forward scan that is not eq-only ends after the last entry that shares the first
+        // columns of this key (`SortableIndexKey` ordering compares only the shorter key's
+        // columns): the skiplist walk stops there, as it does for an eq-only seek, and not at the
+        // last entry of the index after however many deleted ones.
+        upper: Option<&SortableIndexKey>,
         work: CursorWorkRef<'_>,
     ) -> Result<Option<(RowID, RowVersions<A>)>> {
         let index_rows = self.get_or_create_index_rows(index_id)?;
@@ -7377,7 +7382,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             } else {
                 Bound::Excluded(start)
             };
-            create_seek_range(start, direction)
+            match (direction, upper) {
+                (IterationDirection::Forwards, Some(upper)) => {
+                    (start, Bound::Included(upper.clone()))
+                }
+                _ => create_seek_range(start, direction),
+            }
         };
         let iter_box = match direction {
             IterationDirection::Forwards => {

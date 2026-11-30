@@ -855,6 +855,12 @@ pub trait CursorTrait: Any + Send + Sync {
     /// not support it ignores it.
     fn set_forward_bound(&mut self, _bound: Option<i64>) {}
 
+    /// A bound is a hint to a cursor that has dead rows to walk past: this one reads on, so a
+    /// reader checks the columns of the rows it is given.
+    fn set_prefix_bound(&mut self, _prefix: Option<ImmutableRecordRef<'_>>) -> Result<()> {
+        Ok(())
+    }
+
     /// Have this cursor's inserts and deletes of table rows refuse, as a write-write conflict at the
     /// write, a row another transaction has written that this cursor's snapshot does not include,
     /// which would make the write lose at commit: under MVCC an insert, and a delete of a row only

@@ -40,7 +40,13 @@ use crate::{return_if_io, Result, Value};
 /// Tantivy's `LogMergePolicy` defaults (`DEFAULT_MIN_NUM_SEGMENTS_IN_MERGE` and the rest).
 const MIN_SEGMENTS: usize = 8;
 const MAX_TEXTS: u64 = 10_000_000;
-const MIN_LAYER: u32 = 10_000;
+/// The default smallest level, in texts: a segment of fewer is of this size to the policy. It
+/// lumps the segments of a stream of small ones, ten texts each, into one level, which is
+/// rewritten whole each time seven more arrive (7.5 texts rewritten a text at 100 segments, 71 at
+/// 1,000); an index sets its own with `WITH (min_layer = N)`.
+pub(super) const MIN_LAYER: u32 = 10_000;
+/// The most an index's `min_layer` may be: the most texts a segment is merged to.
+pub(super) const MAX_MIN_LAYER: u32 = 10_000_000;
 const LEVEL_LOG_SIZE: f64 = 0.75;
 
 /// The most a step writes, in bytes of the entries it adds and removes: a mebibyte, as the forge's
@@ -66,7 +72,7 @@ fn step_bytes() -> usize {
 
 /// The segments `LogMergePolicy` would merge next, of `segments` with their sizes: the level of
 /// the smallest that has enough, as many of it as keep the merged segment within the largest.
-pub(super) fn choose(segments: &[(Vec<u8>, u32)]) -> Option<Vec<(Vec<u8>, u32)>> {
+pub(super) fn choose(segments: &[(Vec<u8>, u32)], min_layer: u32) -> Option<Vec<(Vec<u8>, u32)>> {
     let mut sorted: Vec<&(Vec<u8>, u32)> = segments
         .iter()
         .filter(|(_, texts)| u64::from(*texts) <= MAX_TEXTS)
@@ -75,7 +81,7 @@ pub(super) fn choose(segments: &[(Vec<u8>, u32)]) -> Option<Vec<(Vec<u8>, u32)>>
     let mut levels: Vec<Vec<&(Vec<u8>, u32)>> = Vec::new();
     let mut current = f64::MAX;
     for segment in sorted {
-        let size = f64::from(segment.1.max(MIN_LAYER)).log2();
+        let size = f64::from(segment.1.max(min_layer)).log2();
         if size < current - LEVEL_LOG_SIZE {
             current = size;
             levels.push(Vec::new());
@@ -146,7 +152,38 @@ enum Progress {
         first: i64,
     },
     Swap,
-    Cleanup,
+    /// Removing the sources' rows and the merge's own: the next is at or after `resume`.
+    Cleanup(Resume),
+}
+
+/// Where a cleanup goes on: the part it is in, and the last entry of it removed by a step that
+/// ended before the part did (its trigram and first number for a list, its number for a text), or
+/// none, which is the part's first entry. Each step starts there, not at the part's first entry: a
+/// step that began again at the first walked every row the steps before it had removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Resume {
+    part: Cleanup,
+    after: Option<(i64, i64)>,
+}
+
+impl Resume {
+    /// The start of a cleanup.
+    const START: Self = Self {
+        part: Cleanup::Postings(0),
+        after: None,
+    };
+
+    /// The columns after the owner's at which a reader of the part goes on.
+    fn rest(&self) -> Vec<Value> {
+        match (self.part, self.after) {
+            (_, None) => Vec::new(),
+            (Cleanup::Postings(_), Some((trigram, first))) => vec![
+                Value::from_i64(trigram),
+                Value::from_i64(first.saturating_add(1)),
+            ],
+            (_, Some((number, _))) => vec![Value::from_i64(number.saturating_add(1))],
+        }
+    }
 }
 
 /// `merges` rows: a source is (merge, 0, its place, segment, size); the progress is
@@ -171,7 +208,19 @@ impl Progress {
                 (1, place, trigram)
             }
             Self::Swap => (2, Vec::new(), 0),
-            Self::Cleanup => (3, Vec::new(), 0),
+            Self::Cleanup(resume) => {
+                let (tag, source) = match resume.part {
+                    Cleanup::Postings(source) => (0u8, source),
+                    Cleanup::Docs(source) => (1, source),
+                    Cleanup::Dropped => (2, 0),
+                };
+                let mut place = vec![tag];
+                place.extend_from_slice(&(source as u64).to_be_bytes());
+                let (after, second) = resume.after.unwrap_or((0, 0));
+                place.push(u8::from(resume.after.is_some()));
+                place.extend_from_slice(&second.to_be_bytes());
+                (3, place, after)
+            }
         }
     }
 
@@ -194,7 +243,27 @@ impl Progress {
                 }
             }
             2 => Self::Swap,
-            3 => Self::Cleanup,
+            3 => {
+                // The part's tag, its source, whether a step left an entry, and that entry's
+                // second number (its first is the cursor).
+                if place.len() != 1 + 8 + 1 + 8 {
+                    return Err(bad());
+                }
+                let (tag, has) = (&place[0], &place[9]);
+                let source: [u8; 8] = place[1..9].try_into().map_err(|_| bad())?;
+                let second: [u8; 8] = place[10..18].try_into().map_err(|_| bad())?;
+                let source = usize::try_from(u64::from_be_bytes(source)).map_err(|_| bad())?;
+                let part = match *tag {
+                    0 => Cleanup::Postings(source),
+                    1 => Cleanup::Docs(source),
+                    2 => Cleanup::Dropped,
+                    _ => return Err(bad()),
+                };
+                Self::Cleanup(Resume {
+                    part,
+                    after: (*has != 0).then(|| (cursor, i64::from_be_bytes(second))),
+                })
+            }
             _ => return Err(*corrupt("a merge's phase")),
         })
     }
@@ -236,6 +305,8 @@ impl Merge {
 pub(super) struct Step {
     /// The first step of a run: it finds whether there is work, and does none.
     first: bool,
+    /// The policy's smallest level, in texts.
+    min_layer: u32,
     state: State,
     writes: Writes,
     bytes: usize,
@@ -282,6 +353,8 @@ enum State {
         merge: Merge,
         part: Cleanup,
         reader: Reader,
+        /// The last entry of this part this step removed.
+        last: Option<(i64, i64)>,
     },
     Write,
     Finished,
@@ -303,23 +376,30 @@ struct Postings {
     resume_first: i64,
     /// The bytes of the source entries read into `numbers`, about what writing them takes.
     pending_bytes: usize,
+    /// Which sources hold no entry at or after the trigram last looked for in them: as the
+    /// trigrams go up they hold none for any later one, so they are looked in no more. Each
+    /// look is a seek, and one that finds the end of its source's entries is one for every
+    /// trigram after it, for every source.
+    exhausted: Vec<bool>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cleanup {
     Postings(usize),
     Docs(usize),
     Dropped,
 }
 
-fn source_reader(tree_prefix: &[Value]) -> Result<Reader> {
-    Ok(Reader::at(key(tree_prefix)?))
+/// A reader of `owner`'s entries (a segment's, or a merge's), from the first at or after `rest`.
+fn source_reader(owner: &[u8], rest: &[Value]) -> Result<Reader> {
+    Reader::within(&[blob(owner)], rest)
 }
 
 impl Step {
-    pub(super) fn new(first: bool) -> Self {
+    pub(super) fn new(first: bool, min_layer: u32) -> Self {
         Self {
             first,
+            min_layer,
             state: State::FindMerge {
                 reader: Reader::from_first(),
                 merge: None,
@@ -447,7 +527,7 @@ impl Step {
                         }
                         choose_whole(segments)
                     } else {
-                        choose(segments)
+                        choose(segments, self.min_layer)
                     };
                     let Some(sources) = chosen else {
                         self.outcome = OptimizeProgress::Done;
@@ -532,7 +612,7 @@ impl Step {
                         let number = u32::try_from(integer_at(&entry, 1)?)
                             .map_err(|_| *corrupt("a text's number"))?;
                         let (row, origin) = (integer_at(&entry, 2)?, blob_at(&entry, 3)?);
-                        let tomb = Reader::at(key(&[blob(&origin), Value::from_i64(row)])?);
+                        let tomb = Reader::within(&[blob(&origin)], &[Value::from_i64(row)])?;
                         *text = Some((number, row, origin, tomb));
                         continue;
                     }
@@ -540,7 +620,7 @@ impl Step {
                     let next = *source + 1;
                     if next < merge.sources.len() {
                         *source = next;
-                        *reader = source_reader(&[blob(&merge.sources[next].0)])?;
+                        *reader = source_reader(&merge.sources[next].0, &[])?;
                         continue;
                     }
                     let merge = merge.clone();
@@ -574,24 +654,22 @@ impl Step {
                     let (probing, reader) = if source > 0 {
                         (
                             Some(0),
-                            source_reader(&[
-                                blob(&merge.sources[0].0),
-                                Value::from_i64(trigram + 1),
-                            ])?,
+                            source_reader(&merge.sources[0].0, &[Value::from_i64(trigram + 1)])?,
                         )
                     } else {
                         (
                             None,
-                            source_reader(&[
-                                blob(&merge.sources[0].0),
-                                Value::from_i64(trigram),
-                                Value::from_i64(first),
-                            ])?,
+                            source_reader(
+                                &merge.sources[0].0,
+                                &[Value::from_i64(trigram), Value::from_i64(first)],
+                            )?,
                         )
                     };
+                    let exhausted = vec![false; merge.sources.len()];
                     self.state = State::Postings(Box::new(Postings {
                         merge,
                         dropped,
+                        exhausted,
                         trigram,
                         source,
                         reader,
@@ -611,27 +689,35 @@ impl Step {
                     // A probe of a source the step resumed after: only its next trigram counts.
                     if let Some(probed) = postings.probing {
                         let segment = &postings.merge.sources[probed].0;
+                        let mut held = false;
                         if let Some(entry) = &entry {
                             if blob_at(entry, 0)? == *segment {
                                 let trigram = integer_at(entry, 1)?;
                                 postings.next =
                                     Some(postings.next.map_or(trigram, |next| next.min(trigram)));
+                                held = true;
                             }
                         }
-                        let following = probed + 1;
+                        postings.exhausted[probed] = !held;
+                        let mut following = probed + 1;
+                        while following < postings.source && postings.exhausted[following] {
+                            following += 1;
+                        }
                         if following < postings.source {
                             postings.probing = Some(following);
-                            postings.reader = source_reader(&[
-                                blob(&postings.merge.sources[following].0),
-                                Value::from_i64(postings.trigram + 1),
-                            ])?;
+                            postings.reader = source_reader(
+                                &postings.merge.sources[following].0,
+                                &[Value::from_i64(postings.trigram + 1)],
+                            )?;
                         } else {
                             postings.probing = None;
-                            postings.reader = source_reader(&[
-                                blob(&postings.merge.sources[postings.source].0),
-                                Value::from_i64(postings.trigram),
-                                Value::from_i64(postings.resume_first),
-                            ])?;
+                            postings.reader = source_reader(
+                                &postings.merge.sources[postings.source].0,
+                                &[
+                                    Value::from_i64(postings.trigram),
+                                    Value::from_i64(postings.resume_first),
+                                ],
+                            )?;
                         }
                         continue;
                     }
@@ -677,14 +763,21 @@ impl Step {
                     if ours {
                         postings.next =
                             Some(postings.next.map_or(trigram, |next| next.min(trigram)));
+                    } else {
+                        postings.exhausted[postings.source] = true;
                     }
-                    let next_source = postings.source + 1;
+                    let mut next_source = postings.source + 1;
+                    while next_source < postings.merge.sources.len()
+                        && postings.exhausted[next_source]
+                    {
+                        next_source += 1;
+                    }
                     if next_source < postings.merge.sources.len() {
                         postings.source = next_source;
-                        postings.reader = source_reader(&[
-                            blob(&postings.merge.sources[next_source].0),
-                            Value::from_i64(postings.trigram),
-                        ])?;
+                        postings.reader = source_reader(
+                            &postings.merge.sources[next_source].0,
+                            &[Value::from_i64(postings.trigram)],
+                        )?;
                         continue;
                     }
                     // Every source's list of this trigram is read: write the merged one.
@@ -709,12 +802,17 @@ impl Step {
                                 unreachable!("in Postings");
                             };
                             postings.trigram = next;
-                            postings.source = 0;
+                            // The source that gave `next` holds entries still: one is left.
+                            postings.source = postings
+                                .exhausted
+                                .iter()
+                                .position(|exhausted| !exhausted)
+                                .unwrap_or(0);
                             postings.next = None;
-                            postings.reader = source_reader(&[
-                                blob(&postings.merge.sources[0].0),
-                                Value::from_i64(next),
-                            ])?;
+                            postings.reader = source_reader(
+                                &postings.merge.sources[postings.source].0,
+                                &[Value::from_i64(next)],
+                            )?;
                         }
                     }
                 }
@@ -722,6 +820,7 @@ impl Step {
                     merge,
                     part,
                     reader,
+                    last,
                 } => {
                     let tree = match part {
                         Cleanup::Postings(_) => Tree::Postings,
@@ -740,6 +839,12 @@ impl Step {
                     {
                         reader.advance();
                         let part = *part;
+                        *last = Some(match part {
+                            Cleanup::Postings(_) => {
+                                (integer_at(&entry, 1)?, integer_at(&entry, 2)?)
+                            }
+                            Cleanup::Docs(_) | Cleanup::Dropped => (integer_at(&entry, 1)?, 0),
+                        });
                         self.delete(tree, key(&entry)?);
                         if matches!(part, Cleanup::Dropped) {
                             self.delete(
@@ -751,8 +856,19 @@ impl Step {
                             );
                         }
                         if self.full() {
-                            self.outcome = OptimizeProgress::Moved;
-                            self.state = State::Write;
+                            // The next step goes on after this entry.
+                            let State::Cleanup {
+                                merge, part, last, ..
+                            } = &self.state
+                            else {
+                                unreachable!("in Cleanup");
+                            };
+                            let (merge, from) = (merge.clone(), merge.progress);
+                            let to = Progress::Cleanup(Resume {
+                                part: *part,
+                                after: *last,
+                            });
+                            self.advance_to(&merge, from, to)?;
                         }
                         continue;
                     }
@@ -776,7 +892,8 @@ impl Step {
                                 Cleanup::Dropped => merge.id.clone(),
                             };
                             *part = next;
-                            *reader = source_reader(&[blob(&owner)])?;
+                            *last = None;
+                            *reader = source_reader(&owner, &[])?;
                         }
                         None => {
                             // Everything of the merge is gone but its own rows: they go last.
@@ -788,7 +905,7 @@ impl Step {
                                 let record = merge.source_key(place)?;
                                 self.delete(Tree::Merges, record);
                             }
-                            self.delete(Tree::Merges, merge.progress_key(Progress::Cleanup)?);
+                            self.delete(Tree::Merges, merge.progress_key(merge.progress)?);
                             self.outcome = OptimizeProgress::Moved;
                             self.state = State::Write;
                         }
@@ -853,7 +970,7 @@ impl Step {
                     .0
                     .clone();
                 State::Docs {
-                    reader: source_reader(&[blob(&segment), Value::from_i64(i64::from(number))])?,
+                    reader: source_reader(&segment, &[Value::from_i64(i64::from(number))])?,
                     merge,
                     source,
                     text: None,
@@ -868,7 +985,7 @@ impl Step {
                     return Err(*corrupt("a merge's progress"));
                 }
                 State::LoadDropped {
-                    reader: source_reader(&[blob(&merge.id)])?,
+                    reader: source_reader(&merge.id, &[])?,
                     merge,
                     resume: (trigram, source, first),
                     dropped: HashSet::new(),
@@ -886,14 +1003,29 @@ impl Step {
                     );
                 }
                 self.delete(Tree::Merges, merge.progress_key(Progress::Swap)?);
-                self.insert(Tree::Merges, merge.progress_key(Progress::Cleanup)?);
+                self.insert(
+                    Tree::Merges,
+                    merge.progress_key(Progress::Cleanup(Resume::START))?,
+                );
                 State::Write
             }
-            Progress::Cleanup => State::Cleanup {
-                reader: source_reader(&[blob(&merge.sources[0].0)])?,
-                merge,
-                part: Cleanup::Postings(0),
-            },
+            Progress::Cleanup(resume) => {
+                let owner = match resume.part {
+                    Cleanup::Postings(source) | Cleanup::Docs(source) => merge
+                        .sources
+                        .get(source)
+                        .ok_or_else(|| *corrupt("a merge's progress"))?
+                        .0
+                        .clone(),
+                    Cleanup::Dropped => merge.id.clone(),
+                };
+                State::Cleanup {
+                    reader: source_reader(&owner, &resume.rest())?,
+                    merge,
+                    part: resume.part,
+                    last: None,
+                }
+            }
         };
         Ok(())
     }
@@ -915,8 +1047,8 @@ mod tests {
     /// not; a segment over the largest size is never merged again.
     #[test]
     fn eight_segments_of_a_level_are_merged() {
-        assert_eq!(choose(&segments(&[5; 7])), None);
-        let chosen = choose(&segments(&[5, 6, 7, 8, 9, 10, 11, 12])).unwrap();
+        assert_eq!(choose(&segments(&[5; 7]), MIN_LAYER), None);
+        let chosen = choose(&segments(&[5, 6, 7, 8, 9, 10, 11, 12]), MIN_LAYER).unwrap();
         assert_eq!(
             chosen.len(),
             8,
@@ -925,22 +1057,63 @@ mod tests {
         // A level of large segments and one of small: the small one first.
         let mut both = vec![100_000u32; 8];
         both.extend([3u32; 8]);
-        let chosen = choose(&segments(&both)).unwrap();
+        let chosen = choose(&segments(&both), MIN_LAYER).unwrap();
         assert!(chosen.iter().all(|(_, size)| *size == 3), "{chosen:?}");
         // Sizes within a factor of 2^0.75 are one level, however they differ.
         let close = [
             100_000, 90_000, 80_000, 70_000, 100_000, 95_000, 85_000, 75_000,
         ];
-        assert_eq!(choose(&segments(&close)).map(|c| c.len()), Some(8));
+        assert_eq!(
+            choose(&segments(&close), MIN_LAYER).map(|c| c.len()),
+            Some(8)
+        );
         // Sizes a factor of more than 2^0.75 apart are levels apart.
         assert_eq!(
-            choose(&segments(&[
-                100_000, 100_000, 100_000, 100_000, 20_000, 20_000, 20_000, 20_000
-            ])),
+            choose(
+                &segments(&[100_000, 100_000, 100_000, 100_000, 20_000, 20_000, 20_000, 20_000]),
+                MIN_LAYER
+            ),
             None
         );
         // No merge makes a segment above the largest.
-        assert_eq!(choose(&segments(&[3_000_000; 8])).map(|c| c.len()), Some(3));
-        assert_eq!(choose(&segments(&[10_000_001; 8])), None);
+        assert_eq!(
+            choose(&segments(&[3_000_000; 8]), MIN_LAYER).map(|c| c.len()),
+            Some(3)
+        );
+        assert_eq!(choose(&segments(&[10_000_001; 8]), MIN_LAYER), None);
+    }
+
+    /// Texts rewritten for each text taken in, by a stream of segments of ten texts, merged as
+    /// the policy chooses, each merge whole: with every segment under 10,000 texts a level of its
+    /// own, the index is rewritten each time eight segments of it are there, 71 times over at a
+    /// thousand segments; with a minimum level of 100 it is 2.5.
+    fn rewritten_per_text(landings: usize, min_layer: u32) -> f64 {
+        let mut segments: Vec<(Vec<u8>, u32)> = Vec::new();
+        let (mut rewritten, mut next) = (0u64, 0u32);
+        for _ in 0..landings {
+            next += 1;
+            segments.push((next.to_be_bytes().to_vec(), 10));
+            while let Some(chosen) = choose(&segments, min_layer) {
+                let texts: u32 = chosen.iter().map(|(_, texts)| texts).sum();
+                rewritten += u64::from(texts);
+                segments.retain(|segment| !chosen.contains(segment));
+                next += 1;
+                segments.push((next.to_be_bytes().to_vec(), texts));
+            }
+        }
+        rewritten as f64 / (10.0 * landings as f64)
+    }
+
+    #[test]
+    fn a_minimum_level_that_fits_the_segments_bounds_the_rewriting() {
+        let lumped = rewritten_per_text(1000, MIN_LAYER);
+        let leveled = rewritten_per_text(1000, 100);
+        assert!(lumped > 50.0, "{lumped} rewritten for each text lumped");
+        assert!(
+            leveled < 5.0,
+            "{leveled} rewritten for each text at a level of 100"
+        );
+        // A minimum of one text is a level of the segment's own size.
+        assert!(rewritten_per_text(1000, 1) < 5.0);
     }
 }

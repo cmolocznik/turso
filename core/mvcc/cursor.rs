@@ -15,8 +15,8 @@ use crate::storage::btree::{BTreeCursor, BTreeKey, CursorTrait};
 use crate::sync::Arc;
 use crate::translate::plan::IterationDirection;
 use crate::types::{
-    compare_immutable, IOCompletions, IOResult, ImmutableRecord, IndexInfo, SeekKey, SeekOp,
-    SeekResult, Value, ValueRef,
+    compare_immutable, IOCompletions, IOResult, ImmutableRecord, ImmutableRecordRef, IndexInfo,
+    SeekKey, SeekOp, SeekResult, Value, ValueRef,
 };
 use crate::vdbe::metrics::{cursor_work, new_cursor_work_handle, CursorWorkHandle, CursorWorkRef};
 use crate::vdbe::Register;
@@ -627,6 +627,9 @@ pub struct MvccLazyCursor<Clock: LogicalClock + 'static, A: ConcurrentAllocator 
     btree_advance_state: Option<AdvanceBtreeState>,
     /// The rowid a forward B-tree advance stops at, as its caller's walk ends there.
     forward_bound: Option<i64>,
+    /// For an index cursor, a forward scan ends after the last entry whose first columns are
+    /// this key's (its columns are fewer than the index's): in the B-tree and in the skiplist.
+    prefix_bound: Option<Arc<SortableIndexKey>>,
     /// Whether this cursor's inserts and deletes refuse rows other transactions wrote unseen.
     refuse_unseen_writes: bool,
     /// Dual-cursor peek state for proper iteration
@@ -711,6 +714,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             count_state: None,
             btree_advance_state: None,
             forward_bound: None,
+            prefix_bound: None,
             refuse_unseen_writes: false,
             dual_peek: DualCursorPeek::default(),
             index_shadow_scan: IndexShadowScan::default(),
@@ -950,6 +954,45 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     /// Whether a forward advance reached its caller's bound.
     fn past_forward_bound(&self, key: &Option<RowKey>) -> bool {
         matches!((self.forward_bound, key), (Some(bound), Some(RowKey::Int(k))) if *k >= bound)
+            || self.past_prefix_bound(key)
+    }
+
+    /// Whether `key` is past the entries that share the prefix bound's columns.
+    fn past_prefix_bound(&self, key: &Option<RowKey>) -> bool {
+        match (&self.prefix_bound, key) {
+            (Some(bound), Some(RowKey::Record(k))) => {
+                k.as_ref().cmp(bound.as_ref()) == std::cmp::Ordering::Greater
+            }
+            _ => false,
+        }
+    }
+
+    /// The key of an index seek's record, as a sortable key of as many columns as it has.
+    fn sortable_of(
+        &self,
+        record: &ImmutableRecordRef<'_>,
+    ) -> Result<Arc<SortableIndexKey>, TryReserveError> {
+        let MvccCursorType::Index(index_info) = &self.mv_cursor_type else {
+            panic!("a key of columns needs an Index cursor type");
+        };
+        let num_cols = record.column_count();
+        // A key with all the columns of the index has the cursor's own IndexInfo.
+        let info = if num_cols == index_info.num_cols {
+            index_info.clone()
+        } else {
+            Arc::new(IndexInfo::new_in(
+                index_info.key_info.iter().cloned(),
+                index_info.has_rowid,
+                num_cols,
+                index_info.is_unique,
+                self.db.allocator(),
+            )?)
+        };
+        Ok(Arc::new(SortableIndexKey::new_from_payload_in(
+            record,
+            info,
+            self.db.allocator(),
+        )?))
     }
 
     fn is_btree_allocated(&mut self) -> bool {
@@ -1056,6 +1099,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 dir,
                 self.snapshot,
                 &mut self.index_iterator,
+                self.prefix_bound.as_deref(),
                 cursor_work(&self.work),
             )?,
         };
@@ -1429,6 +1473,11 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 }
                 SeekBtreeState::CheckRow => {
                     let key = self.get_btree_current_key()?;
+                    // A seek that began in the rows past its prefix bound finds none.
+                    if direction == IterationDirection::Forwards && self.past_prefix_bound(&key) {
+                        self.dual_peek.btree_peek = CursorPeek::Exhausted;
+                        return Ok(IOResult::Done(()));
+                    }
                     // An exact rowid seek has at most one B-tree match: once that row is shadowed,
                     // or the row reached is past it, the B-tree holds no visible match, and
                     // advancing would walk every shadowed row after it.
@@ -1436,9 +1485,25 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                         (true, SeekKey::TableRowId(target)) => Some(RowKey::Int(*target)),
                         _ => None,
                     };
+                    // An eq-only seek on an index key matches the rows that share its columns,
+                    // which are the first rows from where the seek landed: a row that does not is
+                    // the end of them, as a rowid's is, and advancing would walk every shadowed
+                    // row after it (the trigram index writes each entry after a seek of this
+                    // kind, beside the rows of segments merged away).
+                    let index_target = match (op.eq_only(), &seek_key) {
+                        (true, SeekKey::IndexKey(target)) => Some(self.sortable_of(target)?),
+                        _ => None,
+                    };
+                    let shares_target = |k: &RowKey| match (&index_target, k) {
+                        (Some(target), RowKey::Record(k)) => {
+                            k.as_ref().cmp(target.as_ref()) == std::cmp::Ordering::Equal
+                        }
+                        _ => true,
+                    };
                     match key {
                         Some(k)
                             if exact_target.as_ref().is_none_or(|target| *target == k)
+                                && shares_target(&k)
                                 && self.query_btree_version_is_valid(&k)? =>
                         {
                             self.dual_peek.btree_peek = CursorPeek::Row {
@@ -1447,7 +1512,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                             };
                             return Ok(IOResult::Done(()));
                         }
-                        Some(_) if exact_target.is_none() => {
+                        Some(k) if exact_target.is_none() && shares_target(&k) => {
                             // shadowed by MVCC, continue to next
                             self.state.replace(MvccLazyCursorState::Seek(
                                 SeekState::SeekBtree(SeekBtreeState::AdvanceBTree),
@@ -1979,6 +2044,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                                 direction,
                                 self.snapshot,
                                 &mut self.index_iterator,
+                                self.prefix_bound.as_deref(),
                                 cursor_work(&self.work),
                             )?;
 
@@ -2555,6 +2621,14 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
 
     fn set_forward_bound(&mut self, bound: Option<i64>) {
         self.forward_bound = bound;
+    }
+
+    fn set_prefix_bound(&mut self, prefix: Option<ImmutableRecordRef<'_>>) -> Result<()> {
+        self.prefix_bound = match prefix {
+            Some(prefix) => Some(self.sortable_of(&prefix)?),
+            None => None,
+        };
+        Ok(())
     }
 
     fn has_rowid(&self) -> bool {

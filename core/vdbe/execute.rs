@@ -1279,11 +1279,14 @@ fn ensure_index_method_context(
     if let Some(context) = state.index_method_contexts[cursor_id].as_ref() {
         return Ok(Arc::clone(context));
     }
-    let context = Arc::new(crate::index_method::IndexMethodContext::new(
-        connection,
-        database_id,
-        &attachment.definition(),
-    )?);
+    let context = Arc::new(
+        crate::index_method::IndexMethodContext::new(
+            connection,
+            database_id,
+            &attachment.definition(),
+        )?
+        .with_work_counters(state.cursor_work.clone()),
+    );
     state.index_method_contexts[cursor_id] = Some(Arc::clone(&context));
     Ok(context)
 }
@@ -14212,6 +14215,7 @@ pub fn op_index_method_optimize_steps(
         ))
     });
     let stepped = steps.step(connection);
+    crate::vdbe::metrics::cursor_work(&state.cursor_work).add(&steps.take_work());
     if steps.take_lock_wait_over() {
         state.lock_wait_over = true;
     }

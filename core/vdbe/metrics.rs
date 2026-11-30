@@ -189,6 +189,30 @@ impl<'a> CursorWorkRef<'a> {
         Self::bump(&self.counters.visibility_checks);
     }
 
+    /// Adds the counts of work done for this statement by another (the steps of an
+    /// `OPTIMIZE INDEX`, which run as statements of a connection of their own). Nothing in
+    /// release builds.
+    pub(crate) fn add(self, work: &CursorWork) {
+        #[cfg(debug_assertions)]
+        {
+            let c = self.counters;
+            for (counter, more) in [
+                (&c.mvcc_entries_examined, work.mvcc_entries_examined),
+                (&c.btree_rows_examined, work.btree_rows_examined),
+                (&c.mvcc_seeks, work.mvcc_seeks),
+                (&c.btree_seeks, work.btree_seeks),
+                (&c.visibility_checks, work.visibility_checks),
+            ] {
+                counter.store(
+                    counter.load(Ordering::Relaxed).wrapping_add(more),
+                    Ordering::Relaxed,
+                );
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = work;
+    }
+
     /// The counts. All zero in release builds.
     pub(crate) fn get(self) -> CursorWork {
         #[cfg(debug_assertions)]

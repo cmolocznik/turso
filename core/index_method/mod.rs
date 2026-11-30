@@ -309,6 +309,9 @@ pub struct IndexMethodContext {
     snapshot: IndexMethodSnapshotIdentity,
     schema_generation: u64,
     index: IndexMethodIdentity,
+    /// The counters of the statement this context serves, which the cursors it opens count into:
+    /// a statement's metrics say what its index method's cursors examined too.
+    work: crate::vdbe::metrics::CursorWorkHandle,
     #[cfg(any(test, injected_yields))]
     yield_instance_id: u64,
 }
@@ -415,9 +418,20 @@ impl IndexMethodContext {
                 runtime_id,
                 schema_root,
             },
+            work: crate::vdbe::metrics::new_cursor_work_handle(),
             #[cfg(any(test, injected_yields))]
             yield_instance_id: connection.next_yield_instance_id(),
         })
+    }
+
+    /// Has the cursors this context opens count into `work`, the counters of the statement it
+    /// serves.
+    pub(crate) fn with_work_counters(
+        mut self,
+        work: crate::vdbe::metrics::CursorWorkHandle,
+    ) -> Self {
+        self.work = work;
+        self
     }
 
     /// Build the same core-owned context for raw index-method integration

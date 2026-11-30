@@ -2479,6 +2479,66 @@ orders, BINARY and NOCASE, and the answers against `compare_immutable`; it fails
 the general path) with the new path left out. `index_key_order_matches_compare_immutable` has blobs of
 one and two serial-type bytes, empty, a prefix of another, and above a text's bytes.
 
+### A statement's metrics count what its index method's cursors examine
+2026-11-30, in the commit that adds this entry.
+`core/index_method/mod.rs` (`IndexMethodContext::with_work_counters`), `core/index_method/backing_store.rs`,
+`core/index_method/optimize_steps.rs`, `core/vdbe/execute.rs`, `core/vdbe/metrics.rs` (`CursorWorkRef::add`).
+Why: `Statement::metrics().cursor_work` (entries and rows examined, seeks, visibility checks; a
+debug build's counters) counted the cursors the statement opened itself. An index method's cursors
+are made through its context and counted nothing; an `OPTIMIZE INDEX` runs its steps as statements of a
+connection beside the statement's, and counted nothing of them. A merge that walked millions of
+deleted rows showed none.
+What: the context carries the statement's counters, the backing store's cursors count into them, and
+an `OPTIMIZE INDEX` adds each step's counts to the statement's. Release builds count nothing, as before.
+Tests: `a_statement_counts_what_its_index_method_cursors_examine` (zero before).
+
+### `trigram`: reads bounded to their segment, a cleanup that resumes, sources dropped from a merge, and a minimum level of the merge policy
+2026-11-30, in the commit that adds this entry.
+`core/index_method/trigram/mod.rs`, `merge.rs`; `core/mvcc/cursor.rs`, `core/mvcc/database/mod.rs`
+(`seek_index`), `core/storage/btree.rs` (`CursorTrait::set_prefix_bound`).
+Why: the forge's code search, in its attribution probe, ran one merge thread at 100% of a core for
+over two seconds of a hundred landings: 42% of a leader's landing CPU, and a third merge of ten-text
+segments that did not end in two minutes, and took 0.3 s with a checkpoint between. A merge deletes
+every row of the segments it consumes; until a checkpoint takes them out they are in the B-tree,
+shadowed by tombstones in the skiplist, and a seek that lands in them walks them one by one (the
+cursor's own `FIXME` in `_advance_btree_forward`). Three paths reached them (the auditor's A-651):
+an `eq_only` seek on an index key, which `CheckRow` advanced past every shadowed row after it,
+though only a row that shares the key's columns can match; a read that starts in one segment and
+ends in the next one's rows, however many deleted ones lie there, in the B-tree and in the skiplist;
+and a cleanup that began again at its first row each step of a mebibyte and walked every row the
+steps before it removed. And the policy: Tantivy's, which counts a segment of fewer than 10,000
+texts as of 10,000, so ten-text segments (a landing's) are one level, rewritten whole each time seven
+more arrive: 7.5 texts rewritten per text taken in at 100 segments, 71 at 1,000, 84 at 10,000.
+What: (1) an index cursor takes an optional prefix bound (`set_prefix_bound`): a forward scan ends after
+the last entry whose first columns are the bound's, in the B-tree (`CheckRow` and `_advance_btree_forward`)
+and in the skiplist (`seek_index`'s range ends at it, as an eq-only seek's does); a B-tree cursor
+reads on, and a reader checks its rows. The trigram `Reader` sets it to the segment, merge or origin
+it reads (`Reader::within`). (2) An `eq_only` seek on an index key ends at the first row that does not
+share its columns. (3) The cleanup's progress row records the part, the source and the last entry
+removed (`Resume`), and each step goes on after it. (4) A merge's postings step marks a source
+exhausted when its look for a trigram finds none of its entries at or after it, and looks in it no
+more. (5) `CREATE INDEX .. USING trigram (text) WITH (min_layer = N)`, N from 1 to 10,000,000 (default
+10,000, as before): a segment of fewer than N texts is of N to the policy; refused otherwise. The
+forge sets 100: 1.6, 2.5 and 4.3 texts rewritten per text at 100, 1,000 and 10,000 landings.
+Tests (all in `tests/integration/index_method/trigram.rs` but the policy's), each seen failing without
+its part: `a_merge_and_a_query_examine_no_dead_segment` (twelve dead segments, the rows checkpointed into
+the B-tree and then deleted by a merge: a query examined 10,368 entries beside two and 30,951 beside
+four, a merge 692,103 and 2,064,518; now 60 and 92, 4,249 and 4,476, whatever the dead segments);
+`a_cleanup_in_small_steps_does_not_walk_what_the_steps_before_it_removed` (a merge of three
+2,000-list segments in steps of 4,000 bytes examined 168,000 entries, 38,000 with the cursor, against
+28,700 in big steps); `a_merge_looks_no_more_in_a_source_that_has_nothing_after_the_trigram` (10,938
+seeks, 7,466);
+`an_index_takes_one_column_and_the_option_min_layer_only` and
+`the_smallest_level_is_kept_by_the_index_across_a_reopen` (the option's range, and a policy that
+holds after the database is closed and opened); and in `turso_core`
+`a_minimum_level_that_fits_the_segments_bounds_the_rewriting` (71.2 and 2.5 texts rewritten per text
+at 1,000 segments of ten, with the level of 10,000 and of 100). The whole `index_method::trigram`
+module of `tests/integration` passes (16, the two random-history merge tests over a minute each in a
+debug build).
+Not done: the other index methods take no bound (`fts`, `ivf_rq`, `path_trie` read as before); a
+checkpoint of single trees after a merge (a checkpoint is the database's, and the log replicator's
+cut applies to all of it).
+
 ## Taken upstream
 
 ### Lost wakeup in `Completion::set_waker`

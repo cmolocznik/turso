@@ -18,7 +18,12 @@ impl IndexMethodContext {
     /// Find the backing store that is `index`. Returns `None` if the index
     /// is not in the schema yet.
     pub fn backing_store(&self, index: &BackingIndex) -> Result<Option<BackingStore>> {
-        BackingStore::lookup(&self.connection()?, self.database().id, index)
+        BackingStore::lookup_counting(
+            &self.connection()?,
+            self.database().id,
+            index,
+            self.work.clone(),
+        )
     }
 
     /// Create the tables of `schema`, then its indexes, in order. An object
@@ -243,6 +248,8 @@ pub struct BackingStore {
     root_page: i64,
     index_info: Arc<IndexInfo>,
     mvcc: Option<BackingStoreMvccBinding>,
+    /// The counters of the statement whose context found this store: its cursors count into them.
+    work: crate::vdbe::metrics::CursorWorkHandle,
 }
 
 struct BackingStoreMvccBinding {
@@ -268,6 +275,21 @@ impl BackingStore {
         connection: &Arc<Connection>,
         database_id: usize,
         index: &BackingIndex,
+    ) -> Result<Option<Self>> {
+        Self::lookup_counting(
+            connection,
+            database_id,
+            index,
+            crate::vdbe::metrics::new_cursor_work_handle(),
+        )
+    }
+
+    /// [`Self::lookup`], whose cursors count their work into `work`.
+    pub(crate) fn lookup_counting(
+        connection: &Arc<Connection>,
+        database_id: usize,
+        index: &BackingIndex,
+        work: crate::vdbe::metrics::CursorWorkHandle,
     ) -> Result<Option<Self>> {
         let table_name = index.table.clone();
         let index_name = index.name.clone();
@@ -315,6 +337,7 @@ impl BackingStore {
             root_page: index.root_page,
             index_info,
             mvcc,
+            work,
         }))
     }
 
@@ -332,14 +355,17 @@ impl BackingStore {
         let Some(binding) = &self.mvcc else {
             return Ok(Box::new(cursor));
         };
-        Ok(Box::new(MvCursor::new(
-            Arc::clone(&binding.mv_store),
-            &connection,
-            binding.tx_id,
-            self.root_page,
-            MvccCursorType::Index(Arc::clone(&self.index_info)),
-            Box::new(cursor),
-        )?))
+        Ok(Box::new(
+            MvCursor::new(
+                Arc::clone(&binding.mv_store),
+                &connection,
+                binding.tx_id,
+                self.root_page,
+                MvccCursorType::Index(Arc::clone(&self.index_info)),
+                Box::new(cursor),
+            )?
+            .with_work_counters(self.work.clone()),
+        ))
     }
 
     pub fn root_page(&self) -> i64 {

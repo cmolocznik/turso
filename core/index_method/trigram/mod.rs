@@ -66,6 +66,10 @@ use plan::Trigram;
 /// The SQL function the index serves.
 pub const CODE_MATCH_FUNCTION_NAME: &str = "code_match";
 
+/// The index's option for the merge policy's smallest level: a segment of fewer texts is of this
+/// many to the policy (`WITH (min_layer = 100)`).
+const MIN_LAYER_OPTION: &str = "min_layer";
+
 /// How many texts' numbers one `postings` row holds, as Lucene blocks its postings.
 const BLOCK: usize = 128;
 
@@ -130,17 +134,37 @@ impl IndexMethod for TrigramIndexMethod {
                 configuration.columns.len()
             )));
         };
-        if let Some(option) = configuration.parameters.keys().next() {
+        if let Some(option) = configuration
+            .parameters
+            .keys()
+            .find(|option| option.as_str() != MIN_LAYER_OPTION)
+        {
             return Err(LimboError::ParseError(format!(
                 "{TRIGRAM_INDEX_METHOD_NAME} index has no option {option}"
             )));
         }
+        let min_layer = match configuration.parameters.get(MIN_LAYER_OPTION) {
+            None => merge::MIN_LAYER,
+            Some(Value::Numeric(Numeric::Integer(n)))
+                if (1..=i64::from(merge::MAX_MIN_LAYER)).contains(n) =>
+            {
+                *n as u32
+            }
+            Some(_) => {
+                return Err(LimboError::ParseError(format!(
+                    "{TRIGRAM_INDEX_METHOD_NAME} index option {MIN_LAYER_OPTION} is a whole \
+                     number of texts from 1 to {}",
+                    merge::MAX_MIN_LAYER
+                )));
+            }
+        };
         let pattern = format!(
             "SELECT * FROM {} WHERE {CODE_MATCH_FUNCTION_NAME}({}, ?)",
             configuration.table_name, text.name
         );
         Ok(Arc::new(TrigramAttachment {
             configuration: configuration.clone(),
+            min_layer,
             patterns: parse_patterns(dialect, &[&pattern])?,
         }))
     }
@@ -149,6 +173,8 @@ impl IndexMethod for TrigramIndexMethod {
 #[derive(Debug)]
 pub struct TrigramAttachment {
     configuration: IndexMethodConfiguration,
+    /// The merge policy's smallest level, in texts ([`merge::MIN_LAYER`] if the index sets none).
+    min_layer: u32,
     patterns: Vec<ast::Select>,
 }
 
@@ -168,7 +194,10 @@ impl IndexMethodAttachment for TrigramAttachment {
     }
 
     fn init(&self) -> Result<Box<dyn IndexMethodCursor>> {
-        Ok(Box::new(TrigramCursor::new(self.configuration.clone())))
+        Ok(Box::new(TrigramCursor::new(
+            self.configuration.clone(),
+            self.min_layer,
+        )))
     }
 
     fn backing_schema(&self) -> BackingSchema {
@@ -526,6 +555,10 @@ fn not_open() -> Box<LimboError> {
 #[derive(Debug)]
 struct Reader {
     start: Option<ImmutableRecord>,
+    /// The columns every entry it reads shares, when it reads one owner's entries: it reads
+    /// none past them, however many deleted rows lie there (`FORK.md`, "trigram: reads bounded to
+    /// a segment").
+    bound: Option<ImmutableRecord>,
     phase: ReadPhase,
 }
 
@@ -540,15 +573,20 @@ impl Reader {
     fn from_first() -> Self {
         Self {
             start: None,
+            bound: None,
             phase: ReadPhase::Start,
         }
     }
 
-    fn at(key: ImmutableRecord) -> Self {
-        Self {
-            start: Some(key),
+    /// Reads, from the first entry at or after `prefix` and `rest`, the entries whose first
+    /// columns are `prefix`, and no more.
+    fn within(prefix: &[Value], rest: &[Value]) -> Result<Self> {
+        let all: Vec<Value> = prefix.iter().chain(rest).cloned().collect();
+        Ok(Self {
+            start: Some(key(&all)?),
+            bound: Some(key(prefix)?),
             phase: ReadPhase::Start,
-        }
+        })
     }
 
     /// The entry it stands at, or `None` past the last one. Called again without `advance`, it
@@ -558,10 +596,16 @@ impl Reader {
             match self.phase {
                 ReadPhase::Start => match &self.start {
                     None => {
+                        cursor.set_prefix_bound(None).map_err(Box::new)?;
                         return_if_io!(cursor.rewind());
                         self.phase = ReadPhase::Read;
                     }
                     Some(key) => {
+                        cursor
+                            .set_prefix_bound(
+                                self.bound.as_ref().map(|bound| bound.as_record_ref()),
+                            )
+                            .map_err(Box::new)?;
                         let result = return_if_io!(cursor.seek(
                             SeekKey::IndexKey(key.as_record_ref()),
                             SeekOp::GE { eq_only: false },
@@ -605,7 +649,7 @@ impl Removal {
     fn of(row: i64) -> Result<Self> {
         Ok(Self::Find {
             row,
-            reader: Reader::at(key(&[Value::from_i64(row)])?),
+            reader: Reader::within(&[Value::from_i64(row)], &[])?,
         })
     }
 
@@ -722,7 +766,7 @@ impl Search {
         Ok(match self.wanted.first() {
             Some(trigram) => SearchStep::Postings {
                 index: 0,
-                reader: Reader::at(key(&[blob(segment), Value::from_i64(*trigram)])?),
+                reader: Reader::within(&[blob(segment)], &[Value::from_i64(*trigram)])?,
                 numbers: Vec::new(),
             },
             None => {
@@ -787,7 +831,7 @@ impl Search {
                     self.step = match self.wanted.get(index) {
                         Some(next) => SearchStep::Postings {
                             index,
-                            reader: Reader::at(key(&[blob(segment), Value::from_i64(*next)])?),
+                            reader: Reader::within(&[blob(segment)], &[Value::from_i64(*next)])?,
                             numbers: Vec::new(),
                         },
                         None => {
@@ -804,10 +848,10 @@ impl Search {
                     };
                     self.next += 1;
                     let segment = &self.segments[self.segment].0;
-                    self.step = SearchStep::Doc(Reader::at(key(&[
-                        blob(segment),
-                        Value::from_i64(i64::from(number)),
-                    ])?));
+                    self.step = SearchStep::Doc(Reader::within(
+                        &[blob(segment)],
+                        &[Value::from_i64(i64::from(number))],
+                    )?);
                 }
                 SearchStep::Doc(reader) => {
                     let entry = return_if_io!(reader.step(cursors.get(Tree::Docs)?));
@@ -824,7 +868,7 @@ impl Search {
                     let (row, origin) = (integer_at(&entry, 2)?, blob_at(&entry, 3)?);
                     self.step = SearchStep::Tomb {
                         row,
-                        reader: Reader::at(key(&[blob(&origin), Value::from_i64(row)])?),
+                        reader: Reader::within(&[blob(&origin)], &[Value::from_i64(row)])?,
                         origin,
                     };
                 }
@@ -948,11 +992,14 @@ pub struct TrigramCursor {
     search_starting: bool,
     /// A step of `OPTIMIZE INDEX` under way.
     optimizing: Option<merge::Step>,
+    /// The merge policy's smallest level, in texts.
+    min_layer: u32,
 }
 
 impl TrigramCursor {
-    pub fn new(configuration: IndexMethodConfiguration) -> Self {
+    pub fn new(configuration: IndexMethodConfiguration, min_layer: u32) -> Self {
         Self {
+            min_layer,
             schema: backing_schema(&configuration),
             text_column: configuration.columns[0].pos_in_table,
             table_name: configuration.table_name.clone(),
@@ -1118,7 +1165,7 @@ impl IndexMethodCursor for TrigramCursor {
     ) -> IOResultOr<OptimizeProgress> {
         if self.optimizing.is_none() {
             return_if_io!(self.open_cursors(context, false));
-            self.optimizing = Some(merge::Step::new(first));
+            self.optimizing = Some(merge::Step::new(first, self.min_layer));
         }
         let step = self.optimizing.as_mut().expect("made above");
         let out = step.run(&mut self.cursors, context);

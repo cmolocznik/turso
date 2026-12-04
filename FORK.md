@@ -516,7 +516,8 @@ now lets other connections run while a sync pull reverts the database beside the
   page number again `allocate_page_with` panicked in the page cache ("Attempted to insert
   different page with same key"); a read of the page would have been served the old copy. The
   record keeps the database size each commit carries, and a commit that shrinks it, or that does
-  not tell its size, advances the epoch.
+  not tell its size, advances the epoch. The committer keeps its own cache across a commit that
+  cut nothing off, as it always has; after one that may have, it drops it like everyone else.
 - A snapshot that compares equal means nothing changed. A revert can land on the frame a
   connection last read, so a read also compares the record's epoch with the one it last read in.
 Measured on upstream's `concurrent_readers::readers_during_wal_page_pull` and
@@ -2702,6 +2703,18 @@ Ours 2026-10-28 `917f0acbd`; upstream took it the same day as `c6f1cafdd`, the s
 `index_method::fts::tests::fts_score_from_the_index_has_no_column_collation` came with it.
 
 ## Considered and not taken
+
+### A top-level `prepare_internal` write, and the cache clear that drops it
+2026-12-04, from the audit of the merge of upstream `ae5a785a0`. Both are upstream's as they are.
+`Connection::prepare_internal` prepares a nested statement (`StatementOrigin::InternalHelper`):
+it begins and commits no transaction, because the statement it runs inside does. Run at top
+level, as upstream's `table_overlay` test does to insert its stored row, a write stays in dirty
+cached pages and reaches no log. `Pager::clear_page_cache(false)` clears the dirty mark of every
+dirty page before it clears the cache, so a read that drops the whole cache drops that write
+without a word. The fork met it when a committer's first commit made its own next read drop its
+cache: the test's stored row was gone. The committer no longer does that
+(`WalCoordination::frames_committed`), and the two are left: making the clear refuse dirty pages
+panics upstream's own test, and the store prepares no internal statement.
 
 ### Parking a commit that waits on a commit dependency
 Instead of returning an explicit yield, park the waiting commit on a completion that the

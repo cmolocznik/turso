@@ -15534,6 +15534,50 @@ fn a_commit_lands_while_a_passive_checkpoint_is_parked_in_its_log_sync() {
 /// connection's next INSERT joined it, returned Ok and was never committed. Now the last statement
 /// taking part ends it, so the INSERT commits: another connection sees its row, and so does the
 /// reopened database.
+/// An autocommit write beside a statement still reading is committed when it returns, whether
+/// the reader began the transaction itself or was carried past an explicit COMMIT.
+#[test]
+fn an_autocommit_write_beside_an_open_reader_is_committed_when_it_returns() {
+    for (carried, interrupted) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut db = MvccTestDbNoConn::new_with_random_db();
+        let conn = db.connect();
+        conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+            .unwrap();
+        if carried {
+            conn.execute("SAVEPOINT s").unwrap();
+        }
+        for i in 0..5 {
+            conn.execute(format!("INSERT INTO t VALUES ({i})")).unwrap();
+        }
+        let mut reader = conn.prepare("SELECT x FROM t").unwrap();
+        assert!(matches!(reader.step().unwrap(), StepResult::Row));
+        if carried {
+            conn.execute("COMMIT").unwrap();
+        }
+        if interrupted {
+            // Stopped, and not yet reset.
+            reader.interrupt();
+            assert!(matches!(reader.step().unwrap(), StepResult::Interrupt));
+        }
+        conn.execute("INSERT INTO t VALUES (5)").unwrap();
+        let other = db.connect();
+        assert_eq!(
+            get_rows(&other, "SELECT count(*) FROM t"),
+            vec![vec![Value::from_i64(6)]],
+            "another connection, reader carried past a COMMIT: {carried}, interrupted: {interrupted}"
+        );
+        drop(other);
+        drop(reader);
+        drop(conn);
+        db.restart();
+        assert_eq!(
+            get_rows(&db.connect(), "SELECT count(*) FROM t"),
+            vec![vec![Value::from_i64(6)]],
+            "reopened database, reader carried past a COMMIT: {carried}, interrupted: {interrupted}"
+        );
+    }
+}
+
 #[test]
 fn a_write_after_a_reader_carried_past_a_commit_is_committed() {
     for end in ["dropped", "run to its end", "interrupted"] {

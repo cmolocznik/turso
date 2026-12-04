@@ -637,7 +637,8 @@ trait WalCoordination: Debug + Send + Sync {
 
     /// A commit is about to be published: the frames up to `max_frame` are committed and the
     /// database is `db_size` pages (0 when the commit did not say). Returns the frame record's
-    /// epoch before and after, for a backend that keeps one.
+    /// epoch before and after, for a backend that keeps one, unless the commit may have cut
+    /// pages off the database.
     fn frames_committed(&self, _max_frame: u64, _db_size: u32) -> Option<(u64, u64)> {
         None
     }
@@ -1265,8 +1266,9 @@ impl WalCoordination for InProcessWalCoordination {
         let shared = self.shared.read();
         let mut frame_pages = shared.runtime.frame_pages.lock();
         let before = frame_pages.epoch;
-        frame_pages.commit(max_frame, db_size);
-        Some((before, frame_pages.epoch))
+        frame_pages
+            .commit(max_frame, db_size)
+            .then_some((before, frame_pages.epoch))
     }
 
     fn checkpoint_epoch(&self) -> u32 {
@@ -3474,12 +3476,17 @@ impl FramePages {
     /// The frames up to `max_frame` are committed, and the database is `db_size` pages (0 when
     /// the commit does not say). A commit that shrinks the database writes no frame for the
     /// pages it cuts off, and one that does not tell the size may have.
-    fn commit(&mut self, max_frame: u64, db_size: u32) {
+    ///
+    /// Returns whether the committer's own cache is known to hold nothing the commit cut off:
+    /// the commit told a size no smaller than the last one told.
+    fn commit(&mut self, max_frame: u64, db_size: u32) -> bool {
         self.committed = max_frame as usize;
-        if db_size == 0 || self.db_size == 0 || db_size < self.db_size {
+        let cut = db_size == 0 || db_size < self.db_size;
+        if cut || self.db_size == 0 {
             self.epoch += 1;
         }
         self.db_size = db_size;
+        !cut
     }
 
     /// Drop the frames past `max_frame`, as `rollback_cache` does. A transaction's rollback takes
@@ -5681,8 +5688,9 @@ impl Wal for WalFile {
             max_frame,
             self.committing_db_size.swap(0, Ordering::AcqRel),
         );
-        // The committer's own cache holds what it wrote, and it cut its own pages off: an epoch
-        // its commit ended is not one it has to catch up with.
+        // The committer's own cache holds what it wrote: the epoch its first commit ended is
+        // not one it has to catch up with. After a commit that may have cut pages off it drops
+        // its cache at its next read like every other connection.
         if let Some((before, after)) = epochs {
             let _ = self.frame_pages_epoch.compare_exchange(
                 before,

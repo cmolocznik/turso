@@ -1548,6 +1548,13 @@ pub(crate) const FTS_PATTERN_FILTERED_SCORE: i64 = 7;
 pub(crate) const FTS_PATTERN_FILTERED_POPULATION: i64 = 8;
 pub(crate) const FTS_PATTERN_SEGMENTS: i64 = 9;
 
+/// A `rowid_among` blob names few of a segment's documents when it names at
+/// most one in this many of them: the query then visits the named documents
+/// alone. Measured on 171,331 documents in one segment, the nearest 10: where
+/// every match is reported and tested, a blob naming a twentieth took 2.9 ms,
+/// a hundredth 3.7 ms and 55 documents 7.4 ms.
+const AMONG_FEW: u64 = 32;
+
 /// One hit of a filtered query. A better hit has the higher score, then the
 /// lower tie key, then the earlier document, so the heap's minimum is the
 /// hit a better one displaces.
@@ -2135,13 +2142,16 @@ impl FtsCursor {
             Value::Text(text) => text.as_str().to_string(),
             other => other.to_string(),
         };
-        // A filter of JSON text is kept by its text; a `rowid_among` blob,
-        // composed afresh for each query, is kept under none.
+        // A filter of JSON text admits a set of each segment, kept by its
+        // text, and every BM25 statistic is counted over that set. A
+        // `rowid_among` blob, composed afresh for each query, is tested
+        // against each document the scorers report and no other: the
+        // statistics are the index's own, so nothing is counted for it.
         let (filter_text, among) = match values[2].get_value() {
             Value::Text(text) => (text.as_str().to_string(), None),
             Value::Blob(rows) => (
                 String::new(),
-                Some(filter::Filter::Among(Arc::new(crate::vector::among::Among::new(rows)?))),
+                Some(crate::vector::among::Among::new(rows)?),
             ),
             _ => {
                 return Err(LimboError::InvalidArgument(
@@ -2162,8 +2172,8 @@ impl FtsCursor {
             }
         };
         let filter = match among {
-            Some(among) => among,
-            None => self.parse_filter(&filter_text)?,
+            Some(_) => None,
+            None => Some(self.parse_filter(&filter_text)?),
         };
         // A term query's clause order is the order its kept documents'
         // scores are summed in.
@@ -2175,7 +2185,10 @@ impl FtsCursor {
                 let parser = self.selected_parser(&fields)?;
                 (parse_bounded_query(&parser, &query_str)?, None)
             };
-        let admitted = self.admitted_sets(&filter_text, &filter)?;
+        let admitted = match &filter {
+            Some(filter) => Some(self.admitted_sets(&filter_text, filter)?),
+            None => None,
+        };
         let searcher = self
             .searcher
             .as_ref()
@@ -2187,11 +2200,18 @@ impl FtsCursor {
                 terms.push(term.clone());
             }
         });
-        let statistics =
-            filter::FilteredStatistics::count(readers, &admitted, &terms)?;
-        let limit = bounded_query_limit(Some(limit), statistics.documents);
-        let population = Self::population_of(&admitted, self.sum_field.is_some());
-        if !filter_text.is_empty() {
+        let counted = match &admitted {
+            Some(admitted) => Some(filter::FilteredStatistics::count(readers, admitted, &terms)?),
+            None => None,
+        };
+        let (statistics, documents): (&dyn tantivy::query::Bm25StatisticsProvider, u64) =
+            match &counted {
+                Some(counted) => (counted, counted.documents),
+                None => (searcher, searcher.num_docs()),
+            };
+        let limit = bounded_query_limit(Some(limit), documents);
+        if let Some(admitted) = &admitted {
+            let population = Self::population_of(admitted, self.sum_field.is_some());
             self.remember_population(&filter_text, population);
         }
         if limit == 0 {
@@ -2199,8 +2219,7 @@ impl FtsCursor {
         }
         let weight = query
             .weight(EnableScoring::enabled_from_statistics_provider(
-                &statistics,
-                searcher,
+                statistics, searcher,
             ))
             .map_err(|e| LimboError::InternalError(format!("FTS query weight error: {e}")))?;
         // The best `limit` hits in a min-heap: by score, then the tie key
@@ -2226,11 +2245,20 @@ impl FtsCursor {
         let mut best: std::collections::BinaryHeap<std::cmp::Reverse<FilteredHit>> =
             std::collections::BinaryHeap::with_capacity(limit + 1);
         let mut near: Vec<FilteredHit> = Vec::new();
-        for (segment_ord, (reader, admitted)) in readers.iter().zip(&admitted).enumerate() {
-            let bits = &admitted.bits;
-            if bits.count() == 0 {
+        for (segment_ord, reader) in readers.iter().enumerate() {
+            let bits = admitted.as_ref().map(|admitted| &admitted[segment_ord].bits);
+            if bits.is_some_and(|bits| bits.count() == 0) {
                 continue;
             }
+            let (rowids, alive) = (&self.rowid_readers[segment_ord], reader.alive_bitset());
+            let admits = |doc: tantivy::DocId| match (bits, &among) {
+                (Some(bits), _) => bits.contains(doc),
+                (None, Some(among)) => {
+                    alive.is_none_or(|alive| alive.is_alive(doc))
+                        && rowids.first(doc).is_some_and(|rowid| among.has(rowid))
+                }
+                (None, None) => false,
+            };
             let keys = self.tie_keys(reader)?;
             let floor = |best: &std::collections::BinaryHeap<std::cmp::Reverse<FilteredHit>>| {
                 if best.len() == limit {
@@ -2242,34 +2270,86 @@ impl FtsCursor {
                 }
             };
             let threshold = floor(&best);
-            weight
-                .for_each_pruning(threshold, reader, &mut |doc, score| {
-                    if bits.contains(doc) {
-                        let hit = FilteredHit {
-                            score,
-                            key: keys.key(doc),
-                            segment_ord: segment_ord as u32,
-                            doc,
-                        };
-                        if best.len() < limit {
-                            best.push(std::cmp::Reverse(hit));
-                        } else if best.peek().is_some_and(|lowest| hit > lowest.0) {
-                            best.push(std::cmp::Reverse(hit));
-                            let out = best.pop().expect("over the limit").0;
-                            if fixed {
-                                near.push(out);
+            // Keep a hit the filter admits, and say what the next must score above.
+            let mut take = |doc: tantivy::DocId, score: f32, admitted: bool| {
+                if !admitted {
+                    return floor(&best);
+                }
+                let hit = FilteredHit {
+                    score,
+                    key: keys.key(doc),
+                    segment_ord: segment_ord as u32,
+                    doc,
+                };
+                if best.len() < limit {
+                    best.push(std::cmp::Reverse(hit));
+                } else if best.peek().is_some_and(|lowest| hit > lowest.0) {
+                    best.push(std::cmp::Reverse(hit));
+                    let out = best.pop().expect("over the limit").0;
+                    if fixed {
+                        near.push(out);
+                    }
+                } else if fixed
+                    && best
+                        .peek()
+                        .is_some_and(|lowest| score >= lowest.0.score - slack(lowest.0.score))
+                {
+                    near.push(hit);
+                }
+                floor(&best)
+            };
+            let map = |e: tantivy::TantivyError| {
+                LimboError::InternalError(format!("FTS search error: {e}"))
+            };
+            // Where the blob names few of the segment's documents, the scorers
+            // would report nearly every match only to have it turned away,
+            // with no threshold to prune by until `limit` are kept. The named
+            // documents are found first, in one pass over the rowids, and the
+            // scorer is moved to each of them in turn.
+            let few = among.as_ref().and_then(|among| among.named()).is_some_and(|named| {
+                named.len().saturating_mul(AMONG_FEW) <= u64::from(reader.max_doc())
+            });
+            if few {
+                let mut named = filter::DocBits::empty(reader.max_doc());
+                // A column with a value for every document is read a run at a time.
+                if let (Some(among), true) = (&among, rowids.index.get_cardinality().is_full()) {
+                    let mut run = [0i64; 1024];
+                    for start in (0..reader.max_doc()).step_by(run.len()) {
+                        let len = run.len().min((reader.max_doc() - start) as usize);
+                        let run = &mut run[..len];
+                        rowids.values.get_range(u64::from(start), run);
+                        for (doc, rowid) in (start..).zip(run.iter()) {
+                            if among.has(*rowid) && alive.is_none_or(|alive| alive.is_alive(doc)) {
+                                named.insert(doc);
                             }
-                        } else if fixed
-                            && best.peek().is_some_and(|lowest| {
-                                score >= lowest.0.score - slack(lowest.0.score)
-                            })
-                        {
-                            near.push(hit);
                         }
                     }
-                    floor(&best)
+                } else {
+                    for doc in 0..reader.max_doc() {
+                        if admits(doc) {
+                            named.insert(doc);
+                        }
+                    }
+                }
+                let mut scorer = weight.scorer(reader, 1.0).map_err(map)?;
+                for doc in named.docs() {
+                    if scorer.doc() < doc {
+                        scorer.seek(doc);
+                    }
+                    if scorer.doc() == tantivy::TERMINATED {
+                        break;
+                    }
+                    if scorer.doc() == doc {
+                        take(doc, scorer.score(), true);
+                    }
+                }
+                continue;
+            }
+            weight
+                .for_each_pruning(threshold, reader, &mut |doc, score| {
+                    take(doc, score, admits(doc))
                 })
-                .map_err(|e| LimboError::InternalError(format!("FTS search error: {e}")))?;
+                .map_err(map)?;
         }
         let mut kept: Vec<FilteredHit> = best.into_iter().map(|hit| hit.0).collect();
         if let Some(clauses) = &clauses {
@@ -2278,7 +2358,7 @@ impl FtsCursor {
                 near.into_iter()
                     .filter(|hit| hit.score >= lowest - slack(lowest)),
             );
-            self.rescore_in_clause_order(&mut kept, clauses, &statistics)?;
+            self.rescore_in_clause_order(&mut kept, clauses, statistics)?;
         }
         kept.sort_by(|a, b| b.cmp(a));
         kept.truncate(limit);
@@ -2302,7 +2382,7 @@ impl FtsCursor {
         &self,
         hits: &mut [FilteredHit],
         clauses: &[Term],
-        statistics: &filter::FilteredStatistics,
+        statistics: &dyn tantivy::query::Bm25StatisticsProvider,
     ) -> Result<()> {
         let searcher = self
             .searcher
@@ -2392,7 +2472,7 @@ impl FtsCursor {
         let interval_column = self
             .interval_field
             .map(|field| self.schema.get_field_name(field).to_string());
-        let cacheable = self.view_is_cacheable() && !filter_text.is_empty();
+        let cacheable = self.view_is_cacheable();
         searcher
             .segment_readers()
             .iter()

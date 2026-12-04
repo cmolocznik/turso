@@ -1329,8 +1329,13 @@ answer: unfiltered 0.992 of the nearest 10 and 0.9966 of the nearest 100 at 1.1 
 cover found 0.926 and 0.957); among a fifth, a twentieth and a hundredth of the rows from 0.9860
 and 0.9954 at 1.4 to 4.5 ms. Tests: `vector::among` (5),
 `a_query_among_named_rows_answers_with_their_nearest`; integration `index_method` 265 of 265.
-Not done: `fts_filtered_score` under a blob reads every document's rowid and every posting of the
-query's terms, 6 to 9 ms on 171,331 documents.
+`fts_filtered_score` under a blob (2026-12-04, the commit after `309a053f6`) counts nothing over
+the named documents: its BM25 statistics are the index's own, each match the scorers report is
+tested against the blob, and where the blob names at most one in 32 of a segment's documents the
+named ones alone are visited. On 171,331 documents in one segment, the nearest 10: 2.7 ms under a
+fifth, 3.1 ms under a hundredth, 2.5 ms under 55 documents, where an unfiltered query takes 2.4 ms
+(before: 6 to 9 ms). A JSON filter still counts every statistic over the set it admits. Test:
+`a_scored_query_under_a_rowid_among_blob_gives_the_best_of_the_named_documents`.
 
 ### No byte of a deleted row stays in the database's files
 2026-10-30 `f29ba6995`, `39fc410c2`, `d99dec0ce`. `core/storage/btree.rs`, `core/storage/pager.rs`,

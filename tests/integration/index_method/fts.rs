@@ -349,3 +349,84 @@ fn an_fts_index_of_only_filter_columns_is_refused_with_its_own_message() {
         "the index was refused for another reason: {error}"
     );
 }
+
+/// A scored query under a `rowid_among` blob gives the best of the documents the blob names,
+/// scored as the index scores them with no filter: where the blob names many of them, each match
+/// is tested as it is reported, and where it names few, the named documents alone are visited.
+#[test]
+fn a_scored_query_under_a_rowid_among_blob_gives_the_best_of_the_named_documents() {
+    use turso_core::vector::among::blob;
+    use turso_core::{ConnectOpts, Database, DatabaseOpts, MemoryIO, OpenFlags};
+    let db = Database::open_file_with_flags(
+        Arc::new(MemoryIO::new()),
+        "fts-among.db",
+        OpenFlags::default(),
+        DatabaseOpts::new().with_index_method(true),
+        None,
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(turso_core::SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX docs_fts ON docs USING fts(body)")
+        .unwrap();
+    // Document `id` says "alpha" once for each of its low three bits set, among filler words.
+    for batch in 0..4 {
+        let values: Vec<String> = (batch * 250 + 1..=batch * 250 + 250)
+            .map(|id: i64| {
+                let alphas = "alpha ".repeat((id % 8).count_ones() as usize);
+                format!("({id}, '{alphas}filler words of document number{id}')")
+            })
+            .collect();
+        conn.execute(format!("INSERT INTO docs VALUES {}", values.join(",")))
+            .unwrap();
+    }
+    conn.execute("DELETE FROM docs WHERE id % 10 = 0").unwrap();
+    let scored = |sql: String| -> Vec<(i64, f64)> {
+        conn.prepare(sql)
+            .unwrap()
+            .run_collect_rows()
+            .unwrap()
+            .into_iter()
+            .map(|row| (row[0].as_int().unwrap(), row[1].as_float()))
+            .collect()
+    };
+    let every = scored(
+        "SELECT id, fts_score(body, 'alpha') AS score FROM docs ORDER BY score DESC LIMIT 2000"
+            .to_string(),
+    );
+    assert!(every.len() > 400);
+    let hex = |blob: Vec<u8>| -> String {
+        let digits: String = blob.iter().map(|byte| format!("{byte:02x}")).collect();
+        format!("X'{digits}'")
+    };
+    type Named = Box<dyn Fn(i64) -> bool>;
+    let cases: Vec<(&str, Vec<u8>, Named)> = vec![
+        ("a third of the documents", blob(false, 0, (1..=1000).step_by(3)), Box::new(|id| id % 3 == 1)),
+        ("a few documents", blob(false, 0, 500..520), Box::new(|id| (500..520).contains(&id))),
+        ("all but a third", blob(true, 0, (1..=1000).step_by(3)), Box::new(|id| id % 3 != 1)),
+        ("ids above a shift", blob(false, 2, [7, 100, 201]), Box::new(|id| [7, 100, 201].contains(&(id >> 2)))),
+        ("no document", blob(false, 0, [5000]), Box::new(|_| false)),
+    ];
+    for (case, rows, named) in cases {
+        let got = scored(format!(
+            "SELECT id, fts_filtered_score(body, 'alpha', {}) AS score FROM docs ORDER BY score DESC LIMIT 10",
+            hex(rows)
+        ));
+        let among: Vec<(i64, f64)> = every.iter().copied().filter(|(id, _)| named(*id)).collect();
+        assert_eq!(got.len(), among.len().min(10), "{case}");
+        assert!(got.iter().all(|(id, _)| named(*id)), "{case}: a document outside the blob");
+        // The scores are the unfiltered ones, and none left out scores above the last kept.
+        for (id, score) in &got {
+            let (_, unfiltered) = every.iter().find(|(other, _)| other == id).unwrap();
+            assert!((score - unfiltered).abs() < 1e-6, "{case}: document {id}");
+        }
+        if let Some((_, last)) = got.last() {
+            let better = among.iter().filter(|(_, score)| *score > last + 1e-6).count();
+            assert!(better < 10, "{case}: {better} named documents score above the last kept");
+        }
+    }
+}

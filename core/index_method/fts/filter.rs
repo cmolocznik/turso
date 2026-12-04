@@ -33,10 +33,6 @@ pub(crate) enum Filter {
     /// Some event interval lies inside the window (the cognition store's
     /// `window_terms` containment rule).
     Within(Option<i64>, Option<i64>),
-    /// The document's rowid is one of the rows a `rowid_among` blob names:
-    /// the filter a query hands in as a blob in place of JSON, so the rows
-    /// that gate a vector index's query gate this one's alike.
-    Among(std::sync::Arc<crate::vector::among::Among>),
 }
 
 fn invalid(what: impl std::fmt::Display) -> LimboError {
@@ -370,16 +366,6 @@ fn evaluate(filter: &Filter, columns: &mut SegmentColumns<'_>, max_doc: u32) -> 
             let mut bits = DocBits::empty(max_doc);
             for doc in 0..max_doc {
                 if column.first(doc).is_none() {
-                    bits.insert(doc);
-                }
-            }
-            bits
-        }
-        Filter::Among(among) => {
-            let column = columns.column(super::ROWID_FIELD)?;
-            let mut bits = DocBits::empty(max_doc);
-            for doc in 0..max_doc {
-                if column.first(doc).is_some_and(|rowid| among.has(rowid)) {
                     bits.insert(doc);
                 }
             }

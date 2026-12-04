@@ -2260,6 +2260,9 @@ struct HeldBlocks {
     blocks: Vec<(i64, i64, std::ops::Range<usize>)>,
     codes: Vec<u8>,
     rowids: Vec<i64>,
+    /// Whether a block's length belied its count, so its members' rowids are not all in `rowids`:
+    /// such a partition is passed over by no round, and the probe that scores it finds the fault.
+    unlisted: bool,
 }
 
 impl HeldBlocks {
@@ -2267,12 +2270,9 @@ impl HeldBlocks {
         let at = self.codes.len();
         self.codes.extend_from_slice(codes);
         self.blocks.push((key, version, at..self.codes.len()));
-        // A block whose count its length belies holds no member a probe will score.
-        if let Ok(count) = block_count(codes) {
-            let rowids = Layout::new(count, 0).rowids();
-            if codes.len() >= rowids + 8 * count {
-                self.rowids.extend((0..count).map(|n| i64_at(codes, rowids + 8 * n)));
-            }
+        match block_count(codes).map(|count| (count, Layout::new(count, 0).rowids())) {
+            Ok((count, rowids)) if codes.len() >= rowids + 8 * count => self.rowids.extend((0..count).map(|n| i64_at(codes, rowids + 8 * n))),
+            _ => self.unlisted = true,
         }
     }
 
@@ -3286,21 +3286,26 @@ impl Filter {
 const AMONG_PATTERNS: i64 = 2;
 
 /// The most ids a query names whose rows it scores one by one from the table, exactly, probing no
-/// partition for them. Measured on 171,331 vectors of 768 dimensions held in the page cache: a
-/// row scored from the table costs 1.7 microseconds, and a probed round among named rows 2.9
-/// milliseconds, so the two meet near 1,700 rows.
-const EXACT_ROWS: usize = 1024;
+/// partition for them. Measured on 171,331 vectors of 768 dimensions: a row scored from the table
+/// costs 1.7 microseconds with the table in the page cache and 5.3 with a page cache of 32 MiB,
+/// and a probed round among named rows 1.4 milliseconds for the nearest 10, so the two meet near
+/// 800 rows and near 270.
+const EXACT_ROWS: usize = 256;
 /// A process-wide limit for measurement sweeps ([`EXACT_ROWS`]); `usize::MAX` leaves the index's own.
 #[doc(hidden)]
 pub static EXACT_OVERRIDE: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// The reserve partitions in a row, nearest first, of those holding rows the query may answer
-/// with, that add nothing to a round's kept estimates before a round among named rows stops probing. The rows a query names can lie anywhere from
-/// evenly through the index to all in a few partitions, so no count of screened rows fits both;
-/// the partitions' own yield does. Measured on 171,331 vectors of 768 dimensions, 50 queries for
-/// the nearest 100 among named rows, recall of the exact answer at 32: 0.9976 with every row
-/// named, 0.9978 at half and at a fifth, 0.9950 at a twentieth, 0.9974 at a tenth lying together;
-/// at 16 between 0.9750 and 0.9940.
-const PATIENCE: usize = 32;
+/// with, that add nothing to a round's kept estimates before a round among named rows stops
+/// probing. The rows a query names can lie anywhere from evenly through the index to all in a few
+/// partitions, so no count of screened rows fits both; the partitions' own yield does.
+/// Measured on 171,331 vectors of 768 dimensions in 1,656 partitions, 50 queries, refine 2, recall
+/// of the exact answer among every row, a fifth, a twentieth and a hundredth of them spread
+/// evenly, a twentieth written in a run, a tenth lying together, and 2,000 in two places:
+/// for the nearest 100, at 64 from 0.9908, at 128 from 0.9954, at 256 from 0.9988;
+/// for the nearest 10, at 64 from 0.9760, at 128 from 0.9860, at 256 from 0.9940.
+const PATIENCE: usize = 128;
+/// The fewest admitted rows such a run of partitions must have held between them.
+const QUIET_ROWS: usize = 256;
 /// A process-wide patience for measurement sweeps ([`PATIENCE`]); zero leaves the index's own.
 #[doc(hidden)]
 pub static PATIENCE_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
@@ -3347,10 +3352,11 @@ struct Query {
     admitted: std::cell::Cell<usize>,
     /// The estimates the round has kept; the rows it had admitted and the estimates it had kept at
     /// its last reserve probe; and the reserve probes in a row since that admitted rows and kept
-    /// none of them: a round among named rows stops at [`PATIENCE`] of them.
+    /// none of them, with the rows it had admitted when they began: a round among named rows stops
+    /// at [`PATIENCE`] of them that admitted [`Query::quiet_rows`] between them.
     entered: usize,
     before: (usize, usize),
-    quiet: usize,
+    quiet: (usize, usize),
     /// Whether the round left no row it may answer with unread, having probed its whole reserve
     /// or met every row it names.
     exhausted: bool,
@@ -3363,6 +3369,12 @@ struct Query {
 }
 
 impl Query {
+    /// The admitted rows a run of partitions that kept nothing must have held before the round
+    /// stops on it: where the rows named lie thin, a partition holds too few to say much.
+    fn quiet_rows(&self) -> usize {
+        QUIET_ROWS.max(self.keep.saturating_mul(2))
+    }
+
     fn bar(&self) -> f64 {
         match self.estimates.peek() {
             Some(worst) if self.estimates.len() >= self.keep => -worst.0,
@@ -4148,7 +4160,8 @@ impl IndexMethodCursor for IvfRqCursor {
                     self.answer.clear();
                     return Ok(IOResult::Done(false));
                 }
-                Some(ValueRef::Blob(blob)) => Some(Among::new(blob)?),
+                // A blob that leaves no row out filters nothing.
+                Some(ValueRef::Blob(blob)) => Some(Among::new(blob)?).filter(|among| !among.every()),
                 Some(_) => return Err(error("rowid_among: the rows must be a blob")),
                 None => None,
             };
@@ -4192,7 +4205,7 @@ impl IndexMethodCursor for IvfRqCursor {
                 admitted: std::cell::Cell::new(0),
                 entered: 0,
                 before: (0, 0),
-                quiet: 0,
+                quiet: (0, 0),
                 exhausted: false,
                 cover: 0,
                 reserve: VecDeque::new(),
@@ -4403,6 +4416,7 @@ impl IvfRqCursor {
         query.keep = refine.saturating_mul(query.limit);
         query.estimates.clear();
         query.results.clear();
+        query.dead.clear();
         query.exhausted = false;
         if let Some(named) = query.allow.as_ref().and_then(Among::named) {
             let exact = match EXACT_OVERRIDE.load(Ordering::Relaxed) {
@@ -4411,7 +4425,7 @@ impl IvfRqCursor {
             };
             // Few enough that no estimate would spare a table read worth its probes: each named
             // row's vector is read from the table, one that has none passed over.
-            if named.len() <= exact.max(query.keep) as u64 {
+            if named.len() <= exact.max(query.keep) as u64 && named.iter().all(|id| query.allow.as_ref().is_some_and(|allow| allow.rowids(id).is_some())) {
                 query.exhausted = true;
                 if let Some(filter) = self.filter.as_mut() {
                     filter.probed_all = false;
@@ -4440,7 +4454,7 @@ impl IvfRqCursor {
             // leave the farther ones out and give back the nearest of too few.
             query.scanned.set(0);
             query.admitted.set(0);
-            (query.entered, query.before, query.quiet) = (0, (0, 0), 0);
+            (query.entered, query.before, query.quiet) = (0, (0, 0), (0, 0));
             query.reserve.clear();
             query.cover = 0;
             // A round among named rows goes on past its first probes as well, whatever else filters
@@ -4621,7 +4635,7 @@ impl IvfRqCursor {
                     let main = self.main.as_mut().ok_or_else(|| error("table cursor must be open"))?;
                     let column = self.configuration.columns[0].pos_in_table;
                     while let Some(&id) = ids.front() {
-                        let (start, end) = query.allow.as_ref().ok_or_else(|| error("an exact round names its rows"))?.rowids(id);
+                        let (start, end) = query.allow.as_ref().and_then(|allow| allow.rowids(id)).ok_or_else(|| error("an exact round names rows a walk can reach"))?;
                         let rowid = match walk_held(main, start, end, &mut walk)? {
                             IOResult::Done(rowid) => rowid,
                             IOResult::IO(io) => {
@@ -4830,8 +4844,8 @@ impl IvfRqCursor {
             // A partition that held no row the query may answer with says nothing of the next.
             let now = (query.admitted.get(), query.entered);
             if query.estimates.len() >= query.keep && now.0 != query.before.0 {
-                query.quiet = if now.1 == query.before.1 { query.quiet + 1 } else { 0 };
-                if query.quiet >= patience {
+                query.quiet = if now.1 == query.before.1 { (query.quiet.0 + 1, query.quiet.1) } else { (0, now.0) };
+                if query.quiet.0 >= patience && now.0 - query.quiet.1 >= query.quiet_rows() {
                     return None;
                 }
             }
@@ -4874,26 +4888,36 @@ impl IvfRqCursor {
             into.extend(partitions.map(|partition| (partition, Held::Unread)));
             return;
         };
-        let allow = self.query.as_ref().and_then(|query| query.allow.as_ref());
+        let at = into.len();
+        {
+            let shared = self.shared.lock().expect("index state");
+            let mut writes = sharing.writes.lock().expect("index writes");
+            into.extend(partitions.map(|partition| {
+                let held = shared.cache.rows.get(&partition).filter(|rows| writes.serves(partition, rows.snapshot, snapshot, || sharing.clock.now())).and_then(|rows| {
+                    let (blocks, _) = shared.cache.entries.get(&(partition, rows.version))?;
+                    Some(Held::Rows(rows.clone(), blocks.clone()))
+                });
+                (partition, held.unwrap_or(Held::Unread))
+            }));
+        }
+        // Tested against the rows the query may answer with while neither lock is held.
+        if let Some(allow) = self.query.as_ref().and_then(|query| query.allow.as_ref()) {
+            for (_, held) in into.iter_mut().skip(at) {
+                if let Held::Rows(rows, blocks) = held {
+                    let admitted = blocks.unlisted || blocks.rowids.iter().any(|rowid| allow.has(*rowid)) || rows.tail.iter().any(|(key, ..)| allow.has(key & ((1 << ROWID_BITS) - 1)));
+                    if !admitted {
+                        *held = Held::Without;
+                    }
+                }
+            }
+        }
+        // Those to be scored are now the most recently probed.
         let mut shared = self.shared.lock().expect("index state");
-        let mut writes = sharing.writes.lock().expect("index writes");
-        into.extend(partitions.map(|partition| {
-            let Some(rows) = shared.cache.rows.get(&partition).cloned().filter(|rows| writes.serves(partition, rows.snapshot, snapshot, || sharing.clock.now())) else {
-                return (partition, Held::Unread);
-            };
-            let without = allow.is_some_and(|allow| {
-                shared.cache.entries.get(&(partition, rows.version)).is_some_and(|(blocks, _)| {
-                    !blocks.rowids.iter().any(|rowid| allow.has(*rowid)) && !rows.tail.iter().any(|(key, ..)| allow.has(key & ((1 << ROWID_BITS) - 1)))
-                })
-            });
-            if without {
-                return (partition, Held::Without);
+        for (partition, held) in into.iter().skip(at) {
+            if let Held::Rows(rows, _) = held {
+                shared.cache.get(*partition, rows.version);
             }
-            match shared.cache.get(partition, rows.version) {
-                Some(blocks) => (partition, Held::Rows(rows, blocks)),
-                None => (partition, Held::Unread),
-            }
-        }));
+        }
     }
 
     fn score_held(&mut self, partition: i64, rows: &HeldRows, blocks: &HeldBlocks) -> Result<()> {
@@ -6380,10 +6404,15 @@ fn refine_block(query: &mut Query, payload: &[u8], centre: f64, source: Location
             let extra = &payload[layout.extras() + n * layout.extra_bytes()..][..layout.extra_bytes()];
             let lower = lower_product(&query.rotated, &extra[4..]);
             let estimate = centre + f32_at(extra, 0) as f64 * refined_product(signed, lower, query.sum);
-            query.estimates.push(Ordered(-estimate, rowid));
-            query.entered += 1;
-            if query.estimates.len() > query.keep {
-                query.estimates.pop();
+            // Kept only where it is among the `keep` best so far: an entry the 1-bit bound let
+            // through and the 7-bit estimate turns away changes nothing.
+            let entry = Ordered(-estimate, rowid);
+            if query.estimates.len() < query.keep {
+                query.estimates.push(entry);
+                query.entered += 1;
+            } else if let Some(mut worst) = query.estimates.peek_mut().filter(|worst| entry < **worst) {
+                *worst = entry;
+                query.entered += 1;
             }
             bound.bar = query.bar();
         }
@@ -6823,7 +6852,7 @@ mod tests {
                 admitted: std::cell::Cell::new(0),
                 entered: 0,
                 before: (0, 0),
-                quiet: 0,
+                quiet: (0, 0),
                 exhausted: false,
                 cover: 0,
                 reserve: VecDeque::new(),

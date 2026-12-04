@@ -283,7 +283,7 @@ fn a_query_among_named_rows_answers_with_their_nearest() {
                     assert_eq!(got.len(), expected.len(), "mvcc={mvcc} exact={exact} {case}");
                     found += got.iter().filter(|id| expected.contains(id)).count();
                     asked += expected.len();
-                    if exact == usize::MAX && among.len() <= 1024 {
+                    if exact == usize::MAX && among.len() <= 256 {
                         assert_eq!(got, expected, "mvcc={mvcc} {case}: rows scored from the table are ranked exactly");
                     }
                 }

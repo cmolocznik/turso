@@ -138,19 +138,8 @@ pub static PROBE_BY_PRODUCT: AtomicUsize = AtomicUsize::new(0);
 /// A process-wide rerank switch for measurement sweeps: 1 reranks, 2 answers from the 7-bit
 /// estimates; zero leaves the index's own `rerank`.
 pub static RERANK_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
-/// How many times the rows an unfiltered query asks for its round screens before it stops probing,
-/// at an index of [`COVER_ROWS`] rows; an index of `n` rows screens `COVER * (n / COVER_ROWS) ^
-/// COVER_GROWTH` times. Measured on the cognition store's stream (its dense windows over 100 real
-/// queries, recall of each query's exact top 50 and reserved-class nearest, chosen on the 50 even
-/// queries as the least cover whose recall reached 0.99): 32 at 34,411 rows (0.9945), 64 at 99,998
-/// (0.9913), 128 at 250,000 (0.9902), the growth between them 0.65 and 0.70. Reported on the 50 odd
-/// queries: 0.9903, 0.9877, 0.9825.
-const COVER: f64 = 32.0;
-/// The index size [`COVER`] was measured at.
-const COVER_ROWS: f64 = 34_411.0;
-/// How the cover grows with the index: the larger of the two measured steps.
-const COVER_GROWTH: f64 = 0.70;
-/// A process-wide cover for measurement sweeps ([`COVER`]); zero leaves the index's own.
+/// A process-wide count of screened rows, for each row a query asks for, at which its round stops
+/// probing, for measurement sweeps; zero leaves the index's own rule ([`PATIENCE`]).
 pub static COVER_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
 /// Whether statements maintain the index, for measurement: off, the work their writes make due is
 /// left to OPTIMIZE INDEX.
@@ -3295,8 +3284,7 @@ const EXACT_ROWS: usize = 256;
 #[doc(hidden)]
 pub static EXACT_OVERRIDE: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// The reserve partitions in a row, nearest first, of those holding rows the query may answer
-/// with, that add nothing to a round's kept estimates before a round among named rows stops
-/// probing. The rows a query names can lie anywhere from evenly through the index to all in a few
+/// with, that add nothing to a round's kept estimates before the round stops probing, filtered or not. The rows a query names can lie anywhere from evenly through the index to all in a few
 /// partitions, so no count of screened rows fits both; the partitions' own yield does.
 /// Measured on 171,331 vectors of 768 dimensions in 1,656 partitions, 50 queries, refine 2, recall
 /// of the exact answer among every row, a fifth, a twentieth and a hundredth of them spread
@@ -3304,6 +3292,10 @@ pub static EXACT_OVERRIDE: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// for the nearest 100, at 64 from 0.9908, at 128 from 0.9954, at 256 from 0.9988;
 /// for the nearest 10, at 64 from 0.9760, at 128 from 0.9860, at 256 from 0.9940.
 const PATIENCE: usize = 128;
+/// An index of few partitions stops sooner: at one in this many of its live partitions, and at
+/// no fewer than [`PATIENCE_LEAST`], so a small index is not probed whole for every query.
+const PATIENCE_SHARE: usize = 8;
+const PATIENCE_LEAST: usize = 8;
 /// The fewest admitted rows such a run of partitions must have held between them.
 const QUIET_ROWS: usize = 256;
 /// A process-wide patience for measurement sweeps ([`PATIENCE`]); zero leaves the index's own.
@@ -3344,27 +3336,26 @@ struct Query {
     /// the end of its screens, kept to be reused from probe to probe.
     screens: Vec<Screen>,
     screened: Vec<(f64, usize)>,
-    /// The entries the round has screened, and how many an unfiltered round screens before it stops
-    /// probing: `cover` times the rows it asks for. The partitions past its first `nprobes`, nearest
-    /// first, wait in `reserve` until the probed ones hold too few.
+    /// The entries the round has screened. The partitions past its first `nprobes`, nearest first,
+    /// wait in `reserve` while the probed ones still yield.
     scanned: std::cell::Cell<usize>,
     /// The screened entries among the rows the query may answer with.
     admitted: std::cell::Cell<usize>,
     /// The estimates the round has kept; the rows it had admitted and the estimates it had kept at
     /// its last reserve probe; and the reserve probes in a row since that admitted rows and kept
-    /// none of them, with the rows it had admitted when they began: a round among named rows stops
-    /// at [`PATIENCE`] of them that admitted [`Query::quiet_rows`] between them.
+    /// none of them, with the rows it had admitted when they began: the round stops at its patience
+    /// of them that admitted [`Query::quiet_rows`] between them.
     entered: usize,
     before: (usize, usize),
     quiet: (usize, usize),
     /// Whether the round left no row it may answer with unread, having probed its whole reserve
     /// or met every row it names.
     exhausted: bool,
+    /// A measurement sweep's count of screened rows at which the round stops; zero for the index's
+    /// own rule.
     cover: usize,
     reserve: VecDeque<i64>,
-    /// The partitions the round probed before its reserve, and the live ones, from which the first
-    /// covering probe estimates the index's rows; `cover` is set then, zero until.
-    first_probes: usize,
+    /// The index's live partitions, which the round's patience is a share of.
     live_partitions: usize,
 }
 
@@ -4209,7 +4200,6 @@ impl IndexMethodCursor for IvfRqCursor {
                 exhausted: false,
                 cover: 0,
                 reserve: VecDeque::new(),
-                first_probes: 0,
                 live_partitions: 0,
             });
             self.filter = filtered.then(|| Filter { limit, round: 0, probed_all: false, whole: false, reach: f64::INFINITY, given: HashSet::new(), accepted: BinaryHeap::new() });
@@ -4460,10 +4450,7 @@ impl IvfRqCursor {
             // A round among named rows goes on past its first probes as well, whatever else filters
             // it, while its partitions still yield.
             if (self.filter.is_none() || query.allow.is_some()) && !probed_all {
-                // A sweep's cover is fixed; the index's own is set at the first covering probe, once
-                // the first probes show how many rows a partition holds.
                 query.cover = query.limit.saturating_mul(COVER_OVERRIDE.load(Ordering::Relaxed));
-                query.first_probes = ranked.len();
                 query.live_partitions = probeable;
                 let first: FxHashSet<i64> = ranked.iter().map(|(_, p)| *p).collect();
                 query.reserve = self
@@ -4836,13 +4823,23 @@ impl IvfRqCursor {
         if query.reserve.is_empty() {
             return None;
         }
-        if query.allow.is_some() {
+        // A sweep's fixed cover: the round stops once it has screened that many rows.
+        if query.cover != 0 {
+            if query.scanned.get() >= query.cover {
+                return None;
+            }
+        } else {
             let patience = match PATIENCE_OVERRIDE.load(Ordering::Relaxed) {
-                0 => PATIENCE,
+                0 => (query.live_partitions / PATIENCE_SHARE).clamp(PATIENCE_LEAST, PATIENCE),
                 n => n,
             };
-            // A partition that held no row the query may answer with says nothing of the next.
-            let now = (query.admitted.get(), query.entered);
+            // The rows the round may answer with, of those it has screened: a partition that held
+            // none of them says nothing of the next.
+            let admitted = match query.allow {
+                Some(_) => query.admitted.get(),
+                None => query.scanned.get(),
+            };
+            let now = (admitted, query.entered);
             if query.estimates.len() >= query.keep && now.0 != query.before.0 {
                 query.quiet = if now.1 == query.before.1 { (query.quiet.0 + 1, query.quiet.1) } else { (0, now.0) };
                 if query.quiet.0 >= patience && now.0 - query.quiet.1 >= query.quiet_rows() {
@@ -4850,16 +4847,6 @@ impl IvfRqCursor {
                 }
             }
             query.before = now;
-        } else {
-            if query.cover == 0 {
-                // The index's rows, from the rows its first probes held per partition.
-                let rows = query.scanned.get() as f64 * query.live_partitions as f64 / query.first_probes.max(1) as f64;
-                let cover = COVER * (rows / COVER_ROWS).max(1.0).powf(COVER_GROWTH);
-                query.cover = (query.limit as f64 * cover).ceil() as usize;
-            }
-            if query.scanned.get() >= query.cover {
-                return None;
-            }
         }
         let next = query.reserve.pop_front();
         query.exhausted |= query.reserve.is_empty();
@@ -6856,7 +6843,6 @@ mod tests {
                 exhausted: false,
                 cover: 0,
                 reserve: VecDeque::new(),
-                first_probes: 0,
                 live_partitions: 0,
         }
     }

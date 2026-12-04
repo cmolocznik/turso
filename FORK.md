@@ -1312,6 +1312,26 @@ such database (`ivf_crash optimize`), 10 partitions holding 87,891 rows became 1
 consistent and with no work left. `optimize_in_steps_rebuilds_an_index_its_rows_outgrew` (WAL and
 MVCC, 3,000 rows in one partition's tail) fails without the change.
 
+### `rowid_among` names the rows an index may answer with, and every ivf_rq round stops on its yield
+2026-12-04 `111a416a3`, `d32abb943`, `3d2374e62`, `c33bc6a6f`, `2594e1153`.
+`core/vector/among.rs`, `core/index_method/ivf_rq.rs`, `core/index_method/fts/filter.rs`.
+`rowid_among(rowid, blob)` is a scalar and a query pattern of ivf_rq
+(`... WHERE rowid_among(rowid, ?) ORDER BY distance LIMIT ?`); `fts_filtered_score` takes the same
+blob as its filter. The blob is a mode byte (allow or deny), a shift byte and a 64-bit Roaring
+bitmap: a rowid is tested by its bits above the shift, so one bitmap of entity ids names the rows
+of every table keyed by them. ivf_rq tests a member against it before it scores the member's code.
+Up to `EXACT_ROWS` (256) named ids are scored from the table with no index read. A held partition
+none of whose members is named is passed over unread. Every round, filtered or not, goes on past
+its first probes until `PATIENCE` reserve partitions in a row (an eighth of the live ones, between
+8 and 128) that held admitted rows keep no estimate; the cover on screened rows is left to sweeps
+(`COVER_OVERRIDE`). Measured on 171,331 vectors of 768 dimensions, refine 2, recall of the exact
+answer: unfiltered 0.992 of the nearest 10 and 0.9966 of the nearest 100 at 1.1 and 2.8 ms (the
+cover found 0.926 and 0.957); among a fifth, a twentieth and a hundredth of the rows from 0.9860
+and 0.9954 at 1.4 to 4.5 ms. Tests: `vector::among` (5),
+`a_query_among_named_rows_answers_with_their_nearest`; integration `index_method` 265 of 265.
+Not done: `fts_filtered_score` under a blob reads every document's rowid and every posting of the
+query's terms, 6 to 9 ms on 171,331 documents.
+
 ### No byte of a deleted row stays in the database's files
 2026-10-30 `f29ba6995`, `39fc410c2`, `d99dec0ce`. `core/storage/btree.rs`, `core/storage/pager.rs`,
 `core/translate/pragma.rs`, `core/translate/index.rs`. A deleted row's bytes used to stay in the

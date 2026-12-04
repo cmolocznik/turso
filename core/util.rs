@@ -455,14 +455,22 @@ pub fn try_capture_parameters(pattern: &Expr, query: &Expr) -> Option<HashMap<i3
         (
             Expr::Id(_) | Expr::Name(_) | Expr::Column { .. },
             Expr::Id(_) | Expr::Name(_) | Expr::Column { .. },
-        ) => {
-            if pattern == query {
-                Some(captured)
-            } else {
-                None
-            }
-        }
-        (_, _) => None,
+        ) if pattern == query => Some(captured),
+        // A table's rowid, however each side names it: `rowid` itself or the column that is its
+        // alias.
+        (pattern, query) => match (rowid_table(pattern), rowid_table(query)) {
+            (Some(pattern), Some(query)) if pattern == query => Some(captured),
+            _ => None,
+        },
+    }
+}
+
+/// The table whose rowid `expr` is, where it is one.
+fn rowid_table(expr: &Expr) -> Option<ast::TableInternalId> {
+    match expr {
+        Expr::RowId { table, .. } => Some(*table),
+        Expr::Column { table, is_rowid_alias: true, .. } => Some(*table),
+        _ => None,
     }
 }
 

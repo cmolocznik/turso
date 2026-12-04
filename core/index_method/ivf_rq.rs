@@ -2156,6 +2156,10 @@ impl IndexMethod for IvfRqIndexMethod {
             configuration: configuration.clone(),
             shared: Arc::new(std::sync::Mutex::new(SharedState { cache, ..SharedState::default() })),
             patterns: parse_patterns(dialect, &[
+                // Over the rows a `vector_among` blob names alone ([`Allow`]): first, so a query that
+                // names its rows is not taken for a filtered one.
+                &format!("SELECT vector_distance_dot({column}, ?) as distance FROM {table} WHERE vector_among(rowid, ?) ORDER BY distance LIMIT ?"),
+                &format!("SELECT vector_distance_dot(?, {column}) as distance FROM {table} WHERE vector_among(rowid, ?) ORDER BY distance LIMIT ?"),
                 &format!("SELECT vector_distance_dot({column}, ?) as distance FROM {table} ORDER BY distance LIMIT ?"),
                 &format!("SELECT vector_distance_dot(?, {column}) as distance FROM {table} ORDER BY distance LIMIT ?"),
             ])?,
@@ -3247,7 +3251,63 @@ impl Filter {
     }
 }
 
+/// The patterns that name the rows a query may answer with come before this one.
+const AMONG_PATTERNS: i64 = 2;
+
+/// The rows a query may answer with, from its `vector_among` blob of ascending rowids: a bitmap
+/// over their span where they lie densely enough, else the rowids themselves, searched. The index
+/// tests a member against it before it scores the member's code, so a row outside costs one test
+/// and no table row is read to tell.
+enum Allow {
+    Bits { base: i64, words: Vec<u64>, count: usize },
+    Sorted(Vec<i64>),
+}
+
+impl Allow {
+    fn new(blob: &[u8]) -> Result<Self> {
+        let rowids: Vec<i64> = crate::vector::among_rowids(blob)?.collect();
+        if rowids.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(*error("vector_among: rowids must ascend"));
+        }
+        let (Some(&base), Some(&last)) = (rowids.first(), rowids.last()) else {
+            return Ok(Self::Sorted(rowids));
+        };
+        // A bitmap of at most four words a rowid.
+        match last.checked_sub(base).map(|span| span as u64 / 64 + 1) {
+            Some(words) if words <= 4 * rowids.len() as u64 => {
+                let mut bits = vec![0u64; words as usize];
+                for rowid in &rowids {
+                    let at = (rowid - base) as u64;
+                    bits[(at / 64) as usize] |= 1 << (at % 64);
+                }
+                Ok(Self::Bits { base, words: bits, count: rowids.len() })
+            }
+            _ => Ok(Self::Sorted(rowids)),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Bits { count, .. } => *count,
+            Self::Sorted(rowids) => rowids.len(),
+        }
+    }
+
+    #[inline]
+    fn has(&self, rowid: i64) -> bool {
+        match self {
+            Self::Bits { base, words, .. } => match rowid.checked_sub(*base) {
+                Some(at) if at >= 0 => words.get((at as u64 / 64) as usize).is_some_and(|word| word >> (at as u64 % 64) & 1 == 1),
+                _ => false,
+            },
+            Self::Sorted(rowids) => rowids.binary_search(&rowid).is_ok(),
+        }
+    }
+}
+
 struct Query {
+    /// The rows the query may answer with, where it names them.
+    allow: Option<Allow>,
     vector: Vec<f32>,
     /// The query as the engine's vector, for the exact rerank.
     asked: Vector<'static>,
@@ -4069,15 +4129,22 @@ impl IndexMethodCursor for IvfRqCursor {
         if matches!(self.search, Search::Init) {
             let _timer = timer(&INIT_NANOS);
             // A negative LIMIT asks for every row.
-            let limit = values[2].get_value().as_int().ok_or_else(|| error("limit must be an integer"))?;
+            let among = values[0].get_value().as_int().is_some_and(|pattern| pattern < AMONG_PATTERNS);
+            let allow = match among {
+                true => Some(Allow::new(values[2].get_value().to_blob().ok_or_else(|| error("vector_among: rowids must be a blob"))?)?),
+                false => None,
+            };
+            // The captured values after the vector: the rowids where the query names them, then the limit.
+            let after = 2 + usize::from(among);
+            let limit = values[after].get_value().as_int().ok_or_else(|| error("limit must be an integer"))?;
             let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-            if limit == 0 {
+            if limit == 0 || allow.as_ref().is_some_and(|allow| allow.len() == 0) {
                 self.answer.clear();
                 return Ok(IOResult::Done(false));
             }
             let vector = dense(values[1].get_value().to_blob())?;
             // The planner passes a filtered query one more value, 1, after the captured ones.
-            let filtered = values.get(3).and_then(|v| v.get_value().as_int()) == Some(1);
+            let filtered = values.get(after + 1).and_then(|v| v.get_value().as_int()) == Some(1);
             let rotation = self.rotation(vector.len());
             let rotated = rotation.apply(&vector);
             let sum = rotated.iter().map(|x| *x as f64).sum();
@@ -4086,6 +4153,7 @@ impl IndexMethodCursor for IvfRqCursor {
             let scan = ScanTable::new(&rotated);
             let asked = Vector::from_slice_owned(values[1].get_value().to_blob().ok_or_else(|| error("query is not a vector"))?)?;
             self.query = Some(Query {
+                allow,
                 vector,
                 asked,
                 rotated,
@@ -4525,7 +4593,10 @@ impl IvfRqCursor {
                     }
                     let current = match rowid.or_else(|| candidates.pop_front().map(|c| (c, false))) {
                         Some(current) => Some(current),
-                        None => redo.get_or_insert_with(|| query.pending.iter().copied().collect()).pop_front().map(|c| (c, true)),
+                        None => redo
+                            .get_or_insert_with(|| query.pending.iter().copied().filter(|rowid| query.allow.as_ref().is_none_or(|allow| allow.has(*rowid))).collect())
+                            .pop_front()
+                            .map(|c| (c, true)),
                     };
                     let Some((current, redone)) = current else {
                         let mut results: Vec<Ordered> = std::mem::take(&mut query.results).into_vec();
@@ -4631,7 +4702,11 @@ impl IvfRqCursor {
             // The index's rows, from the rows its first probes held per partition.
             let rows = query.scanned.get() as f64 * query.live_partitions as f64 / query.first_probes.max(1) as f64;
             let cover = COVER * (rows / COVER_ROWS).max(1.0).powf(COVER_GROWTH);
-            query.cover = (query.wanted as f64 * cover).ceil() as usize;
+            // Among named rows the round screens as many of them as an unfiltered one screens of
+            // all: the fewer the rows named, the farther it probes, to every partition where they
+            // are few enough.
+            let thin = query.allow.as_ref().map_or(1.0, |allow| (rows / allow.len().max(1) as f64).max(1.0));
+            query.cover = (query.wanted as f64 * cover * thin).ceil() as usize;
         }
         if query.scanned.get() >= query.cover {
             return None;
@@ -6046,6 +6121,19 @@ fn screen_block(query: &Query, payload: &[u8], centre: f64, screens: &mut Vec<Sc
         tally(&SCANNED, members);
         let scanned = members >= SCAN_MEMBERS;
         let mut screen = Screen { sums: [0; GROUP], gains: [0.0; GROUP], slacks: [0.0; GROUP], left: u32::MAX >> (GROUP - members), scanned };
+        // Among named rows, a member outside them is dropped before anything of it is read but
+        // its rowid, and a group holding none of them is not scanned at all.
+        if let Some(allow) = &query.allow {
+            for slot in 0..members {
+                if !allow.has(i64_at(payload, layout.rowids() + 8 * (first + slot))) {
+                    screen.left &= !(1 << slot);
+                }
+            }
+            if screen.left == 0 {
+                screens.push(screen);
+                continue;
+            }
+        }
         for slot in 0..members {
             screen.gains[slot] = f32_at(payload, layout.gains() + 4 * (first + slot));
             screen.slacks[slot] = f32_at(payload, layout.slacks() + 4 * (first + slot));

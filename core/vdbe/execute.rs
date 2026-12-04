@@ -65,7 +65,7 @@ use crate::vdbe::{
 };
 use crate::vector::{
     vector1bit, vector32, vector32_sparse, vector64, vector8, vector_concat, vector_distance_cos,
-    vector_distance_dot, vector_distance_jaccard, vector_distance_l2, vector_extract, vector_slice,
+    vector_among, vector_distance_dot, vector_distance_jaccard, vector_distance_l2, vector_extract, vector_slice,
 };
 use crate::{
     connection::Row,
@@ -11051,6 +11051,10 @@ pub fn op_function(
                 }
                 VectorFunc::VectorDistanceDot => {
                     let result = vector_distance_dot(args)?;
+                    state.registers[*dest].set_value(result);
+                }
+                VectorFunc::VectorAmong => {
+                    let result = vector_among(args)?;
                     state.registers[*dest].set_value(result);
                 }
                 VectorFunc::VectorDistanceL2 => {

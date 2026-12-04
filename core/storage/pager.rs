@@ -39,7 +39,6 @@ use crate::{
 use arc_swap::ArcSwapOption;
 use roaring::RoaringBitmap;
 use std::cell::UnsafeCell;
-use std::collections::HashMap;
 use tracing::{instrument, trace, Level};
 
 use super::btree::offset::{
@@ -74,6 +73,7 @@ const PENDING_BYTE: u32 = 0x40000000;
 
 #[cfg(feature = "autovacuum")]
 use ptrmap::*;
+use turso_macros::spec;
 
 #[derive(Debug, Clone)]
 pub struct HeaderRef(PageRef);
@@ -823,9 +823,26 @@ impl PageInner {
         min_local: usize,
         page_type: PageType,
     ) -> crate::Result<(usize, usize, Option<u32>)> {
-        let buf = self.as_slice();
         turso_assert_less_than!(idx, cell_count);
         let start = self.cell_get_raw_start_offset(idx);
+        self.cell_get_raw_region_at(start, usable_size, max_local, min_local, page_type)
+    }
+
+    /// The region of the cell whose cell pointer holds `start`, as
+    /// [Self::_cell_get_raw_region_faster] gives it. A loop over the cells of
+    /// a page computes the offset of the cell pointer array once and reads
+    /// each pointer itself: [Self::cell_get_raw_start_offset] reads the page
+    /// type for each cell to find the array.
+    #[inline(always)]
+    pub fn cell_get_raw_region_at(
+        &self,
+        start: usize,
+        usable_size: usize,
+        max_local: usize,
+        min_local: usize,
+        page_type: PageType,
+    ) -> crate::Result<(usize, usize, Option<u32>)> {
+        let buf = self.as_slice();
         let mut overflows = false;
         let len = match page_type {
             PageType::IndexInterior => {
@@ -2053,8 +2070,9 @@ pub struct Pager {
     /// `cache_insert` has not yet succeeded because the cache was full and we
     /// yielded waiting for a spill to complete. The next call to
     /// `read_page_nonblock(idx)` reuses the stored `(page, disk_read)` pair
-    /// instead of issuing a duplicate disk read.
-    pending_reads: RwLock<HashMap<i64, PendingRead>>,
+    /// instead of issuing a duplicate disk read. Each read from disk adds and
+    /// removes an entry, so the map hashes with FxHash, not SipHash.
+    pending_reads: RwLock<rustc_hash::FxHashMap<i64, PendingRead>>,
     /// True while `pending_reads` may hold an entry. Set before an entry is
     /// added and cleared after the last one is removed, both under the write
     /// lock, so a reader that sees false can skip the lock: every page read
@@ -2067,7 +2085,7 @@ pub struct Pager {
     /// With a commit replicator installed: each page the current write
     /// transaction dirtied, as it found the page. Cleared when a write
     /// transaction begins, however the one before it ended.
-    before_images: RwLock<HashMap<u32, Arc<[u8]>>>,
+    before_images: RwLock<std::collections::HashMap<u32, Arc<[u8]>>>,
     /// Counts every `add_dirty` call, monotonically: the dirty-page set
     /// itself cannot tell whether a page was dirtied in a time window,
     /// because spills shrink it.
@@ -2386,12 +2404,12 @@ impl Pager {
             wal,
             page_cache: Arc::new(RwLock::new(page_cache)),
             io,
-            pending_reads: RwLock::new(HashMap::new()),
+            pending_reads: RwLock::new(rustc_hash::FxHashMap::default()),
             has_pending_reads: AtomicBool::new(false),
             #[cfg(any(test, feature = "test_helper"))]
             spill_yield: SpillYieldHook::new(),
             dirty_pages: Arc::new(RwLock::new(RoaringBitmap::new())),
-            before_images: RwLock::new(HashMap::new()),
+            before_images: RwLock::new(std::collections::HashMap::new()),
             pages_dirtied_count: AtomicU64::new(0),
             subjournal: RwLock::new(None),
             savepoints: Arc::new(RwLock::new(Vec::new())),
@@ -2706,17 +2724,20 @@ impl Pager {
         let buffer = {
             let page_id = page.get().id() as u32;
             let contents = page.get_contents();
-            let buffer = self.buffer_pool.allocate(page_size + 4);
             let contents_buffer = contents.as_slice();
             turso_assert!(
                 contents_buffer.len() == page_size,
                 "contents buffer length should be equal to page size"
             );
 
-            buffer.as_mut_slice()[0..4].copy_from_slice(&page_id.to_be_bytes());
-            buffer.as_mut_slice()[4..4 + page_size].copy_from_slice(contents_buffer);
-
-            Arc::new(buffer)
+            // The record is larger than a slot of the buffer pool, so
+            // `BufferPool::allocate` gave a heap buffer of zeros, and the two
+            // copies then wrote over all of it. The record is built from the
+            // copies instead.
+            let mut record = Vec::with_capacity(page_size + 4);
+            record.extend_from_slice(&page_id.to_be_bytes());
+            record.extend_from_slice(contents_buffer);
+            Arc::new(Buffer::new(record))
         };
 
         let savepoints = self.savepoints.clone();
@@ -3512,7 +3533,9 @@ impl Pager {
     /// writes every byte of the page.
     // FIXME: handle no room in page cache
     pub fn allocate_overflow_page(&self) -> IOResultOr<PageRef> {
-        let page = return_if_io!(self.allocate_page());
+        // The caller writes every byte, so the page is not set to zero first.
+        // A memset of the page costs about as much as the copy of its payload.
+        let page = return_if_io!(self.allocate_page_with(false));
         tracing::debug!("Pager::allocate_overflow_page(id={})", page.get().id());
         Ok(IOResult::Done(page))
     }
@@ -3838,6 +3861,15 @@ impl Pager {
         }
         // Invalidate cached schema cookie to force re-read on next access
         self.set_schema_cookie(None);
+    }
+
+    /// Drop the cached copy of a page whose number the database is about to grow into. A read
+    /// drops only the pages other connections' frames wrote (`forget_changes`), and a commit that
+    /// shrinks the database writes no frame for the pages it cuts off, so a connection can still
+    /// hold one past the new end: a sync pull that reverts the database beside it leaves them.
+    /// No page past the end is part of the database, so the copy is of nothing.
+    fn forget_page_past_the_end(&self, key: PageCacheKey) {
+        let _ = self.page_cache.write().delete(key);
     }
 
     /// Evict `pages` from the page cache, unless one of them is dirty, locked or pinned, or there
@@ -6879,14 +6911,22 @@ impl Pager {
 
     /// Tries to reuse a page from the freelist if available.
     /// If not, allocates a new page which increases the database size.
+    /// All bytes of the page are zero.
     ///
     /// FIXME: implement sqlite's 'nearby' parameter and use AllocMode.
     ///        SQLite's allocate_page() equivalent has a parameter 'nearby' which is a hint about the page number we want to have for the allocated page.
     ///        We should use this parameter to allocate the page in the same way as SQLite does; instead now we just either take the first available freelist page
     ///        or allocate a new page.
+    pub fn allocate_page(&self) -> IOResultOr<PageRef> {
+        self.allocate_page_with(true)
+    }
+
+    /// Allocates a page as [Pager::allocate_page] does. When `zero_page` is
+    /// false, the bytes of the page are not set to zero: they can be the bytes
+    /// of an earlier page, or of an earlier use of its buffer.
     #[allow(clippy::readonly_write_lock)]
     #[instrument(skip_all, level = Level::DEBUG)]
-    pub fn allocate_page(&self) -> IOResultOr<PageRef> {
+    fn allocate_page_with(&self, zero_page: bool) -> IOResultOr<PageRef> {
         // Ensure cache has room before allocating (we may spill dirty pages first)
         return_if_io!(self.ensure_cache_space());
 
@@ -6977,6 +7017,7 @@ impl Pager {
                             trunk_page.get().id()
                         );
                     }
+                    // Whatever the caller is to write: no byte of the page it was reaches the file.
                     trunk_page.get_contents_mut().as_mut_slice().fill(0);
                     let page_key = PageCacheKey::new(trunk_page.get().id());
                     {
@@ -7011,6 +7052,7 @@ impl Pager {
                             leaf_page.get().id()
                         );
                     }
+                    // Whatever the caller is to write: no byte of the page it was reaches the file.
                     leaf_page.get_contents_mut().as_mut_slice().fill(0);
                     let page_key = PageCacheKey::new(leaf_page.get().id());
                     {
@@ -7093,6 +7135,7 @@ impl Pager {
                         let page = allocate_new_page(ptrmap_page_id as i64, &self.buffer_pool);
                         self.add_dirty(&page)?;
                         let page_key = PageCacheKey::new(ptrmap_page_id as usize);
+                        self.forget_page_past_the_end(page_key);
                         self.page_cache.write().force_insert_page(page_key, page)?;
                     }
 
@@ -7102,18 +7145,24 @@ impl Pager {
                             allocate_new_page((new_db_size - 1) as i64, &self.buffer_pool);
                         self.add_dirty(&richard_hipp_special_page)?;
                         let page_key = PageCacheKey::new(richard_hipp_special_page.get().id());
+                        self.forget_page_past_the_end(page_key);
                         self.page_cache
                             .write()
                             .force_insert_page(page_key, richard_hipp_special_page)?;
                     }
 
                     // FIXME: should reserve page cache entry before modifying the database
-                    let page = allocate_new_page(new_db_size as i64, &self.buffer_pool);
+                    let page = if zero_page {
+                        allocate_new_page(new_db_size as i64, &self.buffer_pool)
+                    } else {
+                        new_loaded_page(new_db_size as i64, self.buffer_pool.get_page())
+                    };
                     {
                         // setup page and add to cache
                         self.add_dirty(&page)?;
 
                         let page_key = PageCacheKey::new(page.get().id() as usize);
+                        self.forget_page_past_the_end(page_key);
                         self.page_cache
                             .write()
                             .force_insert_page(page_key, page.clone())?;
@@ -7175,6 +7224,12 @@ impl Pager {
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
+    #[spec(
+        requires: [
+            !matches!(&*self.spill_state.read(), SpillState::WritingToWal { completions, .. }
+                if completions.iter().any(|c| !c.finished()))
+        ],
+    )]
     pub fn rollback(&self, schema_did_change: bool, connection: &Connection, is_write: bool) {
         tracing::debug!(schema_did_change);
         if is_write {
@@ -7339,10 +7394,15 @@ impl Pager {
     }
 }
 
+/// Makes a new page `page_id` whose bytes are all zero.
 pub fn allocate_new_page(page_id: i64, buffer_pool: &Arc<BufferPool>) -> PageRef {
+    new_loaded_page(page_id, buffer_pool.get_zeroed_page())
+}
+
+/// Makes a new page `page_id` that holds the bytes of `buffer`.
+fn new_loaded_page(page_id: i64, buffer: Buffer) -> PageRef {
     let page = Arc::new(Page::new(page_id));
     {
-        let buffer = buffer_pool.get_page();
         let inner = page.get_mut();
         inner.set_buffer(Arc::new(buffer));
         // A pooled buffer holds whatever page used it last: the new page starts empty, so no
@@ -8054,6 +8114,25 @@ mod tests {
             *pager.cacheflush_state.read(),
             CacheFlushState::Init
         ));
+    }
+
+    #[test]
+    fn allocate_new_page_zeros_buffer() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let pool = BufferPool::begin_init(&io, 65536);
+        // Allocate and poison a page to dirty a pool slot
+        {
+            let page = super::allocate_new_page(2, &pool);
+            page.get_mut().as_mut_slice().fill(0xAB);
+        }
+        // Allocate a new page and verify it is completely zeroed
+        let page = super::allocate_new_page(3, &pool);
+        let inner = page.get();
+        let buf = inner.as_slice();
+        assert!(
+            buf.iter().all(|&b| b == 0),
+            "allocated new page buffer must be zeroed"
+        );
     }
 
     #[test]

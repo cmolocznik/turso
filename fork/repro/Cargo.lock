@@ -72,6 +72,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "anodized"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76be0784ccd6185d62569cc96d018d725ea14b549aace4ab9debbfe3556465a6"
+dependencies = [
+ "anodized-logic",
+ "anodized-macros",
+]
+
+[[package]]
+name = "anodized-core"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c262446e9ac1e80911ba63c43912d2318b5f1880e09695b86a803c540dc6ea8"
+dependencies = [
+ "bitflags",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "anodized-logic"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d41949d7fd211327956314e1d2b566b4074528b96b2a229229be4ad3b74cb810"
+dependencies = [
+ "num-bigint",
+]
+
+[[package]]
+name = "anodized-macros"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f2794c23bd8f66b97494e438daa4d5d00a4eff39ae57938e192bc8b19071891"
+dependencies = [
+ "anodized-core",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "antithesis_sdk"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -133,19 +176,6 @@ name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
-
-[[package]]
-name = "bigdecimal"
-version = "0.4.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fa3f3d8cbf4dffcfe4991de61d012bef509a409ecbe9dd41049bfe32b4d4653"
-dependencies = [
- "autocfg",
- "libm",
- "num-bigint",
- "num-integer",
- "num-traits",
-]
 
 [[package]]
 name = "bindgen"
@@ -1913,7 +1943,7 @@ dependencies = [
 
 [[package]]
 name = "turso"
-version = "0.9.0-pre.6"
+version = "0.9.0-pre.8"
 dependencies = [
  "thiserror",
  "tracing",
@@ -1924,7 +1954,7 @@ dependencies = [
 
 [[package]]
 name = "turso_ast"
-version = "0.9.0-pre.6"
+version = "0.9.0-pre.8"
 dependencies = [
  "bitflags",
  "miette",
@@ -1936,16 +1966,16 @@ dependencies = [
 
 [[package]]
 name = "turso_core"
-version = "0.9.0-pre.6"
+version = "0.9.0-pre.8"
 dependencies = [
  "aegis",
  "aes",
  "aes-gcm",
  "allocator-api2",
+ "anodized",
  "antithesis_sdk",
  "arc-swap",
  "aristo",
- "bigdecimal",
  "bitflags",
  "branches",
  "bumpalo",
@@ -1972,7 +2002,6 @@ dependencies = [
  "libm",
  "loom",
  "miette",
- "num-bigint",
  "num-traits",
  "pack1",
  "parking_lot",
@@ -2008,7 +2037,7 @@ dependencies = [
 
 [[package]]
 name = "turso_ext"
-version = "0.9.0-pre.6"
+version = "0.9.0-pre.8"
 dependencies = [
  "chrono",
  "getrandom 0.4.3",
@@ -2017,7 +2046,7 @@ dependencies = [
 
 [[package]]
 name = "turso_macros"
-version = "0.9.0-pre.6"
+version = "0.9.0-pre.8"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2026,7 +2055,7 @@ dependencies = [
 
 [[package]]
 name = "turso_parser"
-version = "0.9.0-pre.6"
+version = "0.9.0-pre.8"
 dependencies = [
  "memchr",
  "turso_ast",
@@ -2035,7 +2064,7 @@ dependencies = [
 
 [[package]]
 name = "turso_sdk_kit"
-version = "0.9.0-pre.6"
+version = "0.9.0-pre.8"
 dependencies = [
  "bindgen",
  "env_logger",
@@ -2052,7 +2081,7 @@ dependencies = [
 
 [[package]]
 name = "turso_sdk_kit_macros"
-version = "0.9.0-pre.6"
+version = "0.9.0-pre.8"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2061,7 +2090,7 @@ dependencies = [
 
 [[package]]
 name = "turso_sqlite"
-version = "0.9.0-pre.6"
+version = "0.9.0-pre.8"
 dependencies = [
  "turso_core",
  "turso_parser",

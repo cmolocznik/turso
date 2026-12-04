@@ -15,16 +15,27 @@ pub trait YieldPointMarker: Copy + Debug {
     fn ordinal(self) -> u8;
 
     fn point(self) -> YieldPoint {
-        YieldPoint::new(Self::DOMAIN, self.ordinal(), Self::POINT_COUNT)
+        YieldPoint::new(
+            Self::DOMAIN,
+            self.ordinal(),
+            Self::POINT_COUNT,
+            std::any::type_name::<Self>(),
+        )
     }
 }
 
 impl YieldPoint {
-    pub(crate) fn new(domain: YieldDomain, ordinal: u8, point_count: u8) -> Self {
+    pub(crate) fn new(
+        domain: YieldDomain,
+        ordinal: u8,
+        point_count: u8,
+        family: &'static str,
+    ) -> Self {
         Self {
             domain,
             ordinal,
             point_count,
+            family,
         }
     }
 }

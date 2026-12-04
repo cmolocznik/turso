@@ -1,4 +1,5 @@
 use crate::dialect::cannot_parse::DialectThatCannotParse;
+use crate::schema::ident::Ident;
 use rustc_hash::FxHashSet as HashSet;
 
 use super::*;
@@ -212,6 +213,54 @@ fn mv_store_skiplist_allocations_are_fallible() {
     assert!(store.rows.is_empty());
 }
 
+/// GC can unlink an empty version chain while a writer waits for the write lock of the chain.
+/// The writer must then put its version into a new chain that the map holds. A version in the
+/// unlinked chain is lost, because no search finds that chain again.
+#[test]
+fn insert_version_retries_when_gc_unlinks_the_chain_during_the_lock_wait() {
+    let store = MvStore::new_in(
+        MvccClock::new(),
+        test_mvcc_storage("mv-store-unlinked-chain.db-log"),
+        FailOnDemandAlloc::default(),
+        false,
+    )
+    .unwrap();
+    let row_id = RowID::new(MVTableId::from(-2), RowKey::Int(1));
+    let unlinked = store
+        .get_or_create_table_row_entry(row_id.clone())
+        .unwrap()
+        .value()
+        .clone();
+
+    let inserted_into = std::thread::scope(|scope| {
+        // GC locks an empty chain, and unlinks it while it holds the lock.
+        let gc_lock = unlinked.write();
+        let writer = scope.spawn(|| {
+            let row_version = RowVersion {
+                id: 1,
+                begin: PackedTs::pack(Some(TxTimestampOrID::TxID(1))),
+                end: PackedTs::pack(None),
+                data: Row::new_table_row(row_id.clone(), &[]).unwrap().data,
+                btree_resident: false,
+                materialized_at: crate::mvcc::database::WalPos::ORIGIN,
+            };
+            store.insert_version(row_id.clone(), row_version).unwrap().0
+        });
+        // The writer finds the chain and then waits for its lock. If the writer is slower and
+        // finds no chain, it creates a new one, and the assertions also hold.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(store.rows.get(&row_id).unwrap().remove());
+        drop(gc_lock);
+        writer.join().unwrap()
+    });
+
+    assert!(!Arc::ptr_eq(&inserted_into, &unlinked));
+    assert!(unlinked.read().is_empty());
+    let mapped = store.rows.get(&row_id).unwrap();
+    assert!(Arc::ptr_eq(mapped.value(), &inserted_into));
+    assert_eq!(mapped.value().read().len(), 1);
+}
+
 #[cfg(nightly)]
 #[test]
 fn row_payload_allocation_uses_passed_allocator() {
@@ -225,6 +274,43 @@ fn row_payload_allocation_uses_passed_allocator() {
     alloc.fail_allocations(false);
     let row = Row::new_table_row_in(row_id, &[1, 2, 3], alloc).unwrap();
     assert_eq!(row.payload(), &[1, 2, 3]);
+}
+
+#[test]
+fn index_key_with_a_version_1_numeric_is_refused_before_it_is_ordered() {
+    let version_1 = [1u8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 15, 0, 0, 0];
+    let blob = |bytes: &[u8]| Value::Blob(crate::types::value_blob_from_slice(bytes).unwrap());
+    let version_2 = blob(&[2u8, 2, 0, 0, 0, 0, 0, 1, 0x27, 0x0f]);
+    let info = |collation| {
+        Arc::new(
+            IndexInfo::new(
+                [crate::types::KeyInfo {
+                    sort_order: crate::ast::SortOrder::Asc,
+                    collation,
+                    nulls_order: None,
+                }],
+                false,
+                1,
+                false,
+            )
+            .unwrap(),
+        )
+    };
+    let numeric = CollationSeq::Type(crate::type_ordering::TypeOrdering::numeric());
+    let key = |value: Value, collation| {
+        let record = ImmutableRecord::from_values(&[value], 1).unwrap();
+        SortableIndexKey::new_from_payload_in(record.get_payload(), info(collation), TursoAllocator)
+    };
+
+    let error = key(blob(&version_1), numeric.clone())
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Corrupt database: unsupported numeric blob version: 1"
+    );
+    assert!(key(blob(&version_1), CollationSeq::BINARY).is_ok());
+    assert!(key(version_2, numeric).is_ok());
 }
 
 #[cfg(nightly)]
@@ -249,7 +335,7 @@ fn index_key_payload_allocation_uses_passed_allocator() {
 
     alloc.fail_allocations(true);
     let result = SortableIndexKey::new_from_payload_in(&record, index_info.clone(), alloc.clone());
-    assert!(matches!(result, Err(crate::alloc::TryReserveError)));
+    assert!(matches!(result, Err(crate::LimboError::OutOfMemory)));
 
     alloc.fail_allocations(false);
     let key = SortableIndexKey::new_from_payload_in(record_ref, index_info, alloc).unwrap();
@@ -261,7 +347,7 @@ fn index_key_payload_allocation_uses_passed_allocator() {
 /// `compare_immutable` on the decoded values, for integers of every serial
 /// type, for texts of one-byte and two-byte serial types, for values of
 /// different kinds, for both sort orders, for another collation and for
-/// keys of different lengths.
+/// keys of different lengths. An `IndexKeyProbe` gives the same order.
 #[test]
 fn index_key_order_matches_compare_immutable() {
     use crate::ast::SortOrder;
@@ -324,7 +410,7 @@ fn index_key_order_matches_compare_immutable() {
             IndexInfo::new(
                 sort_orders.iter().map(|&sort_order| crate::types::KeyInfo {
                     sort_order,
-                    collation,
+                    collation: collation.clone(),
                     nulls_order: None,
                 }),
                 true,
@@ -349,6 +435,22 @@ fn index_key_order_matches_compare_immutable() {
         )
     };
 
+    // A probe gives the order of its key. A key of an index map gives the reverse order
+    // relative to the probe, and is equivalent to the probe when the keys are equal.
+    let assert_probe_order = |lhs: &SortableIndexKey, rhs: &SortableIndexKey| {
+        let order = expected(lhs, rhs);
+        assert_eq!(IndexKeyProbe::new(lhs).cmp(rhs), order);
+        let map_key = Arc::new(rhs.clone());
+        assert_eq!(
+            Comparable::compare(&map_key, &IndexKeyProbe::new(lhs)),
+            order.reverse()
+        );
+        assert_eq!(
+            Equivalent::equivalent(&map_key, &IndexKeyProbe::new(lhs)),
+            order.is_eq()
+        );
+    };
+
     for (first_order, second_order, collation) in [
         (SortOrder::Asc, SortOrder::Asc, CollationSeq::BINARY),
         (SortOrder::Asc, SortOrder::Desc, CollationSeq::BINARY),
@@ -358,7 +460,7 @@ fn index_key_order_matches_compare_immutable() {
         (SortOrder::Desc, SortOrder::Asc, CollationSeq::NOCASE),
     ] {
         let sort_orders = [first_order, second_order];
-        let full = index_info(&sort_orders, collation, 2);
+        let full = index_info(&sort_orders, collation.clone(), 2);
         let prefix = index_info(&sort_orders, collation, 1);
         for a in &values {
             for b in &values {
@@ -367,11 +469,14 @@ fn index_key_order_matches_compare_immutable() {
                     let rhs = key(&[b.clone(), Value::from_i64(b_second)], &full);
                     assert_eq!(lhs.cmp(&rhs), expected(&lhs, &rhs), "{a:?} {b:?}");
                     assert_eq!(lhs == rhs, expected(&lhs, &rhs).is_eq());
+                    assert_probe_order(&lhs, &rhs);
                 }
                 let lhs = key(&[a.clone()], &prefix);
                 let rhs = key(&[b.clone(), Value::build_text("x")], &full);
                 assert_eq!(lhs.cmp(&rhs), expected(&lhs, &rhs), "{a:?} {b:?}");
                 assert_eq!(rhs.cmp(&lhs), expected(&rhs, &lhs), "{a:?} {b:?}");
+                assert_probe_order(&lhs, &rhs);
+                assert_probe_order(&rhs, &lhs);
             }
         }
     }
@@ -438,8 +543,10 @@ fn seqcompact_tombstone_payload_uses_store_allocator() {
     .unwrap();
     let row_id = RowID::new(MVTableId::from(-2), RowKey::Int(1));
     let versions = store
-        .get_or_create_table_row_versions(row_id.clone())
-        .unwrap();
+        .get_or_create_table_row_entry(row_id.clone())
+        .unwrap()
+        .value()
+        .clone();
     versions.write().try_reserve(1).unwrap();
 
     alloc.fail_allocations(true);
@@ -472,7 +579,10 @@ fn mv_store_insert_allocation_failure_leaves_tx_state_untouched() {
     assert!(matches!(result, Err(LimboError::OutOfMemory)));
 
     assert!(store.rows.get(&row_id).is_none());
-    assert_eq!(allocator.max_rowid.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        allocator.max_rowid.load(Ordering::SeqCst),
+        RowidAllocator::NO_ROWID
+    );
 
     let tx = store.txs.get(&tx_id).unwrap();
     let tx = tx.value();
@@ -584,8 +694,7 @@ fn mvcc_passive_gc_retains_until_reader_mark_reaches_materialization() {
 
     // Reader pinned below the materialization frame: keep both current and delete.
     for mut v in [stamped_insert(), stamped_delete()] {
-        let dropped =
-            MvStore::<MvccClock>::gc_version_chain(&mut v, 10, 10, true, frame(50), false, 0);
+        let dropped = MvStore::<MvccClock>::gc_version_chain(&mut v, 10, 10, true, frame(50), 0);
         assert_eq!(
             dropped, 0,
             "version needed by a reader pinned below frame 100 must be kept"
@@ -593,11 +702,11 @@ fn mvcc_passive_gc_retains_until_reader_mark_reaches_materialization() {
         assert_eq!(v.len(), 1);
     }
 
-    // Readers at the materialization frame: Rule 2 drops deletes; Passive keeps
-    // currents unless drop_current_if_in_btree (Truncate).
+    // Readers at the materialization frame: Rule 2 drops deletes; Rule 3 drops
+    // currents only once no snapshot is open.
     let mut deleted = stamped_delete();
     let dropped =
-        MvStore::<MvccClock>::gc_version_chain(&mut deleted, 10, 10, true, frame(100), false, 0);
+        MvStore::<MvccClock>::gc_version_chain(&mut deleted, 10, 10, true, frame(100), 0);
     assert_eq!(
         dropped, 1,
         "materialized + reader-reachable superseded delete must be reclaimed"
@@ -606,16 +715,7 @@ fn mvcc_passive_gc_retains_until_reader_mark_reaches_materialization() {
 
     let mut current = stamped_insert();
     let dropped =
-        MvStore::<MvccClock>::gc_version_chain(&mut current, 10, 10, true, frame(100), false, 0);
-    assert_eq!(
-        dropped, 0,
-        "Passive keeps the current SkipMap version when drop_current_if_in_btree is false"
-    );
-    assert_eq!(current.len(), 1);
-
-    let mut current = stamped_insert();
-    let dropped =
-        MvStore::<MvccClock>::gc_version_chain(&mut current, 10, 10, true, frame(100), true, 0);
+        MvStore::<MvccClock>::gc_version_chain(&mut current, 10, 10, true, frame(100), 0);
     assert_eq!(
         dropped, 0,
         "Passive keeps a live copy while a snapshot is open, even when materialized"
@@ -623,15 +723,8 @@ fn mvcc_passive_gc_retains_until_reader_mark_reaches_materialization() {
     assert_eq!(current.len(), 1);
 
     let mut current = stamped_insert();
-    let dropped = MvStore::<MvccClock>::gc_version_chain(
-        &mut current,
-        u64::MAX,
-        10,
-        true,
-        frame(100),
-        true,
-        0,
-    );
+    let dropped =
+        MvStore::<MvccClock>::gc_version_chain(&mut current, u64::MAX, 10, true, frame(100), 0);
     assert_eq!(
         dropped, 1,
         "Passive Rule 3 drops a materialized current once no snapshot is open"
@@ -639,23 +732,13 @@ fn mvcc_passive_gc_retains_until_reader_mark_reaches_materialization() {
     assert!(current.is_empty());
 
     // Unmaterialized versions are never reclaimed on the Passive path.
-    for drop_current_if_in_btree in [false, true] {
-        let mut v: RowVersionChain = crate::alloc::vec![make_rv(ts(5), None)].into();
-        let dropped = MvStore::<MvccClock>::gc_version_chain(
-            &mut v,
-            10,
-            10,
-            true,
-            WalPos::STAGED,
-            drop_current_if_in_btree,
-            0,
-        );
-        assert_eq!(
-            dropped, 0,
-            "passive GC must not reclaim a version not yet in the B-tree"
-        );
-        assert_eq!(v.len(), 1);
-    }
+    let mut v: RowVersionChain = crate::alloc::vec![make_rv(ts(5), None)].into();
+    let dropped = MvStore::<MvccClock>::gc_version_chain(&mut v, 10, 10, true, WalPos::STAGED, 0);
+    assert_eq!(
+        dropped, 0,
+        "passive GC must not reclaim a version not yet in the B-tree"
+    );
+    assert_eq!(v.len(), 1);
 }
 
 #[test]
@@ -685,13 +768,7 @@ fn gc_keeps_sole_current_version_for_reader_that_began_after_lwm_sample() {
         );
     chain.push(current);
 
-    let dropped = store.gc_chain_now(
-        &mut chain,
-        lwm_sampled_while_idle,
-        10,
-        materialized_at,
-        true,
-    );
+    let dropped = store.gc_chain_now(&mut chain, lwm_sampled_while_idle, 10, materialized_at);
     assert_eq!(
         dropped, 0,
         "GC dropped the only current version while a reader that began after the LWM sample was open"
@@ -1062,6 +1139,50 @@ fn test_cursor_basic() {
     assert!(cursor.is_empty());
 }
 
+/// What this test checks: prev() after an exists() that did not find the key moves the cursor
+/// to the last visible row and then backwards through the table, as after last().
+/// Why this matters: exists() leaves the cursor at End with no peek values, and prev() from that
+/// position used to call last() while its own state was set, which failed an assertion.
+#[test]
+fn test_prev_after_failed_exists_does_not_panic() {
+    let (db, tx_id, table_id, btree_root_page) = setup_lazy_db(&[1, 2, 3, 4]);
+    // The last row is not visible to this transaction, so prev() must skip it.
+    assert!(db
+        .mvcc_store
+        .delete(tx_id, RowID::new(table_id, RowKey::Int(4)))
+        .unwrap());
+    let mut cursor = MvccLazyCursor::new(
+        db.mvcc_store.clone(),
+        &db.conn,
+        tx_id,
+        i64::from(table_id),
+        MvccCursorType::Table,
+        Box::new(BTreeCursor::new(
+            db.conn.pager.load().clone(),
+            btree_root_page,
+            1,
+        )),
+    )
+    .unwrap();
+
+    let found = cursor.exists(&Value::from_i64(99)).unwrap();
+    assert!(matches!(found, IOResult::Done(false)));
+
+    let mut rowids = Vec::new();
+    loop {
+        let res = cursor.prev().unwrap();
+        assert!(matches!(res, IOResult::Done(())));
+        if !cursor.has_record() {
+            break;
+        }
+        let IOResult::Done(Some(rowid)) = cursor.rowid().unwrap() else {
+            panic!("cursor has a record but no rowid");
+        };
+        rowids.push(rowid);
+    }
+    assert_eq!(rowids, vec![3, 2, 1]);
+}
+
 /// What this test checks: Cursor traversal and seek operations honor MVCC visibility and key ordering under updates/deletes.
 /// Why this matters: Read-path correctness is critical: wrong cursor semantics directly surface as wrong query answers.
 #[test]
@@ -1225,10 +1346,9 @@ fn new_tx_in<A: super::RowVersionAllocator>(
         pager_commit_lock_held: AtomicBool::new(false),
         log_appended: AtomicBool::new(false),
         commit_dep_counter: AtomicU64::new(0),
-        abort_now: AtomicBool::new(false),
         commit_dep_set: Mutex::new(HashSet::default()),
         holds_blocking_checkpoint_read: AtomicBool::new(false),
-        schema_generation_at_begin: 0,
+        shared: Arc::new(super::TxSharedState::new()),
         durable_at_begin: 0,
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
@@ -1478,7 +1598,7 @@ fn test_commit_dependency_cascade_abort() {
     // Speculative read registers dependency
     assert!(rv.is_visible_to(&reader, &txs, &finalized_tx_states));
     assert_eq!(reader.commit_dep_counter.load(Ordering::Acquire), 1);
-    assert!(!reader.abort_now.load(Ordering::Acquire));
+    assert!(!reader.shared.abort_now.load(Ordering::Acquire));
 
     // Simulate tx 1 aborting and cascading to dependents
     let tx1 = txs.get(&1).unwrap();
@@ -1491,14 +1611,14 @@ fn test_commit_dependency_cascade_abort() {
     for dep_tx_id in tx1.commit_dep_set.lock().drain() {
         if let Some(dep_tx_entry) = txs.get(&dep_tx_id) {
             let dep_tx = dep_tx_entry.value();
-            dep_tx.abort_now.store(true, Ordering::Release);
+            dep_tx.shared.abort_now.store(true, Ordering::Release);
             dep_tx.commit_dep_counter.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
     let reader = txs.get(&2).unwrap();
     let reader = reader.value();
-    assert!(reader.abort_now.load(Ordering::Acquire));
+    assert!(reader.shared.abort_now.load(Ordering::Acquire));
     assert_eq!(reader.commit_dep_counter.load(Ordering::Acquire), 0);
 }
 
@@ -1513,7 +1633,7 @@ fn test_commit_dependency_already_committed() {
     register_commit_dependency(&txs, &reader, 1);
 
     assert_eq!(reader.commit_dep_counter.load(Ordering::Acquire), 0);
-    assert!(!reader.abort_now.load(Ordering::Acquire));
+    assert!(!reader.shared.abort_now.load(Ordering::Acquire));
 }
 
 /// Test that registering a dependency on an already-aborted tx sets AbortNow.
@@ -1527,7 +1647,7 @@ fn test_commit_dependency_already_aborted() {
     register_commit_dependency(&txs, &reader, 1);
 
     assert_eq!(reader.commit_dep_counter.load(Ordering::Acquire), 0);
-    assert!(reader.abort_now.load(Ordering::Acquire));
+    assert!(reader.shared.abort_now.load(Ordering::Acquire));
 }
 
 /// Test speculative ignore in is_end_visible registers dependency.
@@ -2051,7 +2171,7 @@ fn test_commit_dependency_terminated_tx_sets_abort() {
 
     // Terminated means the tx aborted — must set abort_now
     assert!(
-        reader.abort_now.load(Ordering::Acquire),
+        reader.shared.abort_now.load(Ordering::Acquire),
         "dependency on Terminated tx should set abort_now"
     );
     assert_eq!(
@@ -2073,7 +2193,7 @@ fn test_commit_dependency_missing_tx_assumes_committed() {
     register_commit_dependency(&txs, &reader, 99);
 
     assert!(
-        !reader.abort_now.load(Ordering::Acquire),
+        !reader.shared.abort_now.load(Ordering::Acquire),
         "missing tx (committed+removed) should not set abort_now"
     );
     assert_eq!(reader.commit_dep_counter.load(Ordering::Acquire), 0);
@@ -2392,10 +2512,9 @@ fn transaction_display() {
         pager_commit_lock_held: AtomicBool::new(false),
         log_appended: AtomicBool::new(false),
         commit_dep_counter: AtomicU64::new(0),
-        abort_now: AtomicBool::new(false),
         commit_dep_set: Mutex::new(HashSet::default()),
         holds_blocking_checkpoint_read: AtomicBool::new(false),
-        schema_generation_at_begin: 0,
+        shared: Arc::new(super::TxSharedState::new()),
         durable_at_begin: 0,
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
@@ -2439,7 +2558,7 @@ fn test_checkpoint_index_writer_overwrites_existing_interior_key() {
     let db = MvccTestDb::new();
     let pager = db.conn.pager.load().clone();
     let index = crate::schema::Index {
-        name: "testindex".to_string(),
+        name: Ident::new("testindex".to_string()),
         table_name: "test".to_string(),
         root_page: 0,
         columns: IndexColumn::new_many(vec!["id"]),
@@ -2447,9 +2566,11 @@ fn test_checkpoint_index_writer_overwrites_existing_interior_key() {
         ephemeral: false,
         has_rowid: true,
         where_clause: None,
+        prefilter: None,
         index_method: None,
         on_conflict: None,
         constraint_name: None,
+        bound: None,
     };
 
     pager.begin_read_tx().unwrap();
@@ -2611,7 +2732,6 @@ fn test_gc_rule1_aborted_garbage_removed() {
         0,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 1);
@@ -2634,7 +2754,6 @@ fn test_gc_rule1_aborted_among_live_versions() {
         0,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     // Only aborted removed; superseded has e=5 > lwm=2 so retained
@@ -2663,7 +2782,6 @@ fn test_gc_rule2_superseded_below_lwm_with_current() {
         0,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 1);
@@ -2685,7 +2803,6 @@ fn test_gc_rule2_superseded_above_lwm_retained() {
         0,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 0);
@@ -2710,7 +2827,6 @@ fn test_gc_rule2_tombstone_guard_uncheckpointed() {
         2,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     // e=5 > ckpt_max=2, no current → tombstone guard retains it
@@ -2731,7 +2847,6 @@ fn test_gc_rule2_tombstone_guard_checkpointed() {
         5,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     // e=5 <= ckpt_max=5, e=5 <= lwm=10 → removable
@@ -2755,7 +2870,6 @@ fn test_gc_rule3_drop_current_when_in_btree() {
         5,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 1);
@@ -2773,7 +2887,6 @@ fn test_gc_rule3_truncate_idle_only() {
         5,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 0, "open snapshot must block Truncate Rule 3 clear");
@@ -2785,7 +2898,6 @@ fn test_gc_rule3_truncate_idle_only() {
         5,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 1);
@@ -2808,7 +2920,6 @@ fn test_gc_rule3_not_checkpointed_retained() {
         3,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 0);
@@ -2830,7 +2941,6 @@ fn test_gc_rule3_visible_to_active_tx_retained() {
         10,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     // lwm=5 != u64::MAX, so a transaction is open and Rule 3 must not fire.
@@ -2850,7 +2960,6 @@ fn test_gc_rule3_current_retained_before_first_checkpoint() {
         0,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 0);
@@ -2869,7 +2978,6 @@ fn test_gc_rule3_current_collected_after_checkpoint() {
         5,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 1);
@@ -2893,7 +3001,6 @@ fn test_gc_rule3_after_history_reclaimed() {
         5,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 2);
@@ -2911,7 +3018,6 @@ fn test_gc_rule3_keeps_unstamped_current_and_drops_stamped_one() {
         10,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 0);
@@ -2927,7 +3033,6 @@ fn test_gc_rule3_keeps_unstamped_current_and_drops_stamped_one() {
         10,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 1);
@@ -2947,7 +3052,6 @@ fn test_gc_txid_refs_retained() {
         u64::MAX,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 0);
@@ -2967,7 +3071,6 @@ fn test_gc_txid_end_retained() {
         u64::MAX,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 0);
@@ -2994,7 +3097,6 @@ fn test_gc_rule2_pending_insert_does_not_disable_tombstone_guard() {
         2,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     // Tombstone must be retained: e=5 > ckpt_max=2, and pending insert doesn't count.
@@ -3022,7 +3124,6 @@ fn test_gc_rule2_committed_current_disables_non_btree_tombstone_guard() {
         2,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     // Superseded removed (has_current=true for committed version), current remains.
@@ -3048,7 +3149,6 @@ fn test_gc_rule2_btree_resident_marker_with_current_retained_until_checkpoint() 
         2,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 0);
@@ -3061,7 +3161,6 @@ fn test_gc_rule2_btree_resident_marker_with_current_retained_until_checkpoint() 
         5,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 2);
@@ -3077,7 +3176,6 @@ fn test_gc_rule2_btree_resident_marker_with_current_retained_until_checkpoint() 
         2,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 0);
@@ -3090,7 +3188,6 @@ fn test_gc_rule2_btree_resident_marker_with_current_retained_until_checkpoint() 
         5,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 2);
@@ -3118,7 +3215,6 @@ fn test_gc_rule2_checkpointed_insert_with_current_retained_until_checkpoint() {
         2,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 0);
@@ -3132,7 +3228,6 @@ fn test_gc_rule2_checkpointed_insert_with_current_retained_until_checkpoint() {
         5,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 2);
@@ -3156,7 +3251,6 @@ fn test_gc_rule2_btree_tombstone_lifecycle() {
         3,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 0, "tombstone retained: e=5 > ckpt_max=3");
@@ -3169,7 +3263,6 @@ fn test_gc_rule2_btree_tombstone_lifecycle() {
         5,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 1, "tombstone collected: e=5 <= ckpt_max=5");
@@ -3196,7 +3289,6 @@ fn test_gc_rule3_not_firing_with_unremovable_superseded() {
         20,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 0);
@@ -3214,7 +3306,6 @@ fn test_gc_noop_on_empty() {
         5,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 0);
@@ -3240,7 +3331,6 @@ fn test_gc_combined_rules() {
         5,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 4);
@@ -3278,7 +3368,6 @@ fn test_gc_shrinks_version_chain_capacity() {
         0,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 1023);
@@ -3301,7 +3390,6 @@ fn test_gc_shrinks_version_chain_capacity() {
         0,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert_eq!(dropped, 1024);
@@ -3325,7 +3413,6 @@ fn test_gc_shrinks_version_chain_capacity() {
         0,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     assert!(small.is_empty());
@@ -3646,7 +3733,6 @@ fn prop_gc_never_increases_version_count(chain: ArbitraryVersionChain) -> bool {
         chain.ckpt_max,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     versions.len() <= before
@@ -3665,7 +3751,6 @@ fn prop_gc_is_idempotent(chain: ArbitraryVersionChain) -> bool {
         chain.ckpt_max,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     let snapshot = v1.clone();
@@ -3675,7 +3760,6 @@ fn prop_gc_is_idempotent(chain: ArbitraryVersionChain) -> bool {
         chain.ckpt_max,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     // Compare content, not just length — a swap bug would pass a length-only check.
@@ -3698,7 +3782,6 @@ fn prop_gc_removes_all_aborted_garbage(chain: ArbitraryVersionChain) -> bool {
         chain.ckpt_max,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     versions
@@ -3723,7 +3806,6 @@ fn prop_gc_retains_txid_begins(chain: ArbitraryVersionChain) -> bool {
         chain.ckpt_max,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     let txid_begins_after: usize = versions
@@ -3753,7 +3835,6 @@ fn prop_gc_retains_txid_ends(chain: ArbitraryVersionChain) -> bool {
         chain.ckpt_max,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     let txid_ends_after: usize = versions.iter().filter(filter).count();
@@ -3782,7 +3863,6 @@ fn prop_gc_current_versions_protected_before_checkpoint(chain: ArbitraryVersionC
         0,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
     let current_after: usize = versions
@@ -3814,7 +3894,6 @@ fn prop_gc_tombstone_guard_preserves_btree_safety(chain: ArbitraryVersionChain) 
         chain.ckpt_max,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
 
@@ -3859,7 +3938,6 @@ fn prop_gc_no_orphaned_superseded_versions(chain: ArbitraryVersionChain) -> bool
         chain.ckpt_max,
         false,
         crate::mvcc::database::WalPos::STAGED,
-        true,
         0,
     );
 
@@ -4270,12 +4348,12 @@ fn blob_keys_compare_without_the_general_path() {
                 [
                     crate::types::KeyInfo {
                         sort_order: order,
-                        collation,
+                        collation: collation.clone(),
                         nulls_order: None,
                     },
                     crate::types::KeyInfo {
                         sort_order: order,
-                        collation,
+                        collation: collation.clone(),
                         nulls_order: None,
                     },
                 ],
@@ -4333,4 +4411,41 @@ fn blob_keys_compare_without_the_general_path() {
     );
     assert_eq!(blob.cmp(&text), std::cmp::Ordering::Greater);
     assert_eq!(text.cmp(&blob), std::cmp::Ordering::Less);
+}
+
+#[cfg(shuttle)]
+mod shuttle_tests {
+    use super::*;
+    use crate::thread;
+
+    /// A passive checkpoint publish calls `record_rootpage_alloc` while a CREATE TABLE in
+    /// another thread calls `get_next_table_id`. The bump must not move `next_table_id`
+    /// up again, else one table id goes to two tables.
+    #[test]
+    fn shuttle_record_rootpage_alloc_races_get_next_table_id() {
+        shuttle::check_random(
+            || {
+                let store = Arc::new(empty_mv_store());
+                assert_eq!(store.next_table_id.load(Ordering::SeqCst), -2);
+                let checkpoint = {
+                    let store = store.clone();
+                    thread::spawn(move || {
+                        store.record_rootpage_alloc(MVTableId::from(-4), 4, 1, WalPos::ORIGIN);
+                    })
+                };
+                let create_table = {
+                    let store = store.clone();
+                    thread::spawn(move || (0..4).map(|_| store.get_next_table_id()).collect())
+                };
+                checkpoint.join().unwrap();
+                let mut ids: Vec<i64> = create_table.join().unwrap();
+                ids.extend((0..3).map(|_| store.get_next_table_id()));
+                let mut sorted = ids.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                assert_eq!(sorted.len(), ids.len(), "duplicate table ids: {ids:?}");
+            },
+            1000,
+        );
+    }
 }

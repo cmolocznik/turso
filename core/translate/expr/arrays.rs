@@ -20,6 +20,8 @@ pub(super) fn emit_array_element_loop(
     });
 
     let reg_len = program.alloc_register();
+    let reg_lower_bound = program.alloc_register();
+    let reg_last = program.alloc_register();
     let reg_idx = program.alloc_register();
     let reg_elem = program.alloc_register();
     let reg_acc = program.alloc_register();
@@ -47,10 +49,23 @@ pub(super) fn emit_array_element_loop(
         target_pc: done_label,
         jump_if_null: false,
     });
-    // reg_idx is the 1-based array index for ArrayElement (PG convention)
-    program.emit_insn(Insn::Integer {
-        value: 1,
-        dest: reg_idx,
+    program.emit_insn(Insn::ArrayLowerBound {
+        reg,
+        dest: reg_lower_bound,
+    });
+    program.emit_insn(Insn::Copy {
+        src_reg: reg_lower_bound,
+        dst_reg: reg_idx,
+        extra_amount: 0,
+    });
+    program.emit_insn(Insn::Add {
+        lhs: reg_lower_bound,
+        rhs: reg_len,
+        dest: reg_last,
+    });
+    program.emit_insn(Insn::AddImm {
+        register: reg_last,
+        value: -1,
     });
     // A NULL accumulator starts a new array_agg.
     program.emit_insn(Insn::Null {
@@ -64,7 +79,7 @@ pub(super) fn emit_array_element_loop(
 
     program.emit_insn(Insn::Gt {
         lhs: reg_idx,
-        rhs: reg_len,
+        rhs: reg_last,
         target_pc: loop_end_label,
         flags: CmpInsFlags::default(),
         collation: CollationSeq::for_internal_values(),
@@ -75,6 +90,7 @@ pub(super) fn emit_array_element_loop(
         array_reg: reg,
         index_reg: reg_idx,
         dest: reg_elem,
+        subscript: None,
     });
 
     transform_element(program, reg_elem)?;
@@ -103,11 +119,16 @@ pub(super) fn emit_array_element_loop(
     program.emit_insn(Insn::AggFinal {
         register: reg_acc,
         func: array_agg,
+        collation: None,
     });
     program.emit_insn(Insn::Copy {
         src_reg: reg_acc,
         dst_reg: reg,
         extra_amount: 0,
+    });
+    program.emit_insn(Insn::ArraySetLowerBound {
+        reg,
+        bound_reg: reg_lower_bound,
     });
 
     program.preassign_label_to_next_insn(done_label);
@@ -217,13 +238,36 @@ pub(super) fn emit_array_encode_as(
     target: ArrayEncodeTarget,
 ) -> Result<()> {
     if let Some(resolved) = resolved {
-        if resolved.has_encode_or_coerce() || resolved.is_domain() {
+        let dialect_converts_elements =
+            crate::translate::emitter::new_values::element_assignment_cast(
+                &ast::Expr::register(reg),
+                col,
+                resolver,
+            )?
+            .is_some();
+        if resolved.has_encode_or_coerce() || resolved.is_domain() || dialect_converts_elements {
             emit_array_leaf_loop(
                 program,
                 reg,
                 col.array_dimensions(),
                 ArrayInput::Text(&target),
                 |program, leaf_reg| {
+                    if let Some(converted) =
+                        crate::translate::emitter::new_values::element_assignment_cast(
+                            &ast::Expr::register(leaf_reg),
+                            col,
+                            resolver,
+                        )?
+                    {
+                        translate_expr_no_constant_opt(
+                            program,
+                            None,
+                            &converted,
+                            leaf_reg,
+                            resolver,
+                            NoConstantOptReason::RegisterReuse,
+                        )?;
+                    }
                     emit_store_value(
                         program,
                         resolved,
@@ -289,7 +333,7 @@ fn emit_element_domain_constraints(
         dst_reg: decoded_reg,
         extra_amount: 0,
     });
-    emit_decode(program, resolved, decoded_reg, resolver)?;
+    emit_expression_form(program, resolved, decoded_reg, resolver)?;
     emit_domain_cast_constraints(program, resolved, &element_type, decoded_reg, resolver)
 }
 
@@ -313,7 +357,7 @@ pub(crate) fn emit_array_decode(
         reg,
         col.array_dimensions(),
         ArrayInput::Blob,
-        |program, leaf_reg| emit_decode(program, &resolved, leaf_reg, resolver),
+        |program, leaf_reg| emit_expression_form(program, &resolved, leaf_reg, resolver),
     )
 }
 
@@ -418,7 +462,7 @@ pub(crate) fn emit_custom_type_decode_columns(
             continue;
         }
         if let Ok(Some(resolved)) = resolver.schema().resolve_type_unchecked(type_name) {
-            emit_decode(program, &resolved, reg, resolver)?;
+            emit_expression_form(program, &resolved, reg, resolver)?;
         }
     }
     Ok(())

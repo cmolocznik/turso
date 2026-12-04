@@ -87,7 +87,7 @@ impl MemberTable {
             table_name: table_name.to_string(),
             table_cursor_id,
             index_cursor_id,
-            index_name: index.name.clone(),
+            index_name: index.name.as_str().to_string(),
             key_width,
         })
     }
@@ -140,13 +140,9 @@ pub(super) fn emit_member_columns(
     for column in 0..width {
         program.emit_insn(Insn::Function {
             constant_mask: 0,
-            start_reg: values_start + column,
-            dest: dest + width + column,
-            func: FuncCtx {
-                func: Func::Scalar(ScalarFunc::Typeof),
-                arg_count: 1,
-                collation: CollationSeq::BINARY,
-            },
+            start_reg: crate::vdbe::insn::to_u32(values_start + column),
+            dest: crate::vdbe::insn::to_u32(dest + width + column),
+            func: FuncCtx::new(Func::Scalar(ScalarFunc::Typeof), 1),
         });
     }
     emit_exact_value_record(program, values_start, width, dest + 2 * width);
@@ -297,11 +293,7 @@ pub(super) fn emit_add_to_member(
         cursor: table.table_cursor_id,
         key_reg: rowid_reg,
         record_reg,
-        flag: InsertFlags(
-            InsertFlags::REQUIRE_SEEK
-                | InsertFlags::SKIP_LAST_ROWID
-                | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT,
-        ),
+        flag: InsertFlags(InsertFlags::REQUIRE_SEEK | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT),
         table_name: table.table_name.clone(),
     });
     // An existing row keeps its index entry.

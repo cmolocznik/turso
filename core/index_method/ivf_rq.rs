@@ -4793,7 +4793,7 @@ impl IvfRqCursor {
                     return Ok(Search::Probe { probes, partition, walk: Walk::Seek, end, blocks: Blocks::Unread, rows: None });
                 }
             };
-            if let Some((_, Held::Rows(_, ahead))) = first.front().or(reserved.front()) {
+            if let Some((_, Held::Rows(_, ahead))) = first.front().or_else(|| reserved.front()) {
                 ahead.prefetch(dims);
             }
             self.score_held(partition, &rows, &blocks)?;

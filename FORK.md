@@ -8,8 +8,8 @@ upstream: the fork keeps up with upstream and keeps its own changes.
   (`git log --no-merges main..workreef`). The forge and WorkReef cognition both build from it;
   the forge's former branch, `commit-replicator`, is folded into it.
 - Upstream is merged into `workreef` by hand, by the fork's agent sessions, not by a job: nothing
-  merges automatically. `workreef` holds upstream through `d4bbe58ea` (2026-11-27), merged
-  2026-11-28; `main` was moved to the same commit that day. A merge is committed and pushed only
+  merges automatically. `workreef` holds upstream through `ae5a785a0` (2026-12-04), merged
+  that day; `main` was moved to the same commit. A merge is committed and pushed only
   once the merged tree compiles with its tests, passes the core and FTS suites, the integration
   suite, the bindings' (with the features `fts`, `conn_raw_api` and `statement_metrics` too), the
   sync engine's and the sdk-kit's, clippy with every feature, `ivf_crash`'s kill rounds under WAL,
@@ -460,6 +460,55 @@ transaction left to end, so the mark is cleared and nothing runs, as rusqlite's
 Test: `a_transaction_the_engine_rolled_back_and_was_dropped_leaves_its_connection_working`
 (`bindings/rust/tests/integration_tests.rs`), through a statement and through a batch: each
 failed so without the fix.
+
+### A reader carried past an explicit COMMIT left a transaction that took the next write
+2026-12-04, in the merge of upstream `ae5a785a0`.
+`core/vdbe/mod.rs`, `ProgramState::can_autocommit_now`. Under MVCC a statement that read inside an
+explicit transaction began none, so it owned no cleanup. A COMMIT beside it handed it a successor
+(see "Under MVCC a writer beside a reader deferred its commit"), and when it finished or was
+dropped nobody ended that successor: the connection was in autocommit mode with a transaction
+still open. The connection's next INSERT joined it, returned Ok and was never committed. Another
+connection did not see the row, and it was gone after a restart. Measured on `221739773`:
+`SAVEPOINT s`, five inserts, a SELECT stepped to its first row, COMMIT, the SELECT dropped,
+`INSERT INTO t VALUES (5)`: the same connection counted 6, another counted 5, and the reopened
+database held 5. In autocommit mode the last statement holding a part in the transaction now ends
+it whether or not it began it. Found by upstream's
+`statements_of_a_connection_wait_for_its_yielded_commit`, which leaves such a reader open and
+counts the rows after a restart. Test: `a_write_after_a_reader_carried_past_a_commit_is_committed`.
+
+### Upstream refuses a statement beside a commit; the fork has it wait, through the checkpoint too
+2026-12-04, in the merge of upstream `ae5a785a0`.
+`core/statement.rs`, `Statement::_step`. Upstream now fails a statement stepped while a commit of
+its connection is in progress with `StatementsInProgress`, from the commit's first yield until its
+state machine is gone (`Connection::n_active_mvcc_commits`), which covers the auto-checkpoint a
+commit runs after it lands and the attached databases it still has to commit. The fork's rule for
+the same moment is that the statement yields and goes on once the commit has landed
+(`Statement::wait_for_sibling_commit`), and it ended at the landing. Both counters are kept and the
+statement yields while either is up, so the window upstream closed is closed here as well: an
+INSERT run during the auto-checkpoint was lost, and a ROLLBACK then removed an attached
+transaction the COMMIT went on to report committed. `Connection::close` is refused as upstream
+refuses it. Upstream's three tests of the rule
+(`statements_of_a_connection_wait_for_its_yielded_commit`, `..._a_yielded_nextval_commit`,
+`..._the_auto_checkpoint_of_its_commit`) expect a step that yields where they expected the error.
+
+### Kept cached pages beside a sync pull: a log rollback that takes frames, and a page past the end
+2026-12-04, in the merge of upstream `ae5a785a0`.
+`core/storage/wal.rs` (`FramePages::rollback`), `core/storage/pager.rs`
+(`Pager::forget_page_past_the_end`). Upstream now lets other connections run while a sync pull
+reverts the database beside them (`de6e68e9c`). "A read keeps the cached pages no other connection
+wrote" held two assumptions the pull broke. A rollback of the log takes away only frames nobody
+committed: a pull rolls back to its revert watermark, taking committed frames another connection
+read, and writes other pages in their place, so a rollback that removes a recorded frame now
+advances the record's epoch and every connection's next read drops its whole cache. And every
+changed page has a frame: a commit that shrinks the database writes none for the pages it cuts
+off, so a connection kept one cached past the end, and when the database grew into that page
+number again `allocate_page_with` panicked in the page cache ("Attempted to insert different page
+with same key"). The three places that allocate a page at the end now drop a cached copy first;
+no page past the end is part of the database. Measured on upstream's
+`concurrent_readers::readers_during_wal_page_pull` and `..._and_checkpoint`
+(`sync/engine/tests/mvcc_logical_pull`): a stale page past the end in 29 of 30 runs before, none
+in 40 after. Those two tests still fail now and then with `pull in round N: TursoError(Busy)`,
+the pull's 5 s busy timeout: 5 of 40 runs here, 9 of 40 on upstream `ae5a785a0` itself.
 
 ### Upstream's version 3 log headers switched off the rolling log
 2026-11-28. `core/mvcc/persistent_storage/logical_log.rs` (`LogicalLog::new_header`),

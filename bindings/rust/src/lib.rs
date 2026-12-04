@@ -119,6 +119,10 @@ pub enum Error {
     TooBig(String),
     #[error("I/O error ({1}): {0}")]
     IoError(std::io::ErrorKind, &'static str),
+    /// A value has the wrong type for the operation (SQLITE_MISMATCH), for
+    /// example a non-integer value written to an INTEGER PRIMARY KEY column.
+    #[error("{0}")]
+    Mismatch(String),
     /// A statement of a [`batch`](crate::Connection::batch) failed.
     /// Carries the zero-based index of the failing statement within the
     /// batch, the underlying error, and the per-statement results.
@@ -160,6 +164,7 @@ impl From<turso_sdk_kit::rsapi::TursoError> for Error {
             turso_sdk_kit::rsapi::TursoError::Corrupt(err) => Error::Corrupt(err),
             turso_sdk_kit::rsapi::TursoError::TooBig(err) => Error::TooBig(err),
             turso_sdk_kit::rsapi::TursoError::IoError(kind, op) => Error::IoError(kind, op),
+            turso_sdk_kit::rsapi::TursoError::Mismatch(err) => Error::Mismatch(err),
         }
     }
 }

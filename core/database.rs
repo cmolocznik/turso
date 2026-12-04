@@ -3452,10 +3452,10 @@ impl Database {
             n_active_blob_statements: AtomicI32::new(0),
             n_active_txn_statements: Arc::new(AtomicI32::new(0)),
             mv_lineages: RwLock::new(HashMap::default()),
-            mv_commits_in_flight: AtomicUsize::new(0),
             n_active_read_statements: AtomicI32::new(0),
             n_active_destroy_statements: AtomicI32::new(0),
             n_active_mvcc_commits: AtomicI32::new(0),
+            mvcc_commit_thread: Mutex::new(None),
             statement_activity: Arc::new(Mutex::new(
                 crate::connection::StatementActivity::default(),
             )),

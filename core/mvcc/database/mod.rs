@@ -2089,9 +2089,6 @@ pub struct CommitStateMachine<Clock: LogicalClock, A: ConcurrentAllocator = Turs
     /// The successor drawn for the statements still reading, once drawn: a step that yields
     /// re-runs from its start, and draws none again.
     successor: Option<TxID>,
-    /// Counted in `Connection::mv_commits_in_flight` until the commit has ended its transaction
-    /// (`CommitStateMachine::land`).
-    in_flight: AtomicBool,
     _phantom: PhantomData<Clock>,
 }
 
@@ -2107,7 +2104,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> Debug for CommitStateMachine<C
 impl<Clock: LogicalClock, A: ConcurrentAllocator> Drop for CommitStateMachine<Clock, A> {
     fn drop(&mut self) {
         self.cleanup_unfinished_commit();
-        self.land();
         // `new` counted this commit in `n_active_mvcc_commits`. The count
         // stays up while the auto-checkpoint runs: the checkpoint runs on
         // this connection and its pager, which a statement run then would use
@@ -2157,16 +2153,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                     "mvcc: cleanup_unfinished_commit".to_string(),
                 ))
                 .inspect_err(|e| tracing::error!("cleanup_after_external_io_error failed: {e}"));
-        }
-    }
-
-    /// The commit has ended its transaction, or handed it on to a successor: the connection's
-    /// other statements may read again.
-    fn land(&self) {
-        if self.in_flight.swap(false, Ordering::AcqRel) {
-            self.connection
-                .mv_commits_in_flight
-                .fetch_sub(1, Ordering::SeqCst);
         }
     }
 
@@ -2221,11 +2207,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
             std::mem::transmute::<TxEntry<'_, A>, TxEntry<'static, A>>(entry)
         });
         connection
-            .mv_commits_in_flight
-            .fetch_add(1, Ordering::SeqCst);
-        connection
             .n_active_mvcc_commits
             .fetch_add(1, Ordering::SeqCst);
+        *connection.mvcc_commit_thread.lock() = Some(crate::thread::current().id());
         Ok(Self {
             state,
             is_finalized: false,
@@ -2247,7 +2231,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
             sync_mode,
             continue_beside: None,
             successor: None,
-            in_flight: AtomicBool::new(true),
             _phantom: PhantomData,
         })
     }
@@ -3902,7 +3885,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     }
                     mvcc_store.unlock_commit_lock_if_held(tx);
                     mvcc_store.finish_committed_tx(self.tx_id, &self.connection, self.db_id);
-                    self.land();
                     inject_transition_failure!(self, CommitYieldPoint::AfterRemoveTx);
                     self.finalize(mvcc_store)?;
                     return Ok(TransitionResult::Done(()));
@@ -3981,7 +3963,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                         self.commit_coordinator.unlock_pager_commit_lock();
                     }
                     mvcc_store.finish_committed_tx(self.tx_id, &self.connection, self.db_id);
-                    self.land();
                     inject_transition_failure!(self, CommitYieldPoint::AfterRemoveTx);
                     self.finalize(mvcc_store)?;
                     return Ok(TransitionResult::Done(()));
@@ -4349,7 +4330,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     let snapshot = mvcc_store.read_snapshot(successor)?;
                     self.connection.continue_mv_tx_for_db(self.db_id, snapshot);
                 }
-                self.land();
                 inject_transition_failure!(self, CommitYieldPoint::AfterRemoveTx);
                 let end_ts = *end_ts;
                 self.checkpoint_after_commit(mvcc_store, end_ts)

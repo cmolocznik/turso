@@ -14143,6 +14143,12 @@ fn statements_of_a_connection_wait_for_its_yielded_commit() {
                 matches!(result, Ok(StepResult::Yield)),
                 "{sql} during a COMMIT paused at {point:?} returned {result:?}"
             );
+            // A blocking run on the thread that steps the commit could never see it land.
+            let result = conn.execute(sql);
+            assert!(
+                matches!(result, Err(LimboError::StatementsInProgress(_))),
+                "{sql} run to its end during a COMMIT paused at {point:?} returned {result:?}"
+            );
         }
         let result = started_select.step();
         assert!(
@@ -15530,7 +15536,7 @@ fn a_commit_lands_while_a_passive_checkpoint_is_parked_in_its_log_sync() {
 /// reopened database.
 #[test]
 fn a_write_after_a_reader_carried_past_a_commit_is_committed() {
-    for drop_reader in [true, false] {
+    for end in ["dropped", "run to its end", "interrupted"] {
         let mut db = MvccTestDbNoConn::new_with_random_db();
         let conn = db.connect();
         conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
@@ -15542,19 +15548,25 @@ fn a_write_after_a_reader_carried_past_a_commit_is_committed() {
         let mut reader = conn.prepare("SELECT x FROM t").unwrap();
         assert!(matches!(reader.step().unwrap(), StepResult::Row));
         conn.execute("COMMIT").unwrap();
-        if drop_reader {
-            drop(reader);
-        } else {
-            // Run to its end in the successor.
-            reader.run_collect_rows().unwrap();
-            drop(reader);
+        match end {
+            "dropped" => {}
+            // In the successor.
+            "run to its end" => {
+                reader.run_collect_rows().unwrap();
+            }
+            // An interrupt takes the statement out of the transaction before its reset.
+            _ => {
+                reader.interrupt();
+                assert!(matches!(reader.step().unwrap(), StepResult::Interrupt));
+            }
         }
+        drop(reader);
         conn.execute("INSERT INTO t VALUES (5)").unwrap();
         let other = db.connect();
         assert_eq!(
             get_rows(&other, "SELECT count(*) FROM t"),
             vec![vec![Value::from_i64(6)]],
-            "another connection, reader dropped: {drop_reader}"
+            "another connection, reader {end}"
         );
         drop(other);
         drop(conn);
@@ -15562,7 +15574,7 @@ fn a_write_after_a_reader_carried_past_a_commit_is_committed() {
         assert_eq!(
             get_rows(&db.connect(), "SELECT count(*) FROM t"),
             vec![vec![Value::from_i64(6)]],
-            "reopened database, reader dropped: {drop_reader}"
+            "reopened database, reader {end}"
         );
     }
 }

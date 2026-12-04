@@ -234,6 +234,9 @@ pub struct Statement {
     query_mode: QueryMode,
     /// Flag to show if the statement was busy
     busy: bool,
+    /// Whether the last step yielded to wait for a commit of the connection in progress
+    /// (`Statement::wait_for_sibling_commit`).
+    waits_for_sibling_commit: bool,
     /// Busy handler state for tracking invocations and timeouts
     busy_handler_state: Option<BusyHandlerState>,
     /// Per-execution timeout override for this statement.
@@ -353,6 +356,7 @@ impl Statement {
             pager,
             query_mode,
             busy: false,
+            waits_for_sibling_commit: false,
             busy_handler_state: None,
             query_timeout_override: None,
             has_returned_row: false,
@@ -612,9 +616,8 @@ impl Statement {
         // Until the commit has ended or handed on its transaction, and then until its state
         // machine is gone: the auto-checkpoint a commit runs after it lands uses this connection
         // and its pager, and the COMMIT may still have attached databases' transactions to commit.
-        if self.connection.mv_commits_in_flight.load(Ordering::Acquire) > 0
-            || self.connection.n_active_mvcc_commits.load(Ordering::SeqCst) > 0
-        {
+        self.waits_for_sibling_commit = false;
+        if self.connection.n_active_mvcc_commits.load(Ordering::SeqCst) > 0 {
             if let Some(result) = self.wait_for_sibling_commit(waker) {
                 return Ok(result);
             }
@@ -682,15 +685,17 @@ impl Statement {
     /// committing statement, and the helpers it runs, go on.
     #[inline(never)]
     fn wait_for_sibling_commit(&mut self, waker: Option<&Waker>) -> Option<StepResult> {
-        if self.state.is_committing()
-            || !matches!(self.origin, StatementOrigin::Root)
-            || self.connection.is_nested_stmt()
-        {
+        if self.state.is_committing() {
+            *self.connection.mvcc_commit_thread.lock() = Some(crate::thread::current().id());
+            return None;
+        }
+        if !matches!(self.origin, StatementOrigin::Root) || self.connection.is_nested_stmt() {
             return None;
         }
         if let Some(waker) = waker {
             waker.wake_by_ref();
         }
+        self.waits_for_sibling_commit = true;
         Some(StepResult::Yield)
     }
 
@@ -877,7 +882,11 @@ impl Statement {
         if self.counted_as_active_root
             && (matches!(res, Ok(StepResult::Done | StepResult::Interrupt)) || res.is_err())
         {
-            self.release_active_root_if_counted(!matches!(res, Ok(StepResult::Done)));
+            // A statement that ran to its end has ended its transaction, or left it to the
+            // statements still in it. One stopped short has not: its reset does.
+            let stopped_short = !matches!(res, Ok(StepResult::Done));
+            self.state.left_txn_part = stopped_short && self.state.txn_part.is_some();
+            self.release_active_root_if_counted(stopped_short);
         }
 
         if matches!(res, Ok(StepResult::Done)) || res.is_err() {
@@ -1055,7 +1064,19 @@ impl Statement {
     /// # Errors
     ///
     /// If stepping the IO fails.
+    ///
+    /// Also when the statement waits for a commit of its connection that this thread stepped
+    /// last: blocked here, the thread would never step that commit again.
     pub fn wait_io(&self) -> Result<()> {
+        if self.waits_for_sibling_commit {
+            if *self.connection.mvcc_commit_thread.lock() == Some(crate::thread::current().id()) {
+                return Err(LimboError::StatementsInProgress(
+                    "cannot wait for a commit in progress on this thread",
+                ));
+            }
+            // Another thread steps the commit: let it run.
+            crate::thread::yield_now();
+        }
         match &self.state.io_completions {
             Some(io) if io.0.is_remote_wait() => io.0.park_until_finished(self.pager.io.as_ref()),
             _ => self.pager.io.step(),
@@ -1971,6 +1992,7 @@ impl Statement {
             );
             self.state.is_active_write = false;
         }
+        self.state.left_txn_part = false;
         if self.counted_as_active_root && !preserve_active_root_count {
             self.release_active_root_if_counted(statement_failed);
         }

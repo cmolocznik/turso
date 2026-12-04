@@ -3863,15 +3863,6 @@ impl Pager {
         self.set_schema_cookie(None);
     }
 
-    /// Drop the cached copy of a page whose number the database is about to grow into. A read
-    /// drops only the pages other connections' frames wrote (`forget_changes`), and a commit that
-    /// shrinks the database writes no frame for the pages it cuts off, so a connection can still
-    /// hold one past the new end: a sync pull that reverts the database beside it leaves them.
-    /// No page past the end is part of the database, so the copy is of nothing.
-    fn forget_page_past_the_end(&self, key: PageCacheKey) {
-        let _ = self.page_cache.write().delete(key);
-    }
-
     /// Evict `pages` from the page cache, unless one of them is dirty, locked or pinned, or there
     /// are more of them than the cache holds; returns whether it did.
     fn evict_clean_pages(&self, pages: &[u32]) -> bool {
@@ -6921,9 +6912,8 @@ impl Pager {
         self.allocate_page_with(true)
     }
 
-    /// Allocates a page as [Pager::allocate_page] does. When `zero_page` is
-    /// false, the bytes of the page are not set to zero: they can be the bytes
-    /// of an earlier page, or of an earlier use of its buffer.
+    /// Allocates a page as [Pager::allocate_page] does. The page's bytes are zero whatever
+    /// `zero_page` says: a page taken off the freelist would otherwise keep what was erased.
     #[allow(clippy::readonly_write_lock)]
     #[instrument(skip_all, level = Level::DEBUG)]
     fn allocate_page_with(&self, zero_page: bool) -> IOResultOr<PageRef> {
@@ -7135,7 +7125,6 @@ impl Pager {
                         let page = allocate_new_page(ptrmap_page_id as i64, &self.buffer_pool);
                         self.add_dirty(&page)?;
                         let page_key = PageCacheKey::new(ptrmap_page_id as usize);
-                        self.forget_page_past_the_end(page_key);
                         self.page_cache.write().force_insert_page(page_key, page)?;
                     }
 
@@ -7145,7 +7134,6 @@ impl Pager {
                             allocate_new_page((new_db_size - 1) as i64, &self.buffer_pool);
                         self.add_dirty(&richard_hipp_special_page)?;
                         let page_key = PageCacheKey::new(richard_hipp_special_page.get().id());
-                        self.forget_page_past_the_end(page_key);
                         self.page_cache
                             .write()
                             .force_insert_page(page_key, richard_hipp_special_page)?;
@@ -7162,7 +7150,6 @@ impl Pager {
                         self.add_dirty(&page)?;
 
                         let page_key = PageCacheKey::new(page.get().id() as usize);
-                        self.forget_page_past_the_end(page_key);
                         self.page_cache
                             .write()
                             .force_insert_page(page_key, page.clone())?;

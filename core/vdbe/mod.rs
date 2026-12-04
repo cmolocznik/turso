@@ -1273,6 +1273,10 @@ pub struct ProgramState {
     /// instruction (or its COMMIT or ROLLBACK) until it finishes. A statement that restarts, to
     /// reprepare or after a busy wait, keeps it.
     pub(crate) txn_part: Option<crate::connection::TxnPart>,
+    /// Set when the statement gave up its part before its cleanup ran: an interrupt or an error
+    /// releases the part at once, and the reset that follows still has the transaction to end
+    /// (`ProgramState::can_autocommit_now`). Cleared by that reset.
+    pub(crate) left_txn_part: bool,
     /// Set when this statement's commit left its transaction to go on for statements still
     /// reading it (`ProgramState::txn_continues`): the statement's writes are committed though
     /// the connection still holds a transaction.
@@ -1458,6 +1462,7 @@ impl ProgramState {
             sleep_for: None,
             auto_txn_cleanup: TxnCleanup::None,
             txn_part: None,
+            left_txn_part: false,
             txn_continued: false,
             fk_deferred_violations_when_stmt_started: AtomicIsize::new(0),
             fk_immediate_violations_during_stmt: AtomicIsize::new(0),
@@ -1812,8 +1817,11 @@ impl ProgramState {
             // beside it hands it a successor in autocommit mode: as the last statement taking
             // part it ends that too. Left open, the successor would take the connection's next
             // write, which no statement would then commit.
+            // One that an interrupt or an error took out of the transaction before its cleanup
+            // ran (`left_txn_part`) ends it the same way.
             let ends = self.auto_txn_cleanup == TxnCleanup::RollbackTxn
-                || (self.txn_part.is_some() && connection.get_auto_commit());
+                || ((self.txn_part.is_some() || self.left_txn_part)
+                    && connection.get_auto_commit());
             return ends
                 && connection.n_active_txn_statements.load(Ordering::SeqCst)
                     == i32::from(self.txn_part.is_some())

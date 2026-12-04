@@ -474,7 +474,11 @@ connection did not see the row, and it was gone after a restart. Measured on `22
 database held 5. In autocommit mode the last statement holding a part in the transaction now ends
 it whether or not it began it. Found by upstream's
 `statements_of_a_connection_wait_for_its_yielded_commit`, which leaves such a reader open and
-counts the rows after a restart. Test: `a_write_after_a_reader_carried_past_a_commit_is_committed`.
+counts the rows after a restart. An interrupt or an error takes a statement out of the transaction
+at once (`Statement::finish_step`), before the reset that runs its cleanup, so the statement
+remembers that it left a part (`ProgramState::left_txn_part`) and its reset ends the transaction
+as well. Test: `a_write_after_a_reader_carried_past_a_commit_is_committed`, with the reader
+dropped, run to its end and interrupted.
 
 ### Upstream refuses a statement beside a commit; the fork has it wait, through the checkpoint too
 2026-12-04, in the merge of upstream `ae5a785a0`.
@@ -483,32 +487,43 @@ its connection is in progress with `StatementsInProgress`, from the commit's fir
 state machine is gone (`Connection::n_active_mvcc_commits`), which covers the auto-checkpoint a
 commit runs after it lands and the attached databases it still has to commit. The fork's rule for
 the same moment is that the statement yields and goes on once the commit has landed
-(`Statement::wait_for_sibling_commit`), and it ended at the landing. Both counters are kept and the
-statement yields while either is up, so the window upstream closed is closed here as well: an
-INSERT run during the auto-checkpoint was lost, and a ROLLBACK then removed an attached
-transaction the COMMIT went on to report committed. `Connection::close` is refused as upstream
-refuses it. Upstream's three tests of the rule
+(`Statement::wait_for_sibling_commit`), and it ended at the landing. It now lasts as long as
+upstream's refusal does, on upstream's counter (the fork's own `mv_commits_in_flight` is gone), so
+the window upstream closed is closed here as well: an INSERT run during the auto-checkpoint was
+lost, and a ROLLBACK then removed an attached transaction the COMMIT went on to report committed.
+A wait only ends if somebody steps the commit. A blocking run (`Connection::execute`, the
+`run_*` loops, the SDK's synchronous step) on the thread that stepped the commit last can never
+see it land, so `Statement::wait_io` refuses it there with `StatementsInProgress`, as upstream
+refuses every statement; on another thread it gives up its time slice between steps.
+`Connection::close` is refused as upstream refuses it. Upstream's three tests of the rule
 (`statements_of_a_connection_wait_for_its_yielded_commit`, `..._a_yielded_nextval_commit`,
-`..._the_auto_checkpoint_of_its_commit`) expect a step that yields where they expected the error.
+`..._the_auto_checkpoint_of_its_commit`) expect a step that yields where they expected the error,
+and the first expects the error from `Connection::execute`.
 
-### Kept cached pages beside a sync pull: a log rollback that takes frames, and a page past the end
+### Kept cached pages beside a sync pull: committed frames taken away, and pages cut off the end
 2026-12-04, in the merge of upstream `ae5a785a0`.
-`core/storage/wal.rs` (`FramePages::rollback`), `core/storage/pager.rs`
-(`Pager::forget_page_past_the_end`). Upstream now lets other connections run while a sync pull
-reverts the database beside them (`de6e68e9c`). "A read keeps the cached pages no other connection
-wrote" held two assumptions the pull broke. A rollback of the log takes away only frames nobody
-committed: a pull rolls back to its revert watermark, taking committed frames another connection
-read, and writes other pages in their place, so a rollback that removes a recorded frame now
-advances the record's epoch and every connection's next read drops its whole cache. And every
-changed page has a frame: a commit that shrinks the database writes none for the pages it cuts
-off, so a connection kept one cached past the end, and when the database grew into that page
-number again `allocate_page_with` panicked in the page cache ("Attempted to insert different page
-with same key"). The three places that allocate a page at the end now drop a cached copy first;
-no page past the end is part of the database. Measured on upstream's
-`concurrent_readers::readers_during_wal_page_pull` and `..._and_checkpoint`
-(`sync/engine/tests/mvcc_logical_pull`): a stale page past the end in 29 of 30 runs before, none
-in 40 after. Those two tests still fail now and then with `pull in round N: TursoError(Busy)`,
-the pull's 5 s busy timeout: 5 of 40 runs here, 9 of 40 on upstream `ae5a785a0` itself.
+`core/storage/wal.rs` (`FramePages::commit`, `uncommit`, `WalFile::frame_record_moved`). Upstream
+now lets other connections run while a sync pull reverts the database beside them (`de6e68e9c`).
+"A read keeps the cached pages no other connection wrote" held three assumptions the pull broke.
+- Only uncommitted frames are ever taken away. A pull rolls the log back to its revert watermark,
+  taking committed frames another connection read, and writes other pages in their place. The
+  record now knows how many frames are committed (`WalCoordination::frames_committed`, before each
+  commit is published): a rollback or a frame written over below that mark advances the record's
+  epoch, and every connection's next read drops its whole cache. A transaction's rollback of its
+  own frames advances nothing.
+- Every changed page has a frame. A commit that shrinks the database writes none for the pages it
+  cuts off, so a connection kept one cached past the end, and when the database grew into that
+  page number again `allocate_page_with` panicked in the page cache ("Attempted to insert
+  different page with same key"); a read of the page would have been served the old copy. The
+  record keeps the database size each commit carries, and a commit that shrinks it, or that does
+  not tell its size, advances the epoch.
+- A snapshot that compares equal means nothing changed. A revert can land on the frame a
+  connection last read, so a read also compares the record's epoch with the one it last read in.
+Measured on upstream's `concurrent_readers::readers_during_wal_page_pull` and
+`..._and_checkpoint` (`sync/engine/tests/mvcc_logical_pull`): the page-cache panic in 29 of 30
+runs before, none in 40 after. Those two tests still fail now and then with
+`pull in round N: TursoError(Busy)`, the pull's 5 s busy timeout: 5 of 40 runs here, 9 of 40 on
+upstream `ae5a785a0` itself. Tests: `storage::wal::frame_pages_tests`.
 
 ### Upstream's version 3 log headers switched off the rolling log
 2026-11-28. `core/mvcc/persistent_storage/logical_log.rs` (`LogicalLog::new_header`),

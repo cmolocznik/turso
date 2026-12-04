@@ -629,6 +629,19 @@ trait WalCoordination: Debug + Send + Sync {
         (ReadChanges::All, 0)
     }
 
+    /// The frame record's epoch, for a backend that keeps one: a connection whose last read was
+    /// in another epoch drops every cached page though its snapshot is unchanged.
+    fn frame_record_epoch(&self) -> Option<u64> {
+        None
+    }
+
+    /// A commit is about to be published: the frames up to `max_frame` are committed and the
+    /// database is `db_size` pages (0 when the commit did not say). Returns the frame record's
+    /// epoch before and after, for a backend that keeps one.
+    fn frames_committed(&self, _max_frame: u64, _db_size: u32) -> Option<(u64, u64)> {
+        None
+    }
+
     fn try_find_frame(
         &self,
         page_id: u64,
@@ -1242,6 +1255,18 @@ impl WalCoordination for InProcessWalCoordination {
         let seq = shared.metadata.wal_header.lock().checkpoint_seq;
         let frame_pages = shared.runtime.frame_pages.lock();
         (frame_pages.changes(seq, from, epoch, to), frame_pages.epoch)
+    }
+
+    fn frame_record_epoch(&self) -> Option<u64> {
+        Some(self.shared.read().runtime.frame_pages.lock().epoch)
+    }
+
+    fn frames_committed(&self, max_frame: u64, db_size: u32) -> Option<(u64, u64)> {
+        let shared = self.shared.read();
+        let mut frame_pages = shared.runtime.frame_pages.lock();
+        let before = frame_pages.epoch;
+        frame_pages.commit(max_frame, db_size);
+        Some((before, frame_pages.epoch))
     }
 
     fn checkpoint_epoch(&self) -> u32 {
@@ -3118,6 +3143,9 @@ pub struct WalFile {
 
     /// The frame record epoch (`FramePages`) this connection's last read took its snapshot in.
     frame_pages_epoch: AtomicU64,
+    /// The database size the commit marker being written carries, for the frame record
+    /// (`FramePages::commit`); 0 when no marker was prepared.
+    committing_db_size: AtomicU32,
     /// What changed past this connection's snapshot when it moved on without a read, for its
     /// next read to report: a restart of the WAL in its own checkpoint skips the frames other
     /// connections wrote since its last read.
@@ -3404,9 +3432,14 @@ pub struct FramePages {
     /// Retired generations, oldest first, by checkpoint sequence, each up to its last committed
     /// frame.
     retired: VecDeque<(u32, Vec<u32>)>,
-    /// Advanced when the WAL is rebuilt from storage: a snapshot taken before says nothing about
-    /// what changed since.
+    /// Advanced when a snapshot taken before says nothing about what changed since: the WAL was
+    /// rebuilt from storage, committed frames were taken away or written over, or a commit may
+    /// have cut pages off the end of the database, which no frame records.
     epoch: u64,
+    /// How many frames of the current generation are committed.
+    committed: usize,
+    /// The database's size in pages as of the last commit; 0 when no commit has told it.
+    db_size: u32,
 }
 
 impl FramePages {
@@ -3423,19 +3456,37 @@ impl FramePages {
             return;
         };
         let slot = slot as usize;
+        self.uncommit(slot);
         self.current.truncate(slot);
         self.current.resize(slot, 0);
         self.current.push(u32::try_from(page_id).unwrap_or(0));
     }
 
-    /// Drop the frames past `max_frame`, as `rollback_cache` does. Where that takes frames away,
-    /// a snapshot taken before says nothing about what changed since: the frames may have been
-    /// committed ones another connection read (a sync pull reverts the WAL to a watermark beside
-    /// the connections it lets run), and the frames written in their place hold other pages.
-    fn rollback(&mut self, max_frame: u64) {
-        if (max_frame as usize) < self.current.len() {
+    /// The frames from slot `kept` upward are going away. Where some were committed, another
+    /// connection may have read them, and what replaces them holds other pages.
+    fn uncommit(&mut self, kept: usize) {
+        if kept < self.committed {
+            self.committed = kept;
             self.epoch += 1;
         }
+    }
+
+    /// The frames up to `max_frame` are committed, and the database is `db_size` pages (0 when
+    /// the commit does not say). A commit that shrinks the database writes no frame for the
+    /// pages it cuts off, and one that does not tell the size may have.
+    fn commit(&mut self, max_frame: u64, db_size: u32) {
+        self.committed = max_frame as usize;
+        if db_size == 0 || self.db_size == 0 || db_size < self.db_size {
+            self.epoch += 1;
+        }
+        self.db_size = db_size;
+    }
+
+    /// Drop the frames past `max_frame`, as `rollback_cache` does. A transaction's rollback takes
+    /// only its own uncommitted frames; a sync pull reverts the WAL to a watermark beside the
+    /// connections it lets run, and takes committed ones.
+    fn rollback(&mut self, max_frame: u64) {
+        self.uncommit(max_frame as usize);
         self.current.truncate(max_frame as usize);
     }
 
@@ -3443,6 +3494,7 @@ impl FramePages {
     /// `max_frame`: the next frame starts a new generation.
     fn restart(&mut self, seq: u32, max_frame: u64) {
         let mut frames = std::mem::take(&mut self.current);
+        self.committed = 0;
         frames.truncate(max_frame as usize);
         frames.resize(max_frame as usize, 0);
         self.retired.push_back((seq, frames));
@@ -3461,6 +3513,11 @@ impl FramePages {
             epoch: self.epoch + 1,
             ..Self::default()
         };
+    }
+
+    #[cfg(test)]
+    fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// What changed between snapshot `from`, taken in `epoch`, and snapshot `to`, when the
@@ -3518,6 +3575,81 @@ impl FramePages {
         } else {
             ReadChanges::Pages(pages)
         }
+    }
+}
+
+#[cfg(test)]
+mod frame_pages_tests {
+    use super::FramePages;
+
+    /// A record of `frames` committed frames in a database of 10 pages.
+    fn committed(frames: u64) -> FramePages {
+        let mut record = FramePages::default();
+        for frame in 1..=frames {
+            record.record(frame, frame);
+        }
+        record.commit(frames, 10);
+        record
+    }
+
+    #[test]
+    fn a_rollback_of_uncommitted_frames_keeps_the_epoch_and_one_of_committed_frames_ends_it() {
+        let mut record = committed(4);
+        let epoch = record.epoch();
+        record.record(5, 5);
+        record.record(6, 6);
+        record.rollback(4);
+        assert_eq!(record.epoch(), epoch, "the transaction's own frames");
+        record.rollback(2);
+        assert_eq!(record.epoch(), epoch + 1, "frames another connection may have read");
+        record.rollback(2);
+        assert_eq!(record.epoch(), epoch + 1, "nothing taken");
+    }
+
+    #[test]
+    fn a_frame_written_over_a_committed_one_ends_the_epoch() {
+        let mut record = committed(4);
+        let epoch = record.epoch();
+        record.record(5, 5);
+        record.record(9, 5);
+        assert_eq!(record.epoch(), epoch, "over an uncommitted frame");
+        record.record(9, 3);
+        assert_eq!(record.epoch(), epoch + 1);
+    }
+
+    #[test]
+    fn a_commit_that_shrinks_the_database_or_does_not_tell_its_size_ends_the_epoch() {
+        let mut record = FramePages::default();
+        record.record(1, 1);
+        record.commit(1, 10);
+        let first = record.epoch();
+        assert_eq!(first, 1, "the first commit: the size before it is not known");
+        record.record(2, 2);
+        record.commit(2, 12);
+        assert_eq!(record.epoch(), first, "grown");
+        record.record(1, 3);
+        record.commit(3, 12);
+        assert_eq!(record.epoch(), first, "the same size");
+        record.record(1, 4);
+        record.commit(4, 8);
+        assert_eq!(record.epoch(), first + 1, "shrunk");
+        record.record(1, 5);
+        record.commit(5, 0);
+        assert_eq!(record.epoch(), first + 2, "size not told");
+        record.record(1, 6);
+        record.commit(6, 9);
+        assert_eq!(record.epoch(), first + 3, "after a commit that did not tell it");
+    }
+
+    #[test]
+    fn a_restart_starts_a_generation_with_no_committed_frame() {
+        let mut record = committed(4);
+        let epoch = record.epoch();
+        record.restart(0, 4);
+        record.record(7, 1);
+        record.record(8, 2);
+        record.rollback(0);
+        assert_eq!(record.epoch(), epoch, "frames of the new generation, uncommitted");
     }
 }
 
@@ -4045,6 +4177,7 @@ impl WalFile {
         self.rechecksum_from.store(0, Ordering::Release);
         self.raw_frames_through.store(0, Ordering::Release);
         self.spilled_in_transaction.store(false, Ordering::Release);
+        self.committing_db_size.store(0, Ordering::Release);
         *self.checksum_rewrite.lock() = None;
         *self.rewritten_checksum.lock() = None;
     }
@@ -4071,6 +4204,9 @@ impl WalFile {
             self.coordination.wal_is_initialized(),
             "WAL must be initialized"
         );
+        if let Some(db_size) = db_size_on_commit {
+            self.committing_db_size.store(db_size, Ordering::Release);
+        }
 
         let header = self.coordination.wal_header();
         let epoch = self.coordination.checkpoint_epoch();
@@ -4273,6 +4409,15 @@ impl WalFile {
         std::mem::replace(&mut *self.unread_changes.lock(), ReadChanges::None)
     }
 
+    /// Whether the frame record entered another epoch since this connection's last read: its
+    /// snapshot may compare equal to the shared one (a revert that lands on the same frame)
+    /// while the pages under it changed.
+    fn frame_record_moved(&self) -> bool {
+        self.coordination
+            .frame_record_epoch()
+            .is_some_and(|epoch| epoch != self.frame_pages_epoch.load(Ordering::Acquire))
+    }
+
     fn has_vacuum_read_lock_guard(&self) -> bool {
         self.vacuum_lock_guard
             .read()
@@ -4398,7 +4543,7 @@ impl WalFile {
             return TryBeginReadResult::Retry;
         };
         let unread = self.take_unread_changes();
-        let changes = if db_changed {
+        let changes = if db_changed || self.frame_record_moved() {
             unread.and(self.read_changes(local_state.snapshot, shared_snapshot))
         } else {
             unread
@@ -5105,6 +5250,7 @@ impl Wal for WalFile {
         let previous_checksums = self.last_checksum();
         let page_number = u32::try_from(page_id).map_err(|_| LimboError::IntegerOverflow)?;
         let db_size = u32::try_from(db_size).map_err(|_| LimboError::IntegerOverflow)?;
+        self.committing_db_size.store(db_size, Ordering::Release);
         let page_transform = self.io_ctx.read().page_transform().clone();
         let (checksums, frame_bytes) = Self::prepare_transformed_frame(
             &buffer_pool,
@@ -5531,6 +5677,20 @@ impl Wal for WalFile {
         let last_checksum = self.last_checksum();
         tracing::trace!(max_frame, ?last_checksum);
         let transaction_count = self.transaction_count.fetch_add(1, Ordering::AcqRel) + 1;
+        let epochs = self.coordination.frames_committed(
+            max_frame,
+            self.committing_db_size.swap(0, Ordering::AcqRel),
+        );
+        // The committer's own cache holds what it wrote, and it cut its own pages off: an epoch
+        // its commit ended is not one it has to catch up with.
+        if let Some((before, after)) = epochs {
+            let _ = self.frame_pages_epoch.compare_exchange(
+                before,
+                after,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
         self.coordination.publish_commit(WalCommitState {
             max_frame,
             last_checksum,
@@ -5991,6 +6151,7 @@ impl WalFile {
             checkpoint_guard: RwLock::new(None),
             io_ctx: RwLock::new(IOContext::default()),
             frame_pages_epoch: AtomicU64::new(0),
+            committing_db_size: AtomicU32::new(0),
             unread_changes: Mutex::new(ReadChanges::None),
             dirty: Arc::new(AtomicBool::new(false)),
             rechecksum_from: AtomicU64::new(0),
@@ -6738,7 +6899,7 @@ impl WalFile {
         let snapshot = self.load_coordination_snapshot();
         let local_state = self.connection_state();
         let unread = self.take_unread_changes();
-        if !self.db_changed_against(snapshot, local_state) {
+        if !self.db_changed_against(snapshot, local_state) && !self.frame_record_moved() {
             return unread;
         }
         let changes = self.read_changes(local_state.snapshot, snapshot);

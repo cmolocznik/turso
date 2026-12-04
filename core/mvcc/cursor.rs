@@ -700,6 +700,9 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 if let Ok(shared) = self.db.tx_shared_state(self.tx_id) {
                     self.tx_shared = shared;
                 }
+                // The head was peeked against the transaction left behind, whose write count
+                // says nothing of the successor's.
+                self.mvcc_peek_tx_writes = u64::MAX;
             }
         }
     }

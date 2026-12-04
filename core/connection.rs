@@ -11,7 +11,7 @@ use crate::statement::StatementOrigin;
 use crate::storage::{checksum::CHECKSUM_REQUIRED_RESERVED_BYTES, pager::SavepointResult};
 use crate::sync::{
     atomic::{
-        AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
+        AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicU8,
         Ordering,
     },
     Arc, Mutex, RwLock,
@@ -649,11 +649,6 @@ pub struct Connection {
     /// `Connection::take_txn_part`). They share it, and in autocommit mode the last of them to
     /// finish ends it; a statement that reads no database neither holds it open nor ends it.
     pub(crate) n_active_txn_statements: Arc<AtomicI32>,
-    /// MVCC commits of this connection's transactions in flight, each from its commit state
-    /// machine's start until the transaction has ended or gone on in a successor, or the machine
-    /// is dropped. While one is, that transaction cannot be read, and the connection's other root
-    /// statements wait (`Statement::wait_for_sibling_commit`).
-    pub(crate) mv_commits_in_flight: AtomicUsize,
     /// How many unfinished statements have opened a transaction with a
     /// `Transaction` instruction, that is, read or write a database file.
     /// SQLite's `db->nVdbeRead`.
@@ -663,8 +658,13 @@ pub struct Connection {
     pub(crate) n_active_destroy_statements: AtomicI32,
     /// How many MVCC commit state machines of this connection exist, from
     /// `CommitStateMachine::new` until they are dropped. While it is above 0,
-    /// only the statement stepping the commit may step (see `Statement::_step`).
+    /// only the statement stepping the commit may step: the connection's other root statements
+    /// wait (`Statement::wait_for_sibling_commit`).
     pub(crate) n_active_mvcc_commits: AtomicI32,
+    /// The thread that last stepped a statement committing while `n_active_mvcc_commits` is
+    /// above 0: a blocking wait for the commit on that thread can never end
+    /// (`Statement::wait_io`).
+    pub(crate) mvcc_commit_thread: Mutex<Option<crate::thread::ThreadId>>,
     /// Prevents root statements and explicit checkpoints from overlapping on this connection.
     pub(crate) statement_activity: Arc<Mutex<StatementActivity>>,
     /// Whether pragma ignore_check_constraints=ON for this connection

@@ -6,6 +6,7 @@ use crate::LimboError;
 use crate::Result;
 use crate::ValueRef;
 
+pub mod among;
 pub mod operations;
 pub mod vector_types;
 use vector_types::*;
@@ -177,38 +178,6 @@ pub fn vector_distance_dot(args: &[Register]) -> Result<Value> {
     let y = parse_vector(value_1, None)?;
     let dist = operations::distance_dot::vector_distance_dot(&x, &y)?;
     Ok(Value::from_f64(dist))
-}
-
-/// The rowids of a `vector_among` blob: ascending little-endian 64-bit integers.
-pub fn among_rowids(blob: &[u8]) -> Result<impl ExactSizeIterator<Item = i64> + '_> {
-    if blob.len() % 8 != 0 {
-        return Err(LimboError::ConversionError("vector_among: the rowids blob is not a whole number of 64-bit integers".to_string()));
-    }
-    Ok(blob.chunks_exact(8).map(|b| i64::from_le_bytes(b.try_into().expect("eight bytes"))))
-}
-
-/// `vector_among(rowid, rowids)`: 1 when `rowid` is in the ascending `rowids` blob, by binary
-/// search; NULL for a NULL rowid.
-pub fn vector_among(args: &[Register]) -> Result<Value> {
-    if args.len() != 2 {
-        return Err(LimboError::ConversionError("vector_among requires exactly two arguments".to_string()));
-    }
-    let Some(rowid) = args[0].get_value().as_int() else {
-        return Ok(Value::Null);
-    };
-    let blob = args[1].get_value().to_blob().ok_or_else(|| LimboError::ConversionError("vector_among: rowids must be a blob".to_string()))?;
-    let count = among_rowids(blob)?.len();
-    let at = |i: usize| i64::from_le_bytes(blob[8 * i..8 * i + 8].try_into().expect("eight bytes"));
-    let (mut low, mut high) = (0, count);
-    while low < high {
-        let middle = low + (high - low) / 2;
-        match at(middle).cmp(&rowid) {
-            std::cmp::Ordering::Less => low = middle + 1,
-            std::cmp::Ordering::Greater => high = middle,
-            std::cmp::Ordering::Equal => return Ok(Value::from_i64(1)),
-        }
-    }
-    Ok(Value::from_i64(0))
 }
 
 pub fn vector_concat(args: &[Register]) -> Result<Value> {

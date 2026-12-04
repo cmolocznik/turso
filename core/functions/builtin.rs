@@ -386,7 +386,7 @@ pub(crate) fn resolve_builtin_function_name(
         "vector_distance_l2" => Ok(Some(Func::Vector(VectorFunc::VectorDistanceL2))),
         "vector_distance_jaccard" => Ok(Some(Func::Vector(VectorFunc::VectorDistanceJaccard))),
         "vector_distance_dot" => Ok(Some(Func::Vector(VectorFunc::VectorDistanceDot))),
-        "vector_among" => Ok(Some(Func::Vector(VectorFunc::VectorAmong))),
+        "rowid_among" => Ok(Some(Func::Vector(VectorFunc::RowidAmong))),
         "vector_concat" => Ok(Some(Func::Vector(VectorFunc::VectorConcat))),
         "vector_slice" => Ok(Some(Func::Vector(VectorFunc::VectorSlice))),
         // FTS functions

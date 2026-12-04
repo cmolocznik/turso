@@ -507,10 +507,10 @@ pub enum VectorFunc {
     VectorDistanceL2,
     VectorDistanceJaccard,
     VectorDistanceDot,
-    /// `vector_among(rowid, rowids)`: whether `rowid` is one of `rowids`, a blob of ascending
-    /// little-endian 64-bit rowids. A vector index takes the blob as the rows a query may answer
+    /// `rowid_among(rowid, rows)`: whether `rowid` is one of the rows a blob names
+    /// ([`crate::vector::among`]). An index method takes the blob as the rows a query may answer
     /// with.
-    VectorAmong,
+    RowidAmong,
     VectorConcat,
     VectorSlice,
 }
@@ -537,7 +537,7 @@ impl VectorFunc {
             | Self::VectorDistanceL2
             | Self::VectorDistanceJaccard
             | Self::VectorDistanceDot => ReturnType::Real,
-            Self::VectorAmong => ReturnType::Boolean,
+            Self::RowidAmong => ReturnType::Boolean,
         })
     }
 }
@@ -556,7 +556,7 @@ impl Display for VectorFunc {
             Self::VectorDistanceL2 => "vector_distance_l2",
             Self::VectorDistanceJaccard => "vector_distance_jaccard",
             Self::VectorDistanceDot => "vector_distance_dot",
-            Self::VectorAmong => "vector_among",
+            Self::RowidAmong => "rowid_among",
             Self::VectorConcat => "vector_concat",
             Self::VectorSlice => "vector_slice",
         };
@@ -578,7 +578,7 @@ impl VectorFunc {
             | Self::VectorDistanceL2
             | Self::VectorDistanceJaccard
             | Self::VectorDistanceDot
-            | Self::VectorAmong => &[2],
+            | Self::RowidAmong => &[2],
             Self::VectorSlice => &[3],
             Self::VectorConcat => &[-1],
         }

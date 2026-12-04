@@ -213,6 +213,102 @@ fn the_index_answers_the_exact_top_ten_in_wal_and_mvcc() {
     }
 }
 
+fn hex(blob: &[u8]) -> String {
+    let digits: String = blob.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("X'{digits}'")
+}
+
+/// A query among the rows a `rowid_among` blob names answers with the nearest of them alone:
+/// scored from the table where they are few, through the index where they are many; named by the
+/// rows themselves, by the rows left out, or by ids above a shift; alone or beside another term;
+/// in WAL and MVCC mode. The scalar agrees with the index on which rows the blob names.
+#[test]
+fn a_query_among_named_rows_answers_with_their_nearest() {
+    use turso_core::index_method::ivf_rq::EXACT_OVERRIDE;
+    use turso_core::vector::among::blob;
+    const DIMS: usize = 32;
+    for mvcc in [false, true] {
+        let (_db, conn) = database(&format!("ivf-rq-among-{mvcc}.db"), mvcc);
+        conn.execute("CREATE INDEX v_ivf ON v USING ivf_rq (e) WITH (nprobes = 8, refine = 4)").unwrap();
+        let mut state = 23;
+        let mut live: HashMap<i64, Vec<f32>> = HashMap::new();
+        for first in (1..=4000i64).step_by(500) {
+            let batch: Vec<(i64, Vec<f32>)> = (first..first + 500).map(|id| (id, random(&mut state, DIMS))).collect();
+            insert_all(&conn, &batch);
+            live.extend(batch);
+        }
+        for id in (5..=4000i64).step_by(5) {
+            let v = random(&mut state, DIMS);
+            conn.execute(format!("UPDATE v SET e = {} WHERE id = {id}", literal(&v))).unwrap();
+            live.insert(id, v);
+        }
+        for id in (7..=4000i64).step_by(7) {
+            conn.execute(format!("DELETE FROM v WHERE id = {id}")).unwrap();
+            live.remove(&id);
+        }
+        for _ in 0..20 {
+            optimize(&conn, "v_ivf");
+        }
+        // Each case: the blob, whether a rowid is among its rows, and another term of the query.
+        type Named = Box<dyn Fn(i64) -> bool>;
+        let cases: Vec<(&str, Vec<u8>, Named, &str)> = vec![
+            ("a few rows", blob(false, 0, (100..130).map(|id| id as u64)), Box::new(|id| (100..130).contains(&id)), ""),
+            ("a third of the rows", blob(false, 0, (1..=4000).step_by(3).map(|id| id as u64)), Box::new(|id| id % 3 == 1), ""),
+            ("rows that lie together", blob(false, 0, 2000..3600), Box::new(|id| (2000..3600).contains(&id)), ""),
+            ("all but a third", blob(true, 0, (1..=4000).step_by(3).map(|id| id as u64)), Box::new(|id| id % 3 != 1), ""),
+            ("ids above a shift", blob(false, 3, (0..=500).step_by(2)), Box::new(|id| (id >> 3) % 2 == 0), ""),
+            ("beside another term", blob(false, 0, (1..=4000).step_by(3).map(|id| id as u64)), Box::new(|id| id % 3 == 1 && id % 2 == 0), "AND id % 2 = 0"),
+            ("a few beside another term", blob(false, 0, (100..160).map(|id| id as u64)), Box::new(|id| (100..160).contains(&id) && id % 2 == 0), "AND id % 2 = 0"),
+            ("no row", blob(false, 0, [9_000_000]), Box::new(|_| false), ""),
+        ];
+        // Scored from the table up to the index's own limit, and with a limit of none, so every
+        // case goes through the index's partitions.
+        for exact in [usize::MAX, 0] {
+            EXACT_OVERRIDE.store(exact, Ordering::Relaxed);
+            for (case, rows_blob, named, term) in &cases {
+                let (mut found, mut asked) = (0, 0);
+                for _ in 0..5 {
+                    let q = random(&mut state, DIMS);
+                    let sql = format!(
+                        "SELECT id, vector_distance_dot(e, {}) AS distance FROM v WHERE rowid_among(rowid, {}) {term} ORDER BY distance LIMIT 10",
+                        literal(&q),
+                        hex(rows_blob)
+                    );
+                    let plan = rows(&conn, &format!("EXPLAIN {sql}"));
+                    assert!(plan.iter().any(|row| row[1].to_string() == "IndexMethodQuery"), "mvcc={mvcc} {case}: the query does not go through the index");
+                    let got: Vec<i64> = rows(&conn, &sql).iter().map(|row| row[0].as_int().unwrap()).collect();
+                    assert!(got.iter().all(|id| named(*id) && live.contains_key(id)), "mvcc={mvcc} exact={exact} {case}: a row outside the named rows was given");
+                    let among: HashMap<i64, Vec<f32>> = live.iter().filter(|(id, _)| named(**id)).map(|(id, v)| (*id, v.clone())).collect();
+                    let expected = exact_top_ten(&among, &q);
+                    assert_eq!(got.len(), expected.len(), "mvcc={mvcc} exact={exact} {case}");
+                    found += got.iter().filter(|id| expected.contains(id)).count();
+                    asked += expected.len();
+                    if exact == usize::MAX && among.len() <= 1024 {
+                        assert_eq!(got, expected, "mvcc={mvcc} {case}: rows scored from the table are ranked exactly");
+                    }
+                }
+                assert!(found * 100 >= asked * 95, "mvcc={mvcc} exact={exact} {case}: {found} of the {asked} nearest named rows");
+            }
+        }
+        EXACT_OVERRIDE.store(usize::MAX, Ordering::Relaxed);
+        // The scalar names the same rows.
+        let third = hex(&blob(false, 0, (1..=4000).step_by(3).map(|id| id as u64)));
+        let counted = rows(&conn, &format!("SELECT count(*) FROM v WHERE rowid_among(id, {third})"))[0][0].as_int().unwrap();
+        assert_eq!(counted as usize, live.keys().filter(|id| *id % 3 == 1).count(), "mvcc={mvcc}");
+        assert!(matches!(rows(&conn, "SELECT rowid_among(1, NULL), rowid_among(NULL, X'0000')")[0][..], [Value::Null, Value::Null]));
+        // No row is among NULL, and a blob that is no bitmap is refused by the index as by the scalar.
+        let q = literal(&random(&mut state, DIMS));
+        assert!(rows(&conn, &format!("SELECT id, vector_distance_dot(e, {q}) AS distance FROM v WHERE rowid_among(rowid, NULL) ORDER BY distance LIMIT 10")).is_empty());
+        for sql in [
+            format!("SELECT id, vector_distance_dot(e, {q}) AS distance FROM v WHERE rowid_among(rowid, X'0700ff') ORDER BY distance LIMIT 10"),
+            "SELECT rowid_among(1, X'0700ff')".to_string(),
+        ] {
+            let mut statement = conn.prepare(&sql).unwrap();
+            assert!(statement.run_with_row_callback(|_| Ok(())).is_err(), "mvcc={mvcc}: {sql}");
+        }
+    }
+}
+
 /// A query near vectors that were packed into blocks and then updated away returns the live
 /// top ten: the stale entries their blocks keep must not raise the bar the live entries meet.
 #[test]

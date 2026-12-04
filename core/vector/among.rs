@@ -84,6 +84,16 @@ impl Among {
     }
 }
 
+/// The blob that names `ids`, or with `deny` every id but them, for rowids that are an id above
+/// `shift` bits.
+pub fn blob(deny: bool, shift: u8, ids: impl IntoIterator<Item = u64>) -> Vec<u8> {
+    let ids: RoaringTreemap = ids.into_iter().collect();
+    let mut blob = Vec::with_capacity(2 + ids.serialized_size());
+    blob.extend_from_slice(&[if deny { DENY } else { ALLOW }, shift]);
+    ids.serialize_into(&mut blob).expect("a vector takes every write");
+    blob
+}
+
 thread_local! {
     /// The blob the scalar last read on this thread and what it named: a statement tests every row
     /// against one blob.

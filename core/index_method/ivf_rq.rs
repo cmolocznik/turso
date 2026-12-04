@@ -2252,11 +2252,14 @@ struct PartitionCache {
     rows: FxHashMap<i64, Arc<HeldRows>>,
 }
 
-/// A partition's blocks: each one's key, centroid version and the range of its codes in `codes`.
+/// A partition's blocks: each one's key, centroid version and the range of its codes in `codes`;
+/// and every member's rowid, so a round among named rows passes over a partition that holds none
+/// of them without reading a block of it.
 #[derive(Default, Debug)]
 struct HeldBlocks {
     blocks: Vec<(i64, i64, std::ops::Range<usize>)>,
     codes: Vec<u8>,
+    rowids: Vec<i64>,
 }
 
 impl HeldBlocks {
@@ -2264,6 +2267,18 @@ impl HeldBlocks {
         let at = self.codes.len();
         self.codes.extend_from_slice(codes);
         self.blocks.push((key, version, at..self.codes.len()));
+        // A block whose count its length belies holds no member a probe will score.
+        if let Ok(count) = block_count(codes) {
+            let rowids = Layout::new(count, 0).rowids();
+            if codes.len() >= rowids + 8 * count {
+                self.rowids.extend((0..count).map(|n| i64_at(codes, rowids + 8 * n)));
+            }
+        }
+    }
+
+    /// The bytes they take, counted against the budget.
+    fn bytes(&self) -> usize {
+        self.codes.len() + 8 * self.rowids.len()
     }
 
     /// Start the start of each block, for codes of `dims` padded dimensions, on its way to the
@@ -2361,7 +2376,7 @@ impl PartitionCache {
     /// Hold `blocks` for `partition` under `version`, letting the least recently probed go until
     /// they fit; blocks larger than the whole budget are not held.
     fn insert(&mut self, partition: i64, version: i64, blocks: HeldBlocks) {
-        let size = blocks.codes.len();
+        let size = blocks.bytes();
         if size > self.budget() || self.entries.contains_key(&(partition, version)) {
             return;
         }
@@ -2398,7 +2413,7 @@ impl PartitionCache {
             };
             self.full = true;
             if let Some((evicted, _)) = self.entries.remove(&oldest) {
-                self.bytes -= evicted.codes.len();
+                self.bytes -= evicted.bytes();
             }
             if self.rows.get(&oldest.0).is_some_and(|rows| rows.version == oldest.1) {
                 let rows = self.rows.remove(&oldest.0).expect("rows held");
@@ -2719,6 +2734,18 @@ enum Stage {
     Blocks,
     Tail,
 }
+
+/// What is held of a partition a round is about to probe: nothing that serves its snapshot, so
+/// its rows are read; its rows and blocks; or rows and blocks none of whose members the query may
+/// answer with.
+enum Held {
+    Unread,
+    Rows(Arc<HeldRows>, Arc<HeldBlocks>),
+    Without,
+}
+
+/// The partitions a round looks up at once of those it is about to probe.
+const HELD_AHEAD: usize = 16;
 
 enum Search {
     Init,
@@ -4728,28 +4755,47 @@ impl IvfRqCursor {
     /// must be read from pages; with none left, the rerank.
     fn next_probe(&mut self, mut probes: VecDeque<i64>) -> Result<Search> {
         let dims = self.query.as_ref().map_or(0, |q| q.rotated.len());
-        let mut next = match self.met_all() {
-            true => None,
-            false => probes.pop_front().or_else(|| self.covering_probe()).map(|p| (p, self.held(p))),
-        };
-        while let Some((partition, held)) = next.take() {
+        // The partitions about to be probed, with what is held of each: the round's first probes,
+        // taken from `probes`, and then its reserve's nearest, left in the reserve until
+        // [`Self::covering_probe`] takes each.
+        let (mut first, mut reserved) = (VecDeque::with_capacity(HELD_AHEAD), VecDeque::with_capacity(HELD_AHEAD));
+        while !self.met_all() {
+            if first.is_empty() && !probes.is_empty() {
+                let ahead = probes.len().min(HELD_AHEAD);
+                self.held_each(probes.drain(..ahead), &mut first);
+            }
+            let (partition, held) = match first.pop_front() {
+                Some(probe) => probe,
+                None => {
+                    let Some(partition) = self.covering_probe() else {
+                        break;
+                    };
+                    if reserved.front().is_none_or(|(ahead, _)| *ahead != partition) {
+                        reserved.clear();
+                        let reserve = self.query.as_ref().map(|query| query.reserve.iter().copied().take(HELD_AHEAD - 1).collect::<Vec<_>>());
+                        self.held_each(std::iter::once(partition).chain(reserve.into_iter().flatten()), &mut reserved);
+                    }
+                    reserved.pop_front().ok_or_else(|| error("a probe was not looked up"))?
+                }
+            };
             #[cfg(any(test, feature = "test_helper"))]
             PROBES.with(|count| count.set(count.get() + 1));
-            let Some((rows, blocks)) = held else {
-                let (_, end) = rows_from(partition, PART_ROW)?;
-                return Ok(Search::Probe { probes, partition, walk: Walk::Seek, end, blocks: Blocks::Unread, rows: None });
+            let (rows, blocks) = match held {
+                Held::Rows(rows, blocks) => (rows, blocks),
+                Held::Without => continue,
+                Held::Unread => {
+                    // The first probes looked up past this one are still to be made.
+                    for (ahead, _) in first.into_iter().rev() {
+                        probes.push_front(ahead);
+                    }
+                    let (_, end) = rows_from(partition, PART_ROW)?;
+                    return Ok(Search::Probe { probes, partition, walk: Walk::Seek, end, blocks: Blocks::Unread, rows: None });
+                }
             };
-            next = probes.pop_front().map(|p| (p, self.held(p)));
-            if let Some((_, Some((_, ahead)))) = &next {
+            if let Some((_, Held::Rows(_, ahead))) = first.front().or(reserved.front()) {
                 ahead.prefetch(dims);
             }
             self.score_held(partition, &rows, &blocks)?;
-            if self.met_all() {
-                break;
-            }
-            if next.is_none() {
-                next = self.covering_probe().map(|p| (p, self.held(p)));
-            }
         }
         Ok(Search::Rerank { candidates: VecDeque::new(), rowid: None, redo: None })
     }
@@ -4818,18 +4864,36 @@ impl IvfRqCursor {
         Some(rows.clone())
     }
 
-    /// The rows held for `partition` and its blocks, held under their version, when the rows serve
-    /// this cursor's snapshot, so the partition is scored from memory, reading no page.
-    fn held(&self, partition: i64) -> Option<(Arc<HeldRows>, Arc<HeldBlocks>)> {
-        let sharing = self.sharing.as_ref()?;
-        let snapshot = sharing.snapshot?;
+    /// For each of `partitions`, the rows held for it and its blocks, held under their version,
+    /// when the rows serve this cursor's snapshot, so the partition is scored from memory, reading
+    /// no page: all looked up under one taking of the index's state and of its writes. A held
+    /// partition none of whose members the query may answer with is found [`Held::Without`], and
+    /// counts as no probe of its blocks.
+    fn held_each(&self, partitions: impl Iterator<Item = i64>, into: &mut VecDeque<(i64, Held)>) {
+        let Some((sharing, snapshot)) = self.sharing.as_ref().and_then(|sharing| Some((sharing, sharing.snapshot?))) else {
+            into.extend(partitions.map(|partition| (partition, Held::Unread)));
+            return;
+        };
+        let allow = self.query.as_ref().and_then(|query| query.allow.as_ref());
         let mut shared = self.shared.lock().expect("index state");
-        let rows = shared.cache.rows.get(&partition).cloned()?;
-        if !sharing.writes.lock().expect("index writes").serves(partition, rows.snapshot, snapshot, || sharing.clock.now()) {
-            return None;
-        }
-        let blocks = shared.cache.get(partition, rows.version)?;
-        Some((rows, blocks))
+        let mut writes = sharing.writes.lock().expect("index writes");
+        into.extend(partitions.map(|partition| {
+            let Some(rows) = shared.cache.rows.get(&partition).cloned().filter(|rows| writes.serves(partition, rows.snapshot, snapshot, || sharing.clock.now())) else {
+                return (partition, Held::Unread);
+            };
+            let without = allow.is_some_and(|allow| {
+                shared.cache.entries.get(&(partition, rows.version)).is_some_and(|(blocks, _)| {
+                    !blocks.rowids.iter().any(|rowid| allow.has(*rowid)) && !rows.tail.iter().any(|(key, ..)| allow.has(key & ((1 << ROWID_BITS) - 1)))
+                })
+            });
+            if without {
+                return (partition, Held::Without);
+            }
+            match shared.cache.get(partition, rows.version) {
+                Some(blocks) => (partition, Held::Rows(rows, blocks)),
+                None => (partition, Held::Unread),
+            }
+        }));
     }
 
     fn score_held(&mut self, partition: i64, rows: &HeldRows, blocks: &HeldBlocks) -> Result<()> {

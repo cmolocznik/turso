@@ -2135,11 +2135,17 @@ impl FtsCursor {
             Value::Text(text) => text.as_str().to_string(),
             other => other.to_string(),
         };
-        let filter_text = match values[2].get_value() {
-            Value::Text(text) => text.as_str().to_string(),
+        // A filter of JSON text is kept by its text; a `rowid_among` blob,
+        // composed afresh for each query, is kept under none.
+        let (filter_text, among) = match values[2].get_value() {
+            Value::Text(text) => (text.as_str().to_string(), None),
+            Value::Blob(rows) => (
+                String::new(),
+                Some(filter::Filter::Among(Arc::new(crate::vector::among::Among::new(rows)?))),
+            ),
             _ => {
                 return Err(LimboError::InvalidArgument(
-                    "FTS filter must be JSON text".into(),
+                    "FTS filter must be JSON text or a rowid_among blob".into(),
                 ))
             }
         };
@@ -2155,7 +2161,10 @@ impl FtsCursor {
                 ))
             }
         };
-        let filter = self.parse_filter(&filter_text)?;
+        let filter = match among {
+            Some(among) => among,
+            None => self.parse_filter(&filter_text)?,
+        };
         // A term query's clause order is the order its kept documents'
         // scores are summed in.
         let (query, clauses): (Box<dyn Query>, Option<Vec<Term>>) =
@@ -2182,7 +2191,9 @@ impl FtsCursor {
             filter::FilteredStatistics::count(readers, &admitted, &terms)?;
         let limit = bounded_query_limit(Some(limit), statistics.documents);
         let population = Self::population_of(&admitted, self.sum_field.is_some());
-        self.remember_population(&filter_text, population);
+        if !filter_text.is_empty() {
+            self.remember_population(&filter_text, population);
+        }
         if limit == 0 {
             return Ok(false);
         }
@@ -2381,7 +2392,7 @@ impl FtsCursor {
         let interval_column = self
             .interval_field
             .map(|field| self.schema.get_field_name(field).to_string());
-        let cacheable = self.view_is_cacheable();
+        let cacheable = self.view_is_cacheable() && !filter_text.is_empty();
         searcher
             .segment_readers()
             .iter()

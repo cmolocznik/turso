@@ -114,6 +114,7 @@ use crate::{
     types::{IOResult, ImmutableRecord, ImmutableRecordRef, SeekKey, SeekOp, SeekResult},
     vdbe::Register,
     vector::{
+        among::Among,
         operations,
         vector_types::{Vector, VectorType},
     },
@@ -137,19 +138,8 @@ pub static PROBE_BY_PRODUCT: AtomicUsize = AtomicUsize::new(0);
 /// A process-wide rerank switch for measurement sweeps: 1 reranks, 2 answers from the 7-bit
 /// estimates; zero leaves the index's own `rerank`.
 pub static RERANK_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
-/// How many times the rows an unfiltered query asks for its round screens before it stops probing,
-/// at an index of [`COVER_ROWS`] rows; an index of `n` rows screens `COVER * (n / COVER_ROWS) ^
-/// COVER_GROWTH` times. Measured on the cognition store's stream (its dense windows over 100 real
-/// queries, recall of each query's exact top 50 and reserved-class nearest, chosen on the 50 even
-/// queries as the least cover whose recall reached 0.99): 32 at 34,411 rows (0.9945), 64 at 99,998
-/// (0.9913), 128 at 250,000 (0.9902), the growth between them 0.65 and 0.70. Reported on the 50 odd
-/// queries: 0.9903, 0.9877, 0.9825.
-const COVER: f64 = 32.0;
-/// The index size [`COVER`] was measured at.
-const COVER_ROWS: f64 = 34_411.0;
-/// How the cover grows with the index: the larger of the two measured steps.
-const COVER_GROWTH: f64 = 0.70;
-/// A process-wide cover for measurement sweeps ([`COVER`]); zero leaves the index's own.
+/// A process-wide count of screened rows, for each row a query asks for, at which its round stops
+/// probing, for measurement sweeps; zero leaves the index's own rule ([`PATIENCE`]).
 pub static COVER_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
 /// Whether statements maintain the index, for measurement: off, the work their writes make due is
 /// left to OPTIMIZE INDEX.
@@ -2156,6 +2146,10 @@ impl IndexMethod for IvfRqIndexMethod {
             configuration: configuration.clone(),
             shared: Arc::new(std::sync::Mutex::new(SharedState { cache, ..SharedState::default() })),
             patterns: parse_patterns(dialect, &[
+                // Over the rows a `rowid_among` blob names alone ([`Among`]): first, so a query that
+                // names its rows is not taken for a filtered one.
+                &format!("SELECT vector_distance_dot({column}, ?) as distance FROM {table} WHERE rowid_among(rowid, ?) ORDER BY distance LIMIT ?"),
+                &format!("SELECT vector_distance_dot(?, {column}) as distance FROM {table} WHERE rowid_among(rowid, ?) ORDER BY distance LIMIT ?"),
                 &format!("SELECT vector_distance_dot({column}, ?) as distance FROM {table} ORDER BY distance LIMIT ?"),
                 &format!("SELECT vector_distance_dot(?, {column}) as distance FROM {table} ORDER BY distance LIMIT ?"),
             ])?,
@@ -2247,11 +2241,17 @@ struct PartitionCache {
     rows: FxHashMap<i64, Arc<HeldRows>>,
 }
 
-/// A partition's blocks: each one's key, centroid version and the range of its codes in `codes`.
+/// A partition's blocks: each one's key, centroid version and the range of its codes in `codes`;
+/// and every member's rowid, so a round among named rows passes over a partition that holds none
+/// of them without reading a block of it.
 #[derive(Default, Debug)]
 struct HeldBlocks {
     blocks: Vec<(i64, i64, std::ops::Range<usize>)>,
     codes: Vec<u8>,
+    rowids: Vec<i64>,
+    /// Whether a block's length belied its count, so its members' rowids are not all in `rowids`:
+    /// such a partition is passed over by no round, and the probe that scores it finds the fault.
+    unlisted: bool,
 }
 
 impl HeldBlocks {
@@ -2259,6 +2259,15 @@ impl HeldBlocks {
         let at = self.codes.len();
         self.codes.extend_from_slice(codes);
         self.blocks.push((key, version, at..self.codes.len()));
+        match block_count(codes).map(|count| (count, Layout::new(count, 0).rowids())) {
+            Ok((count, rowids)) if codes.len() >= rowids + 8 * count => self.rowids.extend((0..count).map(|n| i64_at(codes, rowids + 8 * n))),
+            _ => self.unlisted = true,
+        }
+    }
+
+    /// The bytes they take, counted against the budget.
+    fn bytes(&self) -> usize {
+        self.codes.len() + 8 * self.rowids.len()
     }
 
     /// Start the start of each block, for codes of `dims` padded dimensions, on its way to the
@@ -2356,7 +2365,7 @@ impl PartitionCache {
     /// Hold `blocks` for `partition` under `version`, letting the least recently probed go until
     /// they fit; blocks larger than the whole budget are not held.
     fn insert(&mut self, partition: i64, version: i64, blocks: HeldBlocks) {
-        let size = blocks.codes.len();
+        let size = blocks.bytes();
         if size > self.budget() || self.entries.contains_key(&(partition, version)) {
             return;
         }
@@ -2393,7 +2402,7 @@ impl PartitionCache {
             };
             self.full = true;
             if let Some((evicted, _)) = self.entries.remove(&oldest) {
-                self.bytes -= evicted.codes.len();
+                self.bytes -= evicted.bytes();
             }
             if self.rows.get(&oldest.0).is_some_and(|rows| rows.version == oldest.1) {
                 let rows = self.rows.remove(&oldest.0).expect("rows held");
@@ -2715,6 +2724,18 @@ enum Stage {
     Tail,
 }
 
+/// What is held of a partition a round is about to probe: nothing that serves its snapshot, so
+/// its rows are read; its rows and blocks; or rows and blocks none of whose members the query may
+/// answer with.
+enum Held {
+    Unread,
+    Rows(Arc<HeldRows>, Arc<HeldBlocks>),
+    Without,
+}
+
+/// The partitions a round looks up at once of those it is about to probe.
+const HELD_AHEAD: usize = 16;
+
 enum Search {
     Init,
     /// Read the redo rows, before the query's first round, unless rows held under another snapshot
@@ -2729,6 +2750,9 @@ enum Search {
     /// then the rows maintenance is to redo, `redo` once they are taken: a row in progress, and
     /// whether it is one of those, whose row the table may no longer have.
     Rerank { candidates: VecDeque<i64>, rowid: Option<(i64, bool)>, redo: Option<VecDeque<i64>> },
+    /// Score exactly, from the table, each row of the ids the query names, `ids` being those left
+    /// and `walk` the walk over the rows of the first of them: the index is not read.
+    Exact { ids: VecDeque<u64>, walk: Walk },
 }
 
 /// An entry a pack read: where it was, the centroid version it was coded against, its code.
@@ -3247,7 +3271,41 @@ impl Filter {
     }
 }
 
+/// The patterns that name the rows a query may answer with come before this one.
+const AMONG_PATTERNS: i64 = 2;
+
+/// The most ids a query names whose rows it scores one by one from the table, exactly, probing no
+/// partition for them. Measured on 171,331 vectors of 768 dimensions: a row scored from the table
+/// costs 1.7 microseconds with the table in the page cache and 5.3 with a page cache of 32 MiB,
+/// and a probed round among named rows 1.4 milliseconds for the nearest 10, so the two meet near
+/// 800 rows and near 270.
+const EXACT_ROWS: usize = 256;
+/// A process-wide limit for measurement sweeps ([`EXACT_ROWS`]); `usize::MAX` leaves the index's own.
+#[doc(hidden)]
+pub static EXACT_OVERRIDE: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// The reserve partitions in a row, nearest first, of those holding rows the query may answer
+/// with, that add nothing to a round's kept estimates before the round stops probing, filtered or not. The rows a query names can lie anywhere from evenly through the index to all in a few
+/// partitions, so no count of screened rows fits both; the partitions' own yield does.
+/// Measured on 171,331 vectors of 768 dimensions in 1,656 partitions, 50 queries, refine 2, recall
+/// of the exact answer among every row, a fifth, a twentieth and a hundredth of them spread
+/// evenly, a twentieth written in a run, a tenth lying together, and 2,000 in two places:
+/// for the nearest 100, at 64 from 0.9908, at 128 from 0.9954, at 256 from 0.9988;
+/// for the nearest 10, at 64 from 0.9760, at 128 from 0.9860, at 256 from 0.9940.
+const PATIENCE: usize = 128;
+/// An index of few partitions stops sooner: at one in this many of its live partitions, and at
+/// no fewer than [`PATIENCE_LEAST`], so a small index is not probed whole for every query.
+const PATIENCE_SHARE: usize = 8;
+const PATIENCE_LEAST: usize = 8;
+/// The fewest admitted rows such a run of partitions must have held between them.
+const QUIET_ROWS: usize = 256;
+/// A process-wide patience for measurement sweeps ([`PATIENCE`]); zero leaves the index's own.
+#[doc(hidden)]
+pub static PATIENCE_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+
 struct Query {
+    /// The rows the query may answer with, where a `rowid_among` blob says: a member outside them
+    /// costs one test of its rowid, and nothing else of it is read.
+    allow: Option<Among>,
     vector: Vec<f32>,
     /// The query as the engine's vector, for the exact rerank.
     asked: Vector<'static>,
@@ -3278,19 +3336,36 @@ struct Query {
     /// the end of its screens, kept to be reused from probe to probe.
     screens: Vec<Screen>,
     screened: Vec<(f64, usize)>,
-    /// The entries the round has screened, and how many an unfiltered round screens before it stops
-    /// probing: `cover` times the rows it asks for. The partitions past its first `nprobes`, nearest
-    /// first, wait in `reserve` until the probed ones hold too few.
+    /// The entries the round has screened. The partitions past its first `nprobes`, nearest first,
+    /// wait in `reserve` while the probed ones still yield.
     scanned: std::cell::Cell<usize>,
+    /// The screened entries among the rows the query may answer with.
+    admitted: std::cell::Cell<usize>,
+    /// The estimates the round has kept; the rows it had admitted and the estimates it had kept at
+    /// its last reserve probe; and the reserve probes in a row since that admitted rows and kept
+    /// none of them, with the rows it had admitted when they began: the round stops at its patience
+    /// of them that admitted [`Query::quiet_rows`] between them.
+    entered: usize,
+    before: (usize, usize),
+    quiet: (usize, usize),
+    /// Whether the round left no row it may answer with unread, having probed its whole reserve
+    /// or met every row it names.
+    exhausted: bool,
+    /// A measurement sweep's count of screened rows at which the round stops; zero for the index's
+    /// own rule.
     cover: usize,
     reserve: VecDeque<i64>,
-    /// The partitions the round probed before its reserve, and the live ones, from which the first
-    /// covering probe estimates the index's rows; `cover` is set then, zero until.
-    first_probes: usize,
+    /// The index's live partitions, which the round's patience is a share of.
     live_partitions: usize,
 }
 
 impl Query {
+    /// The admitted rows a run of partitions that kept nothing must have held before the round
+    /// stops on it: where the rows named lie thin, a partition holds too few to say much.
+    fn quiet_rows(&self) -> usize {
+        QUIET_ROWS.max(self.keep.saturating_mul(2))
+    }
+
     fn bar(&self) -> f64 {
         match self.estimates.peek() {
             Some(worst) if self.estimates.len() >= self.keep => -worst.0,
@@ -4069,15 +4144,29 @@ impl IndexMethodCursor for IvfRqCursor {
         if matches!(self.search, Search::Init) {
             let _timer = timer(&INIT_NANOS);
             // A negative LIMIT asks for every row.
-            let limit = values[2].get_value().as_int().ok_or_else(|| error("limit must be an integer"))?;
+            let among = values[0].get_value().as_int().is_some_and(|pattern| pattern < AMONG_PATTERNS);
+            let allow = match among.then(|| values[2].get_value().as_ref()) {
+                // No row is among NULL.
+                Some(ValueRef::Null) => {
+                    self.answer.clear();
+                    return Ok(IOResult::Done(false));
+                }
+                // A blob that leaves no row out filters nothing.
+                Some(ValueRef::Blob(blob)) => Some(Among::new(blob)?).filter(|among| !among.every()),
+                Some(_) => return Err(error("rowid_among: the rows must be a blob")),
+                None => None,
+            };
+            // The captured values after the vector: the rowids where the query names them, then the limit.
+            let after = 2 + usize::from(among);
+            let limit = values[after].get_value().as_int().ok_or_else(|| error("limit must be an integer"))?;
             let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-            if limit == 0 {
+            if limit == 0 || allow.as_ref().and_then(Among::named).is_some_and(|rows| rows.is_empty()) {
                 self.answer.clear();
                 return Ok(IOResult::Done(false));
             }
             let vector = dense(values[1].get_value().to_blob())?;
             // The planner passes a filtered query one more value, 1, after the captured ones.
-            let filtered = values.get(3).and_then(|v| v.get_value().as_int()) == Some(1);
+            let filtered = values.get(after + 1).and_then(|v| v.get_value().as_int()) == Some(1);
             let rotation = self.rotation(vector.len());
             let rotated = rotation.apply(&vector);
             let sum = rotated.iter().map(|x| *x as f64).sum();
@@ -4086,6 +4175,7 @@ impl IndexMethodCursor for IvfRqCursor {
             let scan = ScanTable::new(&rotated);
             let asked = Vector::from_slice_owned(values[1].get_value().to_blob().ok_or_else(|| error("query is not a vector"))?)?;
             self.query = Some(Query {
+                allow,
                 vector,
                 asked,
                 rotated,
@@ -4103,9 +4193,13 @@ impl IndexMethodCursor for IvfRqCursor {
                 screens: Vec::new(),
                 screened: Vec::new(),
                 scanned: std::cell::Cell::new(0),
+                admitted: std::cell::Cell::new(0),
+                entered: 0,
+                before: (0, 0),
+                quiet: (0, 0),
+                exhausted: false,
                 cover: 0,
                 reserve: VecDeque::new(),
-                first_probes: 0,
                 live_partitions: 0,
             });
             self.filter = filtered.then(|| Filter { limit, round: 0, probed_all: false, whole: false, reach: f64::INFINITY, given: HashSet::new(), accepted: BinaryHeap::new() });
@@ -4165,7 +4259,7 @@ impl IndexMethodCursor for IvfRqCursor {
         let selectivity = context.filter_selectivity?;
         let rows = context.base_table_rows.max(1.0);
         let partitions = trained_partitions(rows as usize) as f64;
-        let limit = context.arguments.get(1).and_then(literal_rows).unwrap_or(ASSUMED_LIMIT).clamp(1.0, rows);
+        let limit = context.arguments.get(1 + usize::from((context.pattern_idx as i64) < AMONG_PATTERNS)).and_then(literal_rows).unwrap_or(ASSUMED_LIMIT).clamp(1.0, rows);
         let wanted = (limit / selectivity.max(1.0 / rows)).min(rows);
         let (mut asked, mut probes, mut cost) = (limit, self.nprobes as f64, 0.0);
         loop {
@@ -4312,6 +4406,26 @@ impl IvfRqCursor {
         query.keep = refine.saturating_mul(query.limit);
         query.estimates.clear();
         query.results.clear();
+        query.dead.clear();
+        query.exhausted = false;
+        if let Some(named) = query.allow.as_ref().and_then(Among::named) {
+            let exact = match EXACT_OVERRIDE.load(Ordering::Relaxed) {
+                usize::MAX => EXACT_ROWS,
+                n => n,
+            };
+            // Few enough that no estimate would spare a table read worth its probes: each named
+            // row's vector is read from the table, one that has none passed over.
+            if named.len() <= exact.max(query.keep) as u64 && named.iter().all(|id| query.allow.as_ref().is_some_and(|allow| allow.rowids(id).is_some())) {
+                query.exhausted = true;
+                if let Some(filter) = self.filter.as_mut() {
+                    filter.probed_all = false;
+                    // Every named row is in reach: one round gives them all out.
+                    query.limit = usize::MAX;
+                }
+                self.answer.clear();
+                return Ok(Search::Exact { ids: named.iter().collect(), walk: Walk::Seek });
+            }
+        }
         let mut probed_all = true;
         let probes: VecDeque<i64> = if self.model.centroids.is_empty() {
             VecDeque::from([0])
@@ -4329,13 +4443,14 @@ impl IvfRqCursor {
             // as far from the query as the rows it asks for lie, where a fixed probe count would
             // leave the farther ones out and give back the nearest of too few.
             query.scanned.set(0);
+            query.admitted.set(0);
+            (query.entered, query.before, query.quiet) = (0, (0, 0), (0, 0));
             query.reserve.clear();
             query.cover = 0;
-            if self.filter.is_none() && !probed_all {
-                // A sweep's cover is fixed; the index's own is set at the first covering probe, once
-                // the first probes show how many rows a partition holds.
-                query.cover = query.wanted.saturating_mul(COVER_OVERRIDE.load(Ordering::Relaxed));
-                query.first_probes = ranked.len();
+            // A round among named rows goes on past its first probes as well, whatever else filters
+            // it, while its partitions still yield.
+            if (self.filter.is_none() || query.allow.is_some()) && !probed_all {
+                query.cover = query.limit.saturating_mul(COVER_OVERRIDE.load(Ordering::Relaxed));
                 query.live_partitions = probeable;
                 let first: FxHashSet<i64> = ranked.iter().map(|(_, p)| *p).collect();
                 query.reserve = self
@@ -4501,6 +4616,39 @@ impl IvfRqCursor {
                     }
                     self.search = Search::Probe { probes, partition, walk, end, blocks, rows };
                 }
+                Search::Exact { mut ids, mut walk } => {
+                    let _timer = timer(&RERANK_NANOS);
+                    let query = self.query.as_mut().ok_or_else(|| error("query state absent"))?;
+                    let main = self.main.as_mut().ok_or_else(|| error("table cursor must be open"))?;
+                    let column = self.configuration.columns[0].pos_in_table;
+                    while let Some(&id) = ids.front() {
+                        let (start, end) = query.allow.as_ref().and_then(|allow| allow.rowids(id)).ok_or_else(|| error("an exact round names rows a walk can reach"))?;
+                        let rowid = match walk_held(main, start, end, &mut walk)? {
+                            IOResult::Done(rowid) => rowid,
+                            IOResult::IO(io) => {
+                                self.search = Search::Exact { ids, walk };
+                                return Ok(IOResult::IO(io));
+                            }
+                        };
+                        let Some(rowid) = rowid else {
+                            ids.pop_front();
+                            walk = Walk::Seek;
+                            continue;
+                        };
+                        #[cfg(any(test, feature = "test_helper"))]
+                        TABLE_READS.with(|count| count.set(count.get() + 1));
+                        // A row without a vector is passed over.
+                        if let Some(ValueRef::Blob(bytes)) = ImmutableRecordRef::from_bin_record(held_payload(main)?).get_value_opt(column) {
+                            let distance = operations::distance_dot::vector_distance_dot(&Vector::from_slice_owned(bytes)?, &query.asked)?;
+                            query.results.push(Ordered(distance, rowid));
+                            if query.results.len() > query.limit {
+                                query.results.pop();
+                            }
+                        }
+                    }
+                    main.set_forward_bound(None);
+                    self.search = Search::Rerank { candidates: VecDeque::new(), rowid: None, redo: Some(VecDeque::new()) };
+                }
                 Search::Rerank { mut candidates, rowid, mut redo } => {
                     let _timer = timer(&RERANK_NANOS);
                     let rerank = match RERANK_OVERRIDE.load(Ordering::Relaxed) {
@@ -4511,7 +4659,12 @@ impl IvfRqCursor {
                     if candidates.is_empty() && rowid.is_none() && redo.is_none() && !query.estimates.is_empty() {
                         let estimates = std::mem::take(&mut query.estimates);
                         match rerank {
-                            true => candidates = estimates.into_iter().map(|o| o.1).collect(),
+                            // In rowid order, so the table's pages are read in theirs.
+                            true => {
+                                let mut rowids: Vec<i64> = estimates.into_iter().map(|o| o.1).collect();
+                                rowids.sort_unstable();
+                                candidates = rowids.into();
+                            }
                             // The best estimates are the answer, at their estimated distances.
                             false => {
                                 for estimate in estimates {
@@ -4525,7 +4678,10 @@ impl IvfRqCursor {
                     }
                     let current = match rowid.or_else(|| candidates.pop_front().map(|c| (c, false))) {
                         Some(current) => Some(current),
-                        None => redo.get_or_insert_with(|| query.pending.iter().copied().collect()).pop_front().map(|c| (c, true)),
+                        None => redo
+                            .get_or_insert_with(|| query.pending.iter().copied().filter(|rowid| query.allow.as_ref().is_none_or(|allow| allow.has(*rowid))).collect())
+                            .pop_front()
+                            .map(|c| (c, true)),
                     };
                     let Some((current, redone)) = current else {
                         let mut results: Vec<Ordered> = std::mem::take(&mut query.results).into_vec();
@@ -4539,7 +4695,7 @@ impl IvfRqCursor {
                         if let Some(filter) = self.filter.as_mut() {
                             // A round that probed every live partition and kept fewer rows than it
                             // asked for kept every row of the index.
-                            filter.whole = filter.probed_all && short;
+                            filter.whole = (filter.probed_all || query.exhausted) && short;
                             filter.reach = reach;
                             self.answer.retain(|(rowid, _)| !filter.given.contains(rowid));
                             if self.answer.is_empty() && !filter.whole && !filter.settled(None) {
@@ -4600,43 +4756,101 @@ impl IvfRqCursor {
     /// must be read from pages; with none left, the rerank.
     fn next_probe(&mut self, mut probes: VecDeque<i64>) -> Result<Search> {
         let dims = self.query.as_ref().map_or(0, |q| q.rotated.len());
-        let mut next = probes.pop_front().or_else(|| self.covering_probe()).map(|p| (p, self.held(p)));
-        while let Some((partition, held)) = next.take() {
+        // The partitions about to be probed, with what is held of each: the round's first probes,
+        // taken from `probes`, and then its reserve's nearest, left in the reserve until
+        // [`Self::covering_probe`] takes each.
+        let (mut first, mut reserved) = (VecDeque::with_capacity(HELD_AHEAD), VecDeque::with_capacity(HELD_AHEAD));
+        while !self.met_all() {
+            if first.is_empty() && !probes.is_empty() {
+                let ahead = probes.len().min(HELD_AHEAD);
+                self.held_each(probes.drain(..ahead), &mut first);
+            }
+            let (partition, held) = match first.pop_front() {
+                Some(probe) => probe,
+                None => {
+                    let Some(partition) = self.covering_probe() else {
+                        break;
+                    };
+                    if reserved.front().is_none_or(|(ahead, _)| *ahead != partition) {
+                        reserved.clear();
+                        let reserve = self.query.as_ref().map(|query| query.reserve.iter().copied().take(HELD_AHEAD - 1).collect::<Vec<_>>());
+                        self.held_each(std::iter::once(partition).chain(reserve.into_iter().flatten()), &mut reserved);
+                    }
+                    reserved.pop_front().ok_or_else(|| error("a probe was not looked up"))?
+                }
+            };
             #[cfg(any(test, feature = "test_helper"))]
             PROBES.with(|count| count.set(count.get() + 1));
-            let Some((rows, blocks)) = held else {
-                let (_, end) = rows_from(partition, PART_ROW)?;
-                return Ok(Search::Probe { probes, partition, walk: Walk::Seek, end, blocks: Blocks::Unread, rows: None });
+            let (rows, blocks) = match held {
+                Held::Rows(rows, blocks) => (rows, blocks),
+                Held::Without => continue,
+                Held::Unread => {
+                    // The first probes looked up past this one are still to be made.
+                    for (ahead, _) in first.into_iter().rev() {
+                        probes.push_front(ahead);
+                    }
+                    let (_, end) = rows_from(partition, PART_ROW)?;
+                    return Ok(Search::Probe { probes, partition, walk: Walk::Seek, end, blocks: Blocks::Unread, rows: None });
+                }
             };
-            next = probes.pop_front().map(|p| (p, self.held(p)));
-            if let Some((_, Some((_, ahead)))) = &next {
+            if let Some((_, Held::Rows(_, ahead))) = first.front().or(reserved.front()) {
                 ahead.prefetch(dims);
             }
             self.score_held(partition, &rows, &blocks)?;
-            if next.is_none() {
-                next = self.covering_probe().map(|p| (p, self.held(p)));
-            }
         }
         Ok(Search::Rerank { candidates: VecDeque::new(), rowid: None, redo: None })
     }
 
-    /// The next partition an unfiltered round that has screened fewer than its cover probes: the
-    /// nearest of its reserve.
+    /// Whether the round has screened every row the query names: a named row has one live code,
+    /// and the stale copies and the rows to redo are the only others a probe can have counted.
+    fn met_all(&mut self) -> bool {
+        let Some(query) = self.query.as_mut() else {
+            return false;
+        };
+        let Some(named) = query.allow.as_ref().and_then(Among::rows) else {
+            return false;
+        };
+        let met = query.admitted.get() as u64 >= named + (query.dead.len() + query.pending.len()) as u64;
+        query.exhausted |= met;
+        met
+    }
+
+    /// The next partition a round probes past its first: the nearest of its reserve, while an
+    /// unfiltered round has screened fewer rows than its cover, and a round among named rows has
+    /// not yet met [`PATIENCE`] partitions in a row that added nothing.
     fn covering_probe(&mut self) -> Option<i64> {
         let query = self.query.as_mut()?;
         if query.reserve.is_empty() {
             return None;
         }
-        if query.cover == 0 {
-            // The index's rows, from the rows its first probes held per partition.
-            let rows = query.scanned.get() as f64 * query.live_partitions as f64 / query.first_probes.max(1) as f64;
-            let cover = COVER * (rows / COVER_ROWS).max(1.0).powf(COVER_GROWTH);
-            query.cover = (query.wanted as f64 * cover).ceil() as usize;
+        // A sweep's fixed cover: the round stops once it has screened that many rows.
+        if query.cover != 0 {
+            if query.scanned.get() >= query.cover {
+                return None;
+            }
+        } else {
+            let patience = match PATIENCE_OVERRIDE.load(Ordering::Relaxed) {
+                0 => (query.live_partitions / PATIENCE_SHARE).clamp(PATIENCE_LEAST, PATIENCE),
+                n => n,
+            };
+            // The rows the round may answer with, of those it has screened: a partition that held
+            // none of them says nothing of the next.
+            let admitted = match query.allow {
+                Some(_) => query.admitted.get(),
+                None => query.scanned.get(),
+            };
+            let now = (admitted, query.entered);
+            if query.estimates.len() >= query.keep && now.0 != query.before.0 {
+                query.quiet = if now.1 == query.before.1 { (query.quiet.0 + 1, query.quiet.1) } else { (0, now.0) };
+                if query.quiet.0 >= patience && now.0 - query.quiet.1 >= query.quiet_rows() {
+                    return None;
+                }
+            }
+            query.before = now;
         }
-        if query.scanned.get() >= query.cover {
-            return None;
-        }
-        query.reserve.pop_front()
+        let next = query.reserve.pop_front();
+        query.exhausted |= query.reserve.is_empty();
+        next
     }
 
     /// The rows with redo rows held under another snapshot, when they serve this cursor's.
@@ -4651,18 +4865,46 @@ impl IvfRqCursor {
         Some(rows.clone())
     }
 
-    /// The rows held for `partition` and its blocks, held under their version, when the rows serve
-    /// this cursor's snapshot, so the partition is scored from memory, reading no page.
-    fn held(&self, partition: i64) -> Option<(Arc<HeldRows>, Arc<HeldBlocks>)> {
-        let sharing = self.sharing.as_ref()?;
-        let snapshot = sharing.snapshot?;
-        let mut shared = self.shared.lock().expect("index state");
-        let rows = shared.cache.rows.get(&partition).cloned()?;
-        if !sharing.writes.lock().expect("index writes").serves(partition, rows.snapshot, snapshot, || sharing.clock.now()) {
-            return None;
+    /// For each of `partitions`, the rows held for it and its blocks, held under their version,
+    /// when the rows serve this cursor's snapshot, so the partition is scored from memory, reading
+    /// no page: all looked up under one taking of the index's state and of its writes. A held
+    /// partition none of whose members the query may answer with is found [`Held::Without`], and
+    /// counts as no probe of its blocks.
+    fn held_each(&self, partitions: impl Iterator<Item = i64>, into: &mut VecDeque<(i64, Held)>) {
+        let Some((sharing, snapshot)) = self.sharing.as_ref().and_then(|sharing| Some((sharing, sharing.snapshot?))) else {
+            into.extend(partitions.map(|partition| (partition, Held::Unread)));
+            return;
+        };
+        let at = into.len();
+        {
+            let shared = self.shared.lock().expect("index state");
+            let mut writes = sharing.writes.lock().expect("index writes");
+            into.extend(partitions.map(|partition| {
+                let held = shared.cache.rows.get(&partition).filter(|rows| writes.serves(partition, rows.snapshot, snapshot, || sharing.clock.now())).and_then(|rows| {
+                    let (blocks, _) = shared.cache.entries.get(&(partition, rows.version))?;
+                    Some(Held::Rows(rows.clone(), blocks.clone()))
+                });
+                (partition, held.unwrap_or(Held::Unread))
+            }));
         }
-        let blocks = shared.cache.get(partition, rows.version)?;
-        Some((rows, blocks))
+        // Tested against the rows the query may answer with while neither lock is held.
+        if let Some(allow) = self.query.as_ref().and_then(|query| query.allow.as_ref()) {
+            for (_, held) in into.iter_mut().skip(at) {
+                if let Held::Rows(rows, blocks) = held {
+                    let admitted = blocks.unlisted || blocks.rowids.iter().any(|rowid| allow.has(*rowid)) || rows.tail.iter().any(|(key, ..)| allow.has(key & ((1 << ROWID_BITS) - 1)));
+                    if !admitted {
+                        *held = Held::Without;
+                    }
+                }
+            }
+        }
+        // Those to be scored are now the most recently probed.
+        let mut shared = self.shared.lock().expect("index state");
+        for (partition, held) in into.iter().skip(at) {
+            if let Held::Rows(rows, _) = held {
+                shared.cache.get(*partition, rows.version);
+            }
+        }
     }
 
     fn score_held(&mut self, partition: i64, rows: &HeldRows, blocks: &HeldBlocks) -> Result<()> {
@@ -6046,6 +6288,20 @@ fn screen_block(query: &Query, payload: &[u8], centre: f64, screens: &mut Vec<Sc
         tally(&SCANNED, members);
         let scanned = members >= SCAN_MEMBERS;
         let mut screen = Screen { sums: [0; GROUP], gains: [0.0; GROUP], slacks: [0.0; GROUP], left: u32::MAX >> (GROUP - members), scanned };
+        // Among named rows, a member outside them is dropped before anything of it is read but
+        // its rowid, and a group holding none of them is not scanned at all.
+        if let Some(allow) = &query.allow {
+            for slot in 0..members {
+                if !allow.has(i64_at(payload, layout.rowids() + 8 * (first + slot))) {
+                    screen.left &= !(1 << slot);
+                }
+            }
+            query.admitted.set(query.admitted.get() + screen.left.count_ones() as usize);
+            if screen.left == 0 {
+                screens.push(screen);
+                continue;
+            }
+        }
         for slot in 0..members {
             screen.gains[slot] = f32_at(payload, layout.gains() + 4 * (first + slot));
             screen.slacks[slot] = f32_at(payload, layout.slacks() + 4 * (first + slot));
@@ -6135,9 +6391,15 @@ fn refine_block(query: &mut Query, payload: &[u8], centre: f64, source: Location
             let extra = &payload[layout.extras() + n * layout.extra_bytes()..][..layout.extra_bytes()];
             let lower = lower_product(&query.rotated, &extra[4..]);
             let estimate = centre + f32_at(extra, 0) as f64 * refined_product(signed, lower, query.sum);
-            query.estimates.push(Ordered(-estimate, rowid));
-            if query.estimates.len() > query.keep {
-                query.estimates.pop();
+            // Kept only where it is among the `keep` best so far: an entry the 1-bit bound let
+            // through and the 7-bit estimate turns away changes nothing.
+            let entry = Ordered(-estimate, rowid);
+            if query.estimates.len() < query.keep {
+                query.estimates.push(entry);
+                query.entered += 1;
+            } else if let Some(mut worst) = query.estimates.peek_mut().filter(|worst| entry < **worst) {
+                *worst = entry;
+                query.entered += 1;
             }
             bound.bar = query.bar();
         }
@@ -6556,6 +6818,7 @@ mod tests {
         let rotated = rotation.apply(q);
         let length = rotated.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
         Query {
+            allow: None,
             vector: q.to_vec(),
             asked: Vector::from_f32(q.to_vec()),
             sum: rotated.iter().map(|x| *x as f64).sum(),
@@ -6573,9 +6836,13 @@ mod tests {
             screens: Vec::new(),
             screened: Vec::new(),
                 scanned: std::cell::Cell::new(0),
+                admitted: std::cell::Cell::new(0),
+                entered: 0,
+                before: (0, 0),
+                quiet: (0, 0),
+                exhausted: false,
                 cover: 0,
                 reserve: VecDeque::new(),
-                first_probes: 0,
                 live_partitions: 0,
         }
     }

@@ -2681,6 +2681,34 @@ Not done: the other index methods take no bound (`fts`, `ivf_rq`, `path_trie` re
 checkpoint of single trees after a merge (a checkpoint is the database's, and the log replicator's
 cut applies to all of it).
 
+### `fts_ceiling` and the `length_scale` index option
+2026-12-05. `core/index_method/fts/mod.rs` (`FtsCursor::query_ceiling`, `Lengthened`), with the
+function's name in `core/function.rs`, `core/functions/builtin.rs`, `core/util.rs`,
+`core/translate/expr/translator.rs` and `core/vdbe/execute.rs`. For the store's fused recall
+(`cognition/next/rank`), which weighs the keyword search by how much of the question its best hit
+holds and measured better with other BM25 constants than tantivy's.
+- **`fts_ceiling(cols, ?query)`**, query pattern 9 (the inspection pattern moves to 10):
+  `SELECT fts_ceiling(text, ?1) AS ceiling FROM t ORDER BY ceiling DESC LIMIT 1` gives one row,
+  the most any document could score for the query: the sum over its term clauses of the term's
+  BM25 weight (`Bm25Weight::max_score`), which a document reaches as the term's frequency in it
+  grows. A term no document holds adds nothing. The statistics are the index's own, as
+  `fts_score`'s. A hit's score divided by it is the share of the query the hit holds. Before it the
+  store asked one top-1 search per question word: 2 to 9 ms a question against 0.2 to 0.8 ms.
+- **`WITH (length_scale = c)`**, a number from 0.01 to 100, default 1 (tantivy's scoring,
+  unchanged). tantivy fixes BM25's k1 at 1.2 and b at 0.75 as private constants and normalizes a
+  term's frequency by `k1 * (1 - b + b * length / average)`. Every weight the index builds takes
+  its statistics through `Lengthened`, which multiplies the average document length by `c`: the
+  constant part stays 0.3 and the length part is divided by `c`, which is the scoring of
+  k1 = 0.3 + 0.9 / c and b = (0.9 / c) / k1. At 3 that is k1 0.6 and b 0.5. Measured in
+  `cognition/next/bench/examples/recall_lab` (exact legs, fused nDCG@10 on SciFact, NFCorpus,
+  FiQA, TREC-COVID, LoCoMo turns): 0.843 / 0.379 / 0.355 / 0.808 / 0.531 at tantivy's constants,
+  0.840 / 0.380 / 0.371 / 0.830 / 0.560 at 0.6 and 0.5, 0.843 / 0.381 / 0.375 / 0.833 / 0.558 at
+  Lucene's 0.9 and 0.4, which no scale reaches.
+Tests (`tests/integration/index_method/fts_filtered.rs`):
+`the_ceiling_is_the_sum_of_the_terms_weights_and_bounds_every_score`,
+`length_scale_divides_the_length_part_of_the_normalization` (scores against the formula at 1 and
+at 3, and an out-of-range scale refused).
+
 ## Taken upstream
 
 ### Lost wakeup in `Completion::set_waker`

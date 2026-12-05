@@ -613,6 +613,9 @@ pub enum FtsFunc {
     /// fts_filtered_population(col1, ..., filter): the count (and the sum
     /// column's sum) of the documents a JSON filter admits
     FilteredPopulation,
+    /// fts_ceiling(col1, ..., query): the most any document could score for
+    /// the query, each of its terms found at BM25's saturation
+    Ceiling,
     /// fts_segments(col1, ..., probe): an inspection report of the index's
     /// visible segments (inspection builds only)
     Segments,
@@ -635,6 +638,7 @@ impl FtsFunc {
             | Self::Match
             | Self::FilteredScore
             | Self::FilteredPopulation
+            | Self::Ceiling
             | Self::Segments => &[-1],
         }
     }
@@ -648,6 +652,7 @@ impl Display for FtsFunc {
             Self::Match => "fts_match",
             Self::FilteredScore => "fts_filtered_score",
             Self::FilteredPopulation => "fts_filtered_population",
+            Self::Ceiling => "fts_ceiling",
             Self::Segments => "fts_segments",
             Self::Highlight => "fts_highlight",
         };

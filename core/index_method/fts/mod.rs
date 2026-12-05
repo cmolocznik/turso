@@ -852,6 +852,9 @@ pub struct FtsIndexAttachment {
     /// (min_gram, max_gram) for the ngram tokenizer, from the WITH clause
     /// `min_gram`/`max_gram` keys. [DEFAULT_NGRAM_WINDOW] unless configured.
     ngram_window: (usize, usize),
+    /// What BM25's average document length is multiplied by, from the WITH clause
+    /// `length_scale` key (see [`Lengthened`]); 1 unless configured.
+    length_scale: f32,
     shared: Arc<FtsShared>,
 }
 
@@ -878,7 +881,38 @@ pub const SUPPORTED_WITH_KEYS: &[&str] = &[
     "interval_field",
     "sum_field",
     "tie_field",
+    "length_scale",
 ];
+
+/// A statistics provider whose average document length is `scale` times its inner one's.
+///
+/// tantivy's BM25 fixes k1 at 1.2 and b at 0.75 and normalizes a term's frequency by
+/// `k1 * (1 - b + b * length / average)`. Scaling the average by `c` leaves the constant part
+/// at 0.3 and divides the length part by `c`: the scoring of k1 = 0.3 + 0.9 / c and
+/// b = (0.9 / c) / k1. At 3 that is k1 0.6, b 0.5.
+struct Lengthened<'a> {
+    inner: &'a dyn tantivy::query::Bm25StatisticsProvider,
+    scale: f32,
+}
+
+impl tantivy::query::Bm25StatisticsProvider for Lengthened<'_> {
+    fn total_num_tokens(&self, field: Field) -> tantivy::Result<u64> {
+        let tokens = self.inner.total_num_tokens(field)?;
+        Ok(if self.scale == 1.0 {
+            tokens
+        } else {
+            (tokens as f64 * f64::from(self.scale)).round() as u64
+        })
+    }
+
+    fn total_num_docs(&self) -> tantivy::Result<u64> {
+        self.inner.total_num_docs()
+    }
+
+    fn doc_freq(&self, term: &Term) -> tantivy::Result<u64> {
+        self.inner.doc_freq(term)
+    }
+}
 
 /// Ngram window used when `min_gram`/`max_gram` are not given.
 pub const DEFAULT_NGRAM_WINDOW: (usize, usize) = (2, 3);
@@ -1143,6 +1177,24 @@ impl FtsIndexAttachment {
             )));
         }
 
+        let length_scale = match parameters.get(UncasedStr::new("length_scale")) {
+            None => 1.0,
+            Some(value) => {
+                let scale = match value {
+                    Value::Numeric(crate::numeric::Numeric::Integer(i)) => *i as f64,
+                    Value::Numeric(crate::numeric::Numeric::Float(f)) => f64::from(*f),
+                    Value::Text(text) => text.as_str().trim().parse().unwrap_or(f64::NAN),
+                    _ => f64::NAN,
+                };
+                if !(scale.is_finite() && (0.01..=100.0).contains(&scale)) {
+                    return Err(LimboError::ParseError(
+                        "FTS length_scale is a number from 0.01 to 100".into(),
+                    ));
+                }
+                scale as f32
+            }
+        };
+
         // Parse field weights from WITH clause: weights='body=2.0,title=1.0'
         let field_weights = if let Some(weights_value) = parameters.get(UncasedStr::new("weights"))
         {
@@ -1269,6 +1321,7 @@ impl FtsIndexAttachment {
             patterns,
             field_weights,
             ngram_window,
+            length_scale,
             shared: Arc::new(FtsShared::default()),
         })
     }
@@ -1331,7 +1384,11 @@ fn query_pattern_sql(cfg: &IndexMethodConfiguration) -> Vec<String> {
             "SELECT fts_filtered_population({cols}, ?1) as population FROM {table} ORDER BY population DESC LIMIT ?"
         ),
     ];
-    // 9 (inspection builds only): the visible segments, their tombstones, and whether a term is
+    // 9: the most any document could score for a query, one row.
+    patterns.push(format!(
+        "SELECT fts_ceiling({cols}, ?1) as ceiling FROM {table} ORDER BY ceiling DESC LIMIT ?"
+    ));
+    // 10 (inspection builds only): the visible segments, their tombstones, and whether a term is
     // in any term dictionary.
     #[cfg(any(test, feature = "fts_inspect"))]
     patterns.push(format!(
@@ -1481,6 +1538,7 @@ impl IndexMethodAttachment for FtsIndexAttachment {
             || name
                 .as_str()
                 .eq_ignore_ascii_case("fts_filtered_population")
+            || name.as_str().eq_ignore_ascii_case("fts_ceiling")
             || name.as_str().eq_ignore_ascii_case("fts_segments")
         {
             1
@@ -1546,7 +1604,8 @@ pub(crate) const FTS_PATTERN_MATCH_LIMIT: i64 = 5;
 pub(crate) const FTS_PATTERN_MATCH: i64 = 6;
 pub(crate) const FTS_PATTERN_FILTERED_SCORE: i64 = 7;
 pub(crate) const FTS_PATTERN_FILTERED_POPULATION: i64 = 8;
-pub(crate) const FTS_PATTERN_SEGMENTS: i64 = 9;
+pub(crate) const FTS_PATTERN_CEILING: i64 = 9;
+pub(crate) const FTS_PATTERN_SEGMENTS: i64 = 10;
 
 /// A `rowid_among` blob names few of a segment's documents when it names at
 /// most one in this many of them: the query then visits the named documents
@@ -1825,6 +1884,8 @@ pub struct FtsCursor {
     identity_lo_field: Field,
     /// (min_gram, max_gram) window for the ngram tokenizer
     ngram_window: (usize, usize),
+    /// The index's `length_scale`.
+    length_scale: f32,
     indexed_fields: Vec<(IndexColumn, Field)>,
     /// What each index column is, in index column order
     roles: Vec<ColumnRole>,
@@ -1910,6 +1971,8 @@ pub struct FtsCursor {
     current_pattern: i64,
     /// The row of a population query.
     population_row: Option<Vec<u8>>,
+    /// The row of a ceiling query.
+    ceiling_row: Option<f64>,
 }
 
 impl FtsCursor {
@@ -1934,6 +1997,7 @@ impl FtsCursor {
             identity_hi_field: attachment.identity_hi_field,
             identity_lo_field: attachment.identity_lo_field,
             ngram_window: attachment.ngram_window,
+            length_scale: attachment.length_scale,
             indexed_fields,
             roles: attachment.roles.clone(),
             filter_fields: attachment.filter_fields.clone(),
@@ -1979,6 +2043,7 @@ impl FtsCursor {
             hit_pos: 0,
             current_pattern: FTS_PATTERN_SCORE,
             population_row: None,
+            ceiling_row: None,
         }
     }
 
@@ -2209,6 +2274,10 @@ impl FtsCursor {
                 Some(counted) => (counted, counted.documents),
                 None => (searcher, searcher.num_docs()),
             };
+        let statistics = &Lengthened {
+            inner: statistics,
+            scale: self.length_scale,
+        };
         let limit = bounded_query_limit(Some(limit), documents);
         if let Some(admitted) = &admitted {
             let population = Self::population_of(admitted, self.sum_field.is_some());
@@ -2783,6 +2852,59 @@ impl FtsCursor {
                 .to_string()
                 .into_bytes(),
         );
+        self.current_hits.clear();
+        self.current_hits.push((0.0, DocAddress::new(0, 0), 0));
+        self.hit_pos = 0;
+        Ok(true)
+    }
+
+    /// `fts_ceiling(cols, ?1 query)`: one row, the most any document could
+    /// score for the query: the sum over its term clauses of the term's BM25
+    /// weight, which a document reaches as the term's frequency in it grows.
+    /// A caller divides a hit's score by it to learn how much of the query
+    /// the hit holds. The statistics are the index's own, as `fts_score`'s,
+    /// and a term no document holds adds nothing.
+    fn query_ceiling(&mut self, values: &[Register]) -> Result<bool> {
+        // values: [pattern, query, limit, fields]
+        let query_str = match values.get(1).map(Register::get_value) {
+            Some(Value::Null) | None => return Ok(false),
+            Some(Value::Text(text)) => text.as_str().to_string(),
+            Some(other) => other.to_string(),
+        };
+        let fields = match values.get(3).map(Register::get_value) {
+            Some(Value::Text(fields)) => fields.as_str().to_string(),
+            _ => {
+                return Err(LimboError::InternalError(
+                    "FTS query_start: missing indexed fields".into(),
+                ))
+            }
+        };
+        let parser = self.selected_parser(&fields)?;
+        let query = parse_bounded_query(&parser, &query_str)?;
+        let searcher = self
+            .searcher
+            .as_ref()
+            .expect("FTS searcher initialized by query_start");
+        let mut ceiling = 0f64;
+        let mut failed = None;
+        query.query_terms(&mut |term, _| {
+            // A term no document holds is nothing the index could give the query.
+            match searcher.doc_freq(term) {
+                Ok(0) => return,
+                Ok(_) => {}
+                Err(error) => return failed = Some(error),
+            }
+            match tantivy::query::Bm25Weight::for_terms(searcher, std::slice::from_ref(term)) {
+                Ok(weight) => ceiling += f64::from(weight.max_score()),
+                Err(error) => failed = Some(error),
+            }
+        });
+        if let Some(error) = failed {
+            return Err(LimboError::InternalError(format!(
+                "FTS ceiling statistics error: {error}"
+            )));
+        }
+        self.ceiling_row = Some(ceiling);
         self.current_hits.clear();
         self.current_hits.push((0.0, DocAddress::new(0, 0), 0));
         self.hit_pos = 0;
@@ -4741,6 +4863,10 @@ impl IndexMethodCursor for FtsCursor {
         };
         self.current_pattern = pattern_idx;
         self.population_row = None;
+        self.ceiling_row = None;
+        if pattern_idx == FTS_PATTERN_CEILING {
+            return Ok(IOResult::Done(self.query_ceiling(values)?));
+        }
         if pattern_idx == FTS_PATTERN_FILTERED_SCORE {
             return Ok(IOResult::Done(self.query_filtered(values)?));
         }
@@ -4894,8 +5020,12 @@ impl IndexMethodCursor for FtsCursor {
             _ => None,
         };
         if let Some(scores_enabled) = streaming_scores {
+            let statistics = Lengthened {
+                inner: searcher,
+                scale: self.length_scale,
+            };
             let scoring = if scores_enabled {
-                EnableScoring::enabled_from_searcher(searcher)
+                EnableScoring::enabled_from_statistics_provider(&statistics, searcher)
             } else {
                 EnableScoring::disabled_from_searcher(searcher)
             };
@@ -4930,8 +5060,15 @@ impl IndexMethodCursor for FtsCursor {
         // scoring a single document. Walk the scorers and sort what actually
         // matched instead, so memory is proportional to the matches.
         if limit >= searcher.num_docs() as usize {
+            let statistics = Lengthened {
+                inner: searcher,
+                scale: self.length_scale,
+            };
             let weight = query
-                .weight(EnableScoring::enabled_from_searcher(searcher))
+                .weight(EnableScoring::enabled_from_statistics_provider(
+                    &statistics,
+                    searcher,
+                ))
                 .map_err(|e| LimboError::InternalError(format!("FTS query weight error: {e}")))?;
             for (segment_ord, segment_reader) in searcher.segment_readers().iter().enumerate() {
                 let mut scorer = weight
@@ -4965,9 +5102,13 @@ impl IndexMethodCursor for FtsCursor {
         }
 
         let top_docs = searcher
-            .search(
+            .search_with_statistics_provider(
                 &query,
                 &tantivy::collector::TopDocs::with_limit(limit).order_by_score(),
+                &Lengthened {
+                    inner: searcher,
+                    scale: self.length_scale,
+                },
             )
             .map_err(|e| LimboError::InternalError(format!("FTS search error: {e}")))?;
 
@@ -5023,6 +5164,16 @@ impl IndexMethodCursor for FtsCursor {
                 _ => {
                     Err(LimboError::InternalError("FTS: report column out of bounds".into()).into())
                 }
+            };
+        }
+        if self.current_pattern == FTS_PATTERN_CEILING {
+            return match (self.ceiling_row, idx) {
+                (Some(ceiling), 0) if self.hit_pos == 0 => {
+                    Ok(IOResult::Done(Value::from_f64(ceiling)))
+                }
+                _ => Err(
+                    LimboError::InternalError("FTS: ceiling column out of bounds".into()).into(),
+                ),
             };
         }
         if self.current_pattern == FTS_PATTERN_FILTERED_POPULATION {

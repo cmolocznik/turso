@@ -379,6 +379,8 @@ pub(crate) fn resolve_builtin_function_name(
         #[cfg(all(feature = "fts", not(target_family = "wasm")))]
         "fts_filtered_population" => Ok(Some(Func::Fts(FtsFunc::FilteredPopulation))),
         #[cfg(all(feature = "fts", not(target_family = "wasm")))]
+        "fts_ceiling" => Ok(Some(Func::Fts(FtsFunc::Ceiling))),
+        #[cfg(all(feature = "fts", not(target_family = "wasm")))]
         "fts_segments" => Ok(Some(Func::Fts(FtsFunc::Segments))),
         #[cfg(all(feature = "fts", not(target_family = "wasm")))]
         "fts_highlight" => Ok(Some(Func::Fts(FtsFunc::Highlight))),

@@ -1648,3 +1648,106 @@ fn bench_filtered_over_real_texts() {
         }
     }
 }
+
+/// One number from a one-row query over `docs` with a single text parameter.
+fn one_real(conn: &Arc<Connection>, sql: &str, text: &str) -> Option<f64> {
+    let mut statement = conn.prepare(sql).unwrap();
+    statement
+        .bind_at(1.try_into().unwrap(), Value::build_text(text.to_string()))
+        .unwrap();
+    let rows = statement.run_collect_rows().unwrap();
+    assert!(rows.len() <= 1, "{sql}: {} rows", rows.len());
+    rows.first().map(|row| row[0].as_float())
+}
+
+#[test]
+fn the_ceiling_is_the_sum_of_the_terms_weights_and_bounds_every_score() {
+    let (_dir, _db, conn) = open(false);
+    let often = vec!["gamma"; 60].join(" ");
+    conn.execute(format!(
+        "INSERT INTO docs (id, body, closed) VALUES (1, 'alpha beta', 0), (2, 'alpha delta', 0), \
+         (3, '{often}', 0), (4, 'delta epsilon zeta', 0), (5, 'eta theta', 0)"
+    ))
+    .unwrap();
+    let ceiling = |query: &str| {
+        one_real(
+            &conn,
+            "SELECT fts_ceiling(body, ?1) AS ceiling FROM docs ORDER BY ceiling DESC LIMIT 1",
+            query,
+        )
+        .expect("one ceiling row")
+    };
+    let best = |query: &str| {
+        one_real(
+            &conn,
+            "SELECT fts_score(body, ?1) AS score FROM docs ORDER BY score DESC LIMIT 1",
+            query,
+        )
+    };
+    for query in ["alpha", "alpha beta", "gamma", "delta zeta alpha"] {
+        let (ceiling, best) = (ceiling(query), best(query).expect("a hit"));
+        assert!(best > 0.0 && best <= ceiling * 1.000_001, "{query}: best {best}, ceiling {ceiling}");
+    }
+    // Each term's weight once per clause.
+    assert!((ceiling("alpha beta") - ceiling("alpha") - ceiling("beta")).abs() < 1e-5);
+    // A rarer term weighs more, and a document full of a term nears the term's weight.
+    assert!(ceiling("beta") > ceiling("alpha"));
+    assert!(best("gamma").unwrap() > 0.8 * ceiling("gamma"));
+    // A term no document holds adds nothing; alone it is a ceiling of nothing.
+    assert_eq!(ceiling("alpha absent"), ceiling("alpha"));
+    assert_eq!(ceiling("absent"), 0.0);
+}
+
+#[test]
+fn length_scale_divides_the_length_part_of_the_normalization() {
+    for scale in [1.0f64, 3.0] {
+        let dir = tempfile::tempdir().unwrap();
+        let io: Arc<dyn turso_core::IO> = Arc::new(PlatformIO::new().unwrap());
+        let db = Database::open_file_with_flags(
+            io,
+            dir.path().join("scaled.db").to_str().unwrap(),
+            OpenFlags::default(),
+            DatabaseOpts::new().with_index_method(true),
+            None,
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(turso_core::SessionRole::Superuser))
+            .unwrap();
+        conn.execute("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)")
+            .unwrap();
+        conn.execute(format!(
+            "CREATE INDEX notes_fts ON notes USING fts(body) WITH (length_scale = {scale})"
+        ))
+        .unwrap();
+        conn.execute(
+            "INSERT INTO notes VALUES (1, 'alpha beta gamma'), \
+             (2, 'alpha alpha delta epsilon zeta eta'), (3, 'theta iota')",
+        )
+        .unwrap();
+        let mut statement = conn
+            .prepare("SELECT id, fts_score(body, 'alpha') AS score FROM notes ORDER BY score DESC LIMIT 5")
+            .unwrap();
+        let rows = statement.run_collect_rows().unwrap();
+        let got: StdHashMap<i64, f64> = rows
+            .iter()
+            .map(|row| (row[0].as_int().unwrap(), row[1].as_float()))
+            .collect();
+        // Three documents, two holding the term, 11 tokens in all.
+        let idf = (1.0f64 + (3.0 - 2.0 + 0.5) / (2.0 + 0.5)).ln();
+        let average = 11.0 / 3.0 * scale;
+        let expected = |tf: f64, length: f64| idf * 2.2 * tf / (tf + 0.3 + 0.9 * length / average);
+        for (id, tf, length) in [(1, 1.0, 3.0), (2, 2.0, 6.0)] {
+            let (got, expected) = (got[&id], expected(tf, length));
+            assert!((got - expected).abs() < 1e-4, "scale {scale}, document {id}: {got} for {expected}");
+        }
+    }
+    // Out of range.
+    let (_dir, _db, conn) = open(false);
+    conn.execute("CREATE TABLE other(id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    assert!(conn
+        .execute("CREATE INDEX other_fts ON other USING fts(body) WITH (length_scale = 0)")
+        .is_err());
+}

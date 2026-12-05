@@ -11895,6 +11895,7 @@ pub fn op_function(
                 | FtsFunc::Match
                 | FtsFunc::FilteredScore
                 | FtsFunc::FilteredPopulation
+                | FtsFunc::Ceiling
                 | FtsFunc::Segments => {
                     return Err(LimboError::InternalError(
                         "unplanned FTS function reached execution".to_string(),

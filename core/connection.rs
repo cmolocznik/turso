@@ -529,6 +529,9 @@ pub struct Connection {
     /// statement flush may leave behind before the write path merges them.
     /// 0 disables write-path merging.
     pub(super) fts_merge_threshold: AtomicI64,
+    /// PRAGMA fts_build_threads: how many threads build a statement's FTS
+    /// segments. 1 builds each segment on the statement's own thread.
+    pub(super) fts_build_threads: AtomicI64,
     /// SQLite DQS misfeature: when ON (default), unresolved double-quoted identifiers
     /// in DML statements fall back to string literals instead of raising an error.
     pub(super) dqs_dml: AtomicBool,
@@ -3722,6 +3725,17 @@ impl Connection {
 
     pub fn get_fts_merge_threshold(&self) -> i64 {
         self.fts_merge_threshold.load(Ordering::SeqCst)
+    }
+
+    pub fn get_fts_build_threads(&self) -> i64 {
+        self.fts_build_threads.load(Ordering::SeqCst)
+    }
+
+    pub fn set_fts_build_threads(&self, value: i64) {
+        self.fts_build_threads.store(
+            value.clamp(1, crate::index_method::MAX_FTS_BUILD_THREADS),
+            Ordering::SeqCst,
+        );
     }
 
     pub fn set_fts_merge_threshold(&self, value: i64) {

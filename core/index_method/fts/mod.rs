@@ -155,6 +155,11 @@ pub const DEFAULT_CHUNK_SIZE: usize = 512 * 1024;
 /// an immutable segment. Statement end always flushes whatever is buffered.
 pub const BATCH_COMMIT_SIZE: usize = 1000;
 
+/// Buffered text a build thread, under `PRAGMA fts_build_threads` above 1,
+/// before the buffer is flushed whatever its document count: a statement of
+/// long documents holds at most this much for each thread.
+const BUILD_BUFFER_BYTES_PER_THREAD: usize = 4 * 1024 * 1024;
+
 /// Longest accepted `fts_match` / MATCH query string, in bytes.
 const FTS_MAX_QUERY_BYTES: usize = 16 * 1024;
 
@@ -1734,9 +1739,10 @@ struct BufferedDoc {
 enum PublishApply {
     /// Nothing beyond the rows themselves (the control row).
     Nothing,
-    /// A statement flush: append the new segment (if any) to the visible
-    /// set. Tombstones were already applied to `segments` at delete() time.
-    AppendSegment(Option<LoadedSegment>),
+    /// A statement flush: append the new segments (if any) to the visible
+    /// set, in order. Tombstones were already applied to `segments` at
+    /// delete() time.
+    AppendSegments(Vec<LoadedSegment>),
     /// Merge: the visible set becomes exactly these segments.
     ReplaceSegments(Vec<LoadedSegment>),
 }
@@ -1945,6 +1951,9 @@ pub struct FtsCursor {
 
     // Write buffers.
     doc_buffer: Vec<BufferedDoc>,
+    /// Bytes of text the buffered documents hold; an upper bound once a
+    /// buffered document is deleted.
+    doc_buffer_bytes: usize,
     /// Identities of the documents deleted since the last flush. The next
     /// flush writes them as tombstone rows. The same tombstones are already
     /// in `segments[..].deleted`, which this transaction's own reads use.
@@ -2030,6 +2039,7 @@ impl FtsCursor {
             cached_parser: None,
             rowid_readers: Arc::default(),
             doc_buffer: Vec::new(),
+            doc_buffer_bytes: 0,
             pending_tombstone_rows: Vec::new(),
             publish: None,
             merge_claim: None,
@@ -2135,29 +2145,7 @@ impl FtsCursor {
 
     /// Register custom tokenizers with a Tantivy index.
     fn register_tokenizers(&self, index: &Index) {
-        let tokenizers = index.tokenizers();
-        tokenizers.register("raw", RawTokenizer::default());
-        tokenizers.register("simple", SimpleTokenizer::default());
-        tokenizers.register("whitespace", WhitespaceTokenizer::default());
-        // Full n-grams for substring matching (not prefix-only). The window
-        // comes from the WITH clause `min_gram`/`max_gram` keys and was
-        // validated at CREATE INDEX time, so construction cannot fail here.
-        let (min_gram, max_gram) = self.ngram_window;
-        if let Ok(ngram) = NgramTokenizer::new(min_gram, max_gram, false) {
-            // Lowercase the n-grams so matching is case-insensitive, like the
-            // other tokenizers.
-            let analyzer = TextAnalyzer::builder(ngram)
-                .filter(tantivy::tokenizer::LowerCaser)
-                .build();
-            tokenizers.register("ngram", analyzer);
-        }
-        // The attachment refused an unregistered name, and registration
-        // never removes one, so every name it holds resolves here.
-        for name in &self.tokenizer_names {
-            if let Some(analyzer) = registered_tokenizer(name) {
-                tokenizers.register(name, analyzer);
-            }
-        }
+        register_tokenizers(index, self.ngram_window, &self.tokenizer_names);
     }
 
     /// The parser over the fields a query selected (a comma-separated list
@@ -3661,18 +3649,17 @@ impl FtsCursor {
         DocumentIdentity::new((u128::from(hi) << 64) | u128::from(lo))
     }
 
-    /// Build one immutable segment from the buffered documents (if any) and
-    /// stage its rows, plus any pending tombstone rows, for publication.
+    /// Build the buffered documents (if any) into immutable segments and
+    /// stage their rows, plus any pending tombstone rows, for publication.
     fn stage_flush(&mut self) -> Result<()> {
         turso_assert!(
             self.publish.is_none(),
             "FTS staged a flush while a publication is in flight"
         );
         let mut inserts = Vec::new();
-        let mut new_segment = None;
+        let mut new_segments = Vec::new();
         if !self.doc_buffer.is_empty() {
-            let (segment, rows) = self.build_segment()?;
-            if let Some(segment) = segment {
+            for (segment, rows) in self.build_segments()? {
                 inserts.extend(rows);
                 self.own_published.push(segment.id());
                 self.shared.segment_bytes.lock().put(
@@ -3680,7 +3667,7 @@ impl FtsCursor {
                     Arc::clone(&segment.data),
                     fts_max_retained_cache_bytes(),
                 );
-                new_segment = Some(segment);
+                new_segments.push(segment);
             }
         }
         for identity in self.pending_tombstone_rows.drain(..) {
@@ -3691,83 +3678,93 @@ impl FtsCursor {
             });
         }
         self.doc_buffer.clear();
-        if inserts.is_empty() && new_segment.is_none() {
+        self.doc_buffer_bytes = 0;
+        if inserts.is_empty() && new_segments.is_empty() {
             return Ok(());
         }
         self.publish = Some(PendingPublish {
             inserter: Some(RowInserter::new(inserts)),
             deleter: None,
-            apply: PublishApply::AppendSegment(new_segment),
+            apply: PublishApply::AppendSegments(new_segments),
         });
         Ok(())
     }
 
-    /// Serialize the buffered documents into one immutable segment through
-    /// a private `BuildDirectory`, and return it with its backing rows.
+    /// Serialize the buffered documents into immutable segments, each with
+    /// its backing rows, in buffer order. One segment, built here, unless
+    /// `PRAGMA fts_build_threads` is above 1 and the buffer holds more than
+    /// one batch of documents or of text: then a segment for each batch up
+    /// to the thread count, each built on its own thread.
     ///
-    /// This is what `IndexWriter`'s worker thread does internally, minus the
-    /// `SegmentUpdater` handoff: no `meta.json` write reaches storage, no
-    /// `.managed.json`, no lock file, no merge. Returns `None` when the
-    /// buffer produced no documents.
-    fn build_segment(&mut self) -> Result<(Option<LoadedSegment>, Vec<PendingRow>)> {
-        let build_dir = BuildDirectory::new(self.allocator.clone());
-        // `Index::create` writes the initial meta.json into the build
-        // directory's in-memory slot; it never reaches the B-tree.
-        let index = Index::create(
-            build_dir.clone(),
-            self.schema.clone(),
-            IndexSettings::default(),
-        )
-        .map_err(|e| build_dir.write_error(e, "FTS build index"))?;
-        // The segment writer pulls tokenizers off `segment.index()`, so the
-        // build index needs the same registrations as the read side.
-        self.register_tokenizers(&index);
-        let segment_id = self.mint_segment_id();
-        let segment = index.segment(index.new_segment_meta(segment_id, 0));
-        let memory_budget = Self::segment_memory_budget(self.doc_buffer.len());
-        let mut writer = SegmentWriter::for_segment(memory_budget, segment)
-            .map_err(|e| build_dir.write_error(e, "FTS segment writer"))?;
-        let identity_base = self.mint_identity_base();
-        let mut added = 0u32;
-        for buffered in self.doc_buffer.drain(..) {
-            let mut document = buffered.doc;
-            let identity = identity_base.plus(added).raw();
-            document.add_u64(self.identity_hi_field, (identity >> 64) as u64);
-            document.add_u64(self.identity_lo_field, identity as u64);
-            writer
-                .add_document(AddOperation {
-                    // Opstamps are never persisted in segment data; they only
-                    // order deletes inside IndexWriter, which does not exist
-                    // here.
-                    opstamp: 0,
-                    document,
-                })
-                .map_err(|e| build_dir.write_error(e, "FTS add_document"))?;
-            added += 1;
+    /// Every id is drawn here, on the cursor's thread and in segment order,
+    /// before any build starts: the IO random source is read by no other
+    /// thread, so a seeded run draws the same ids whatever the threads do. A
+    /// build thread touches its documents and its own `BuildDirectory` and
+    /// nothing of the pager, the cursor or the connection.
+    fn build_segments(&mut self) -> Result<Vec<(LoadedSegment, Vec<PendingRow>)>> {
+        let mut docs = std::mem::take(&mut self.doc_buffer);
+        let bytes = std::mem::take(&mut self.doc_buffer_bytes);
+        // A segment for each batch of documents, or of text where the documents are long.
+        let count = docs
+            .len()
+            .div_ceil(BATCH_COMMIT_SIZE)
+            .max(bytes.div_ceil(BUILD_BUFFER_BYTES_PER_THREAD))
+            .clamp(1, self.build_threads().min(docs.len()));
+        let per = docs.len().div_ceil(count);
+        let mut slices = Vec::with_capacity(count);
+        while docs.len() > per {
+            let rest = docs.split_off(per);
+            slices.push(std::mem::replace(&mut docs, rest));
         }
-        let max_doc = writer.max_doc();
-        turso_assert!(
-            max_doc == added,
-            "FTS segment writer must assign one position per added document"
-        );
-        if max_doc == 0 {
-            return Ok((None, Vec::new()));
+        slices.push(docs);
+        let builds: Vec<SegmentBuild> = slices
+            .into_iter()
+            .map(|docs| SegmentBuild {
+                segment_id: self.mint_segment_id(),
+                identity_base: self.mint_identity_base(),
+                docs,
+            })
+            .collect();
+        let context = BuildContext {
+            allocator: &self.allocator,
+            schema: &self.schema,
+            ngram_window: self.ngram_window,
+            tokenizer_names: &self.tokenizer_names,
+            identity_fields: (self.identity_hi_field, self.identity_lo_field),
+        };
+        let mut builds = builds.into_iter();
+        let first = builds.next().expect("a flush builds at least one segment");
+        let built: Vec<Result<(Option<LoadedSegment>, Vec<PendingRow>)>> = if builds.len() == 0 {
+            vec![build_segment(&context, first)]
+        } else {
+            std::thread::scope(|scope| {
+                let context = &context;
+                let others: Vec<_> = builds
+                    .map(|build| scope.spawn(move || build_segment(context, build)))
+                    .collect();
+                let mut built = vec![build_segment(context, first)];
+                built.extend(others.into_iter().map(|other| {
+                    other.join().unwrap_or_else(|_| {
+                        Err(LimboError::InternalError(
+                            "FTS segment build thread panicked".into(),
+                        ))
+                    })
+                }));
+                built
+            })
+        };
+        let mut segments = Vec::with_capacity(built.len());
+        for built in built {
+            let (segment, rows) = built?;
+            if let Some(segment) = segment {
+                self.shared
+                    .stats
+                    .segment_builds
+                    .fetch_add(1, Ordering::Relaxed);
+                segments.push((segment, rows));
+            }
         }
-        writer
-            .finalize()
-            .map_err(|e| build_dir.write_error(e, "FTS segment finalize"))?;
-        self.shared
-            .stats
-            .segment_builds
-            .fetch_add(1, Ordering::Relaxed);
-
-        let identities = SegmentIdentities::new(
-            (0..max_doc)
-                .map(|position| identity_base.plus(position))
-                .collect(),
-        );
-        let captured = build_dir.captured_files();
-        segment_rows_from_files(segment_id, max_doc, captured, identities)
+        Ok(segments)
     }
 
     /// The memory budget of the segment writer for `doc_count` buffered
@@ -3807,13 +3804,11 @@ impl FtsCursor {
         let publish = self.publish.take().expect("publication checked above");
         match publish.apply {
             PublishApply::Nothing => {}
-            PublishApply::AppendSegment(new_segment) => {
-                if let Some(segment) = new_segment {
-                    self.segments.push(segment);
-                    self.shared
-                        .visible_segment_estimate
-                        .fetch_add(1, Ordering::Relaxed);
-                }
+            PublishApply::AppendSegments(new_segments) => {
+                self.shared
+                    .visible_segment_estimate
+                    .fetch_add(new_segments.len(), Ordering::Relaxed);
+                self.segments.extend(new_segments);
                 self.invalidate_snapshot_view();
             }
             PublishApply::ReplaceSegments(segments) => {
@@ -4068,11 +4063,27 @@ impl FtsCursor {
         // `>=`, not `==`: a delete can push several tombstones past the gate
         // in one step (one per live posting for the rowid), so the count can
         // legitimately overshoot the batch size between gates.
-        if self.pending_op_count() >= BATCH_COMMIT_SIZE {
+        if self.flush_due() {
             self.stage_flush()?;
             return_if_io!(self.drive_publish());
         }
         Ok(IOResult::Done(()))
+    }
+
+    /// The connection's `PRAGMA fts_build_threads`; 1 without a connection.
+    fn build_threads(&self) -> usize {
+        self.connection
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map_or(1, |conn| conn.get_fts_build_threads().max(1) as usize)
+    }
+
+    /// Whether the buffer is due a flush: a batch of operations for each
+    /// build thread, or, with more than one thread, their bound of text.
+    fn flush_due(&self) -> bool {
+        let threads = self.build_threads();
+        self.pending_op_count() >= BATCH_COMMIT_SIZE * threads
+            || threads > 1 && self.doc_buffer_bytes >= BUILD_BUFFER_BYTES_PER_THREAD * threads
     }
 
     /// Locate every live posting for `rowid` across the in-memory segment
@@ -4171,6 +4182,7 @@ impl FtsCursor {
     fn reset_to_init(&mut self) {
         self.release_writer_slot();
         self.doc_buffer.clear();
+        self.doc_buffer_bytes = 0;
         self.pending_tombstone_rows.clear();
         self.publish = None;
         self.merge_claim = None;
@@ -4393,6 +4405,125 @@ fn rename_segment_files(
             Ok((PathBuf::from(format!("{to}{rest}")), bytes))
         })
         .collect()
+}
+
+/// Register on `index` every tokenizer an FTS index may name: the built-in
+/// ones, the n-gram one over `ngram_window`, and the registered ones in
+/// `tokenizer_names`.
+fn register_tokenizers(index: &Index, ngram_window: (usize, usize), tokenizer_names: &[String]) {
+    let tokenizers = index.tokenizers();
+    tokenizers.register("raw", RawTokenizer::default());
+    tokenizers.register("simple", SimpleTokenizer::default());
+    tokenizers.register("whitespace", WhitespaceTokenizer::default());
+    // Full n-grams for substring matching (not prefix-only). The window
+    // comes from the WITH clause `min_gram`/`max_gram` keys and was
+    // validated at CREATE INDEX time, so construction cannot fail here.
+    let (min_gram, max_gram) = ngram_window;
+    if let Ok(ngram) = NgramTokenizer::new(min_gram, max_gram, false) {
+        // Lowercase the n-grams so matching is case-insensitive, like the
+        // other tokenizers.
+        let analyzer = TextAnalyzer::builder(ngram)
+            .filter(tantivy::tokenizer::LowerCaser)
+            .build();
+        tokenizers.register("ngram", analyzer);
+    }
+    // The attachment refused an unregistered name, and registration
+    // never removes one, so every name it holds resolves here.
+    for name in tokenizer_names {
+        if let Some(analyzer) = registered_tokenizer(name) {
+            tokenizers.register(name, analyzer);
+        }
+    }
+}
+
+/// What every segment build of one flush reads: nothing of the pager, the
+/// cursor or the connection, so a build may run on any thread.
+struct BuildContext<'a> {
+    allocator: &'a DynAllocator,
+    schema: &'a Schema,
+    ngram_window: (usize, usize),
+    tokenizer_names: &'a [String],
+    /// The identity's high and low halves.
+    identity_fields: (Field, Field),
+}
+
+/// One segment to build: its id, the identity of its first document, and
+/// its documents in order.
+struct SegmentBuild {
+    segment_id: SegmentId,
+    identity_base: DocumentIdentity,
+    docs: Vec<BufferedDoc>,
+}
+
+/// Serialize `build`'s documents into one immutable segment through a
+/// private `BuildDirectory`, and return it with its backing rows.
+///
+/// This is what `IndexWriter`'s worker thread does internally, minus the
+/// `SegmentUpdater` handoff: no `meta.json` write reaches storage, no
+/// `.managed.json`, no lock file, no merge. Returns `None` when the build
+/// produced no documents.
+fn build_segment(
+    context: &BuildContext<'_>,
+    build: SegmentBuild,
+) -> Result<(Option<LoadedSegment>, Vec<PendingRow>)> {
+    let SegmentBuild {
+        segment_id,
+        identity_base,
+        docs,
+    } = build;
+    let build_dir = BuildDirectory::new(context.allocator.clone());
+    // `Index::create` writes the initial meta.json into the build
+    // directory's in-memory slot; it never reaches the B-tree.
+    let index = Index::create(
+        build_dir.clone(),
+        context.schema.clone(),
+        IndexSettings::default(),
+    )
+    .map_err(|e| build_dir.write_error(e, "FTS build index"))?;
+    // The segment writer pulls tokenizers off `segment.index()`, so the
+    // build index needs the same registrations as the read side.
+    register_tokenizers(&index, context.ngram_window, context.tokenizer_names);
+    let segment = index.segment(index.new_segment_meta(segment_id, 0));
+    let memory_budget = FtsCursor::segment_memory_budget(docs.len());
+    let mut writer = SegmentWriter::for_segment(memory_budget, segment)
+        .map_err(|e| build_dir.write_error(e, "FTS segment writer"))?;
+    let (identity_hi_field, identity_lo_field) = context.identity_fields;
+    let mut added = 0u32;
+    for buffered in docs {
+        let mut document = buffered.doc;
+        let identity = identity_base.plus(added).raw();
+        document.add_u64(identity_hi_field, (identity >> 64) as u64);
+        document.add_u64(identity_lo_field, identity as u64);
+        writer
+            .add_document(AddOperation {
+                // Opstamps are never persisted in segment data; they only
+                // order deletes inside IndexWriter, which does not exist
+                // here.
+                opstamp: 0,
+                document,
+            })
+            .map_err(|e| build_dir.write_error(e, "FTS add_document"))?;
+        added += 1;
+    }
+    let max_doc = writer.max_doc();
+    turso_assert!(
+        max_doc == added,
+        "FTS segment writer must assign one position per added document"
+    );
+    if max_doc == 0 {
+        return Ok((None, Vec::new()));
+    }
+    writer
+        .finalize()
+        .map_err(|e| build_dir.write_error(e, "FTS segment finalize"))?;
+
+    let identities = SegmentIdentities::new(
+        (0..max_doc)
+            .map(|position| identity_base.plus(position))
+            .collect(),
+    );
+    let captured = build_dir.captured_files();
+    segment_rows_from_files(segment_id, max_doc, captured, identities)
 }
 
 fn segment_rows_from_files(
@@ -4691,6 +4822,7 @@ impl IndexMethodCursor for FtsCursor {
 
         let mut doc = TantivyDocument::default();
         doc.add_i64(self.rowid_field, rowid);
+        let mut text_bytes = 0usize;
 
         for (role, reg) in self.roles.iter().zip(&values[..values.len() - 1]) {
             let (col, field) = match *role {
@@ -4793,6 +4925,7 @@ impl IndexMethodCursor for FtsCursor {
             }
             match reg {
                 Register::Value(Value::Text(t)) => {
+                    text_bytes += t.as_str().len();
                     doc.add_text(*field, t.as_str());
                 }
                 Register::Value(Value::Null) => continue,
@@ -4801,6 +4934,7 @@ impl IndexMethodCursor for FtsCursor {
                 // make the index silently miss rows a plain scan matches.
                 Register::Value(value) => {
                     if let Some(text) = value.cast_text() {
+                        text_bytes += text.len();
                         doc.add_text(*field, &text);
                     }
                 }
@@ -4808,6 +4942,7 @@ impl IndexMethodCursor for FtsCursor {
             }
         }
 
+        self.doc_buffer_bytes += text_bytes;
         self.doc_buffer.push(BufferedDoc { rowid, doc });
         Ok(IOResult::Done(()))
     }
@@ -5304,7 +5439,7 @@ impl IndexMethodCursor for FtsCursor {
                         self.stage_flush()?;
                         auto_merge = matches!(
                             self.publish.as_ref().map(|publish| &publish.apply),
-                            Some(PublishApply::AppendSegment(Some(_)))
+                            Some(PublishApply::AppendSegments(segments)) if !segments.is_empty()
                         );
                     }
                     self.statement_commit_state = StatementCommitState::PublishFlush { auto_merge };

@@ -48,6 +48,10 @@ pub const TRIGRAM_INDEX_METHOD_NAME: &str = "trigram";
 /// connection setting exists regardless of the feature.
 pub const DEFAULT_FTS_MERGE_THRESHOLD: i64 = 32;
 
+/// The most threads `PRAGMA fts_build_threads` takes. Lives here for the
+/// reason [`DEFAULT_FTS_MERGE_THRESHOLD`] does.
+pub const MAX_FTS_BUILD_THREADS: i64 = 64;
+
 /// index method "entry point" which can create attachment of the method to the table with given configuration
 /// (this trait acts like a "factory")
 pub trait IndexMethod: std::fmt::Debug + Send + Sync {

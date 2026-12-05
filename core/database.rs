@@ -3406,6 +3406,7 @@ impl Database {
             dml_require_where: AtomicBool::new(false),
             count_changes: AtomicBool::new(false),
             fts_merge_threshold: AtomicI64::new(crate::index_method::DEFAULT_FTS_MERGE_THRESHOLD),
+            fts_build_threads: AtomicI64::new(1),
             dqs_dml: AtomicBool::new(true),
             sequence_inner_retries: AtomicU64::new(0),
             #[cfg(feature = "test_helper")]

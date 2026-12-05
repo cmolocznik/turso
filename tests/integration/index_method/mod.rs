@@ -7039,6 +7039,181 @@ fn fts_auto_merge_bounds_segment_count() {
     }
 }
 
+/// `PRAGMA fts_build_threads` is a connection's own, 1 until set, and takes
+/// 1 to 64.
+#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+#[test]
+fn fts_build_threads_is_set_and_read_for_a_connection() {
+    let tmp_db = TempDatabase::builder()
+        .with_opts(turso_core::DatabaseOpts::new().with_index_method(true))
+        .build();
+    let conn = tmp_db.connect_limbo();
+    let read = |conn: &Arc<turso_core::Connection>| limbo_exec_rows(conn, "PRAGMA fts_build_threads");
+    assert_eq!(read(&conn), vec![vec![rusqlite::types::Value::Integer(1)]]);
+    conn.execute("PRAGMA fts_build_threads = 4").unwrap();
+    assert_eq!(read(&conn), vec![vec![rusqlite::types::Value::Integer(4)]]);
+    for refused in ["0", "-1", "65", "'four'"] {
+        assert!(
+            conn.execute(format!("PRAGMA fts_build_threads = {refused}")).is_err(),
+            "took {refused}"
+        );
+    }
+    assert_eq!(read(&conn), vec![vec![rusqlite::types::Value::Integer(4)]]);
+    assert_eq!(
+        read(&tmp_db.connect_limbo()),
+        vec![vec![rusqlite::types::Value::Integer(1)]]
+    );
+}
+
+/// One statement of `rows` documents, as a multi-row INSERT.
+#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+fn fts_build_threads_insert(rows: std::ops::Range<i64>) -> String {
+    let values: Vec<String> = rows
+        .map(|id| {
+            format!(
+                "({id}, 'doc {id} shared word{} term{} {}')",
+                id % 7,
+                id % 131,
+                if id % 3 == 0 { "rare" } else { "common common" }
+            )
+        })
+        .collect();
+    format!("INSERT INTO docs VALUES {}", values.join(", "))
+}
+
+/// A statement built on four threads gives the segments, the hits and the
+/// scores the same statement gives built on one: a flush builds a segment a
+/// batch either way, and BM25 reads its statistics off the whole index.
+/// Runs in both WAL and MVCC modes.
+#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+#[test]
+fn fts_build_threads_gives_the_segments_and_scores_of_one_thread() {
+    const ROWS: i64 = 5300;
+    for mvcc in [false, true] {
+        let build = |threads: i64| {
+            let tmp_db = TempDatabase::builder()
+                .with_opts(turso_core::DatabaseOpts::new().with_index_method(true))
+                .with_mvcc(mvcc)
+                .build();
+            let conn = tmp_db.connect_limbo();
+            conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
+                .unwrap();
+            conn.execute("CREATE INDEX docs_fts ON docs USING fts(body)")
+                .unwrap();
+            conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
+            conn.execute(format!("PRAGMA fts_build_threads = {threads}"))
+                .unwrap();
+            conn.execute(fts_build_threads_insert(0..ROWS)).unwrap();
+            let segments = fts_stats_in_txn(&tmp_db, &conn, "docs", "docs_fts").segment_count;
+            let hits = |query: &str| {
+                limbo_exec_rows(
+                    &conn,
+                    &format!(
+                        "SELECT id, fts_score(body, '{query}') AS score FROM docs \
+                         WHERE fts_match(body, '{query}') ORDER BY score DESC, id LIMIT 50"
+                    ),
+                )
+            };
+            let found = [hits("rare"), hits("word3 term17"), hits("common doc")];
+            let count = limbo_exec_rows(
+                &conn,
+                "SELECT count(*) FROM docs WHERE fts_match(body, 'shared')",
+            );
+            (segments, found, count)
+        };
+        let (one, four) = (build(1), build(4));
+        // 5,300 documents: six batches of a thousand on one thread, and on
+        // four a flush of four thousand in four segments and a remainder of
+        // 1,300 in two.
+        assert_eq!(one.0, Some(6), "mvcc={mvcc}");
+        assert_eq!(four.0, Some(6), "mvcc={mvcc}");
+        assert_eq!(one.2, vec![vec![rusqlite::types::Value::Integer(ROWS)]]);
+        assert_eq!(one.2, four.2, "mvcc={mvcc}");
+        assert!(!one.1[0].is_empty() && !one.1[1].is_empty() && !one.1[2].is_empty());
+        assert_eq!(one.1, four.1, "mvcc={mvcc}");
+    }
+}
+
+/// A statement of few, long documents is split by its text: each thread's
+/// share of it is a segment, and the hits are those of one thread.
+#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+#[test]
+fn fts_build_threads_split_long_documents_by_their_text() {
+    let build = |threads: i64| {
+        let tmp_db = TempDatabase::builder()
+            .with_opts(turso_core::DatabaseOpts::new().with_index_method(true))
+            .build();
+        let conn = tmp_db.connect_limbo();
+        conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
+            .unwrap();
+        conn.execute("CREATE INDEX docs_fts ON docs USING fts(body)")
+            .unwrap();
+        conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
+        conn.execute(format!("PRAGMA fts_build_threads = {threads}"))
+            .unwrap();
+        // Forty documents of about half a megabyte: twenty megabytes of text.
+        let values: Vec<String> = (0..40)
+            .map(|id| format!("({id}, '{}')", format!("long word{id} filler ").repeat(26_000)))
+            .collect();
+        conn.execute(format!("INSERT INTO docs VALUES {}", values.join(", ")))
+            .unwrap();
+        let segments = fts_stats_in_txn(&tmp_db, &conn, "docs", "docs_fts").segment_count;
+        let hits = limbo_exec_rows(
+            &conn,
+            "SELECT id FROM docs WHERE fts_match(body, 'word17 OR word3') ORDER BY id",
+        );
+        (segments, hits)
+    };
+    let (one, four) = (build(1), build(4));
+    assert_eq!(one.0, Some(1));
+    assert!(four.0 > Some(1), "{:?}", four.0);
+    assert_eq!(one.1.len(), 2);
+    assert_eq!(one.1, four.1);
+}
+
+/// Segments built on several threads are published as one: a statement that
+/// fails after they were built, and a transaction rolled back, leave none of
+/// them visible.
+#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+#[test]
+fn fts_build_threads_publish_nothing_of_a_failed_or_rolled_back_statement() {
+    for mvcc in [false, true] {
+        let tmp_db = TempDatabase::builder()
+            .with_opts(turso_core::DatabaseOpts::new().with_index_method(true))
+            .with_mvcc(mvcc)
+            .build();
+        let conn = tmp_db.connect_limbo();
+        conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
+            .unwrap();
+        conn.execute("CREATE INDEX docs_fts ON docs USING fts(body)")
+            .unwrap();
+        conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
+        conn.execute("PRAGMA fts_build_threads = 4").unwrap();
+        let shared = |conn: &Arc<turso_core::Connection>| {
+            limbo_exec_rows(
+                conn,
+                "SELECT count(*) FROM docs WHERE fts_match(body, 'shared')",
+            )
+        };
+        let count = |n: i64| vec![vec![rusqlite::types::Value::Integer(n)]];
+        conn.execute(fts_build_threads_insert(0..100)).unwrap();
+        // Row 50 is held: the statement fails on its last row, past a flush of
+        // four built segments.
+        let mut failing = fts_build_threads_insert(1000..5500);
+        failing.push_str(", (50, 'shared again')");
+        assert!(conn.execute(failing).is_err(), "mvcc={mvcc}");
+        assert_eq!(shared(&conn), count(100), "mvcc={mvcc}");
+        conn.execute("BEGIN").unwrap();
+        conn.execute(fts_build_threads_insert(1000..5500)).unwrap();
+        assert_eq!(shared(&conn), count(4600), "mvcc={mvcc}");
+        conn.execute("ROLLBACK").unwrap();
+        assert_eq!(shared(&conn), count(100), "mvcc={mvcc}");
+        conn.execute(fts_build_threads_insert(1000..5500)).unwrap();
+        assert_eq!(shared(&conn), count(4600), "mvcc={mvcc}");
+        assert_eq!(shared(&tmp_db.connect_limbo()), count(4600), "mvcc={mvcc}");
+    }
+}
+
 /// B1: a merge-threshold of 0 disables the write path merge entirely — each
 /// autocommit insert keeps appending its own segment.
 #[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]

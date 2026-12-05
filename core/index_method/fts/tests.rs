@@ -299,8 +299,9 @@ fn build_and_load_segment(
     }
     let mut cursor = FtsCursor::new(attachment);
     cursor.doc_buffer = cursor_docs;
-    let (segment, rows) = cursor.build_segment().unwrap();
-    (segment.expect("non-empty buffer builds a segment"), rows)
+    let mut built = cursor.build_segments().unwrap();
+    assert_eq!(built.len(), 1, "a cursor with no connection builds on its own thread");
+    built.pop().expect("non-empty buffer builds a segment")
 }
 
 #[test]

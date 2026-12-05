@@ -2511,6 +2511,9 @@ pub enum PragmaName {
     /// flush may leave behind before the write path merges them. 0 disables
     /// write-path merging.
     FtsMergeThreshold,
+    /// Sets or queries how many threads build a statement's FTS segments.
+    /// 1, the default, builds each segment on the statement's own thread.
+    FtsBuildThreads,
     /// List all available types (built-in and custom)
     ListTypes,
     /// Deprecated no-op: control whether callback is invoked for empty result sets

@@ -779,6 +779,21 @@ fn update_pragma(
             connection.set_fts_merge_threshold(threshold);
             Ok(TransactionMode::None)
         }
+        PragmaName::FtsBuildThreads => {
+            let threads = match parse_signed_number(&value)? {
+                Value::Numeric(Numeric::Integer(threads))
+                    if (1..=crate::index_method::MAX_FTS_BUILD_THREADS).contains(&threads) =>
+                {
+                    threads
+                }
+                _ => bail_parse_error!(
+                    "fts_build_threads must be an integer from 1 to {}",
+                    crate::index_method::MAX_FTS_BUILD_THREADS
+                ),
+            };
+            connection.set_fts_build_threads(threads);
+            Ok(TransactionMode::None)
+        }
         PragmaName::ForeignKeys => {
             if connection.get_auto_commit() {
                 let enabled = parse_pragma_enabled(&value);
@@ -1849,6 +1864,14 @@ fn query_pragma(
             let threshold = connection.get_fts_merge_threshold();
             let register = program.alloc_register();
             program.emit_int(threshold, register);
+            program.emit_result_row(register, 1);
+            program.add_pragma_result_column(pragma.to_string());
+            Ok(TransactionMode::None)
+        }
+        PragmaName::FtsBuildThreads => {
+            let threads = connection.get_fts_build_threads();
+            let register = program.alloc_register();
+            program.emit_int(threads, register);
             program.emit_result_row(register, 1);
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)

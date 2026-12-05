@@ -1614,11 +1614,88 @@ pub(crate) const FTS_PATTERN_CEILING: i64 = 9;
 pub(crate) const FTS_PATTERN_SEGMENTS: i64 = 10;
 
 /// A `rowid_among` blob names few of a segment's documents when it names at
-/// most one in this many of them: the query then visits the named documents
-/// alone. Measured on 171,331 documents in one segment, the nearest 10: where
-/// every match is reported and tested, a blob naming a twentieth took 2.9 ms,
-/// a hundredth 3.7 ms and 55 documents 7.4 ms.
+/// most one in this many of them: the named documents are then found by
+/// their rowid terms and the query is moved to each of them, where the
+/// scorers would otherwise report every match only to have it turned away,
+/// with no threshold to prune by until `limit` are kept. Measured on 590,118
+/// documents, a ten-word query, the best 50, ids spread evenly: naming 10,
+/// 150, 500 and 5,000 took 0.7, 0.8, 1.2 and 5.7 ms in one segment (every
+/// match reported and tested: 6.4, 7.5, 7.8 and 3.5 ms), and 0.6, 1.8, 5.5
+/// and 3.5 ms across the segments a bulk load left, where each id is looked
+/// up once a segment.
 const AMONG_FEW: u64 = 32;
+
+/// The weight of each clause of a query that is a disjunction of terms and
+/// nothing else: one term query, or a boolean query of `should` term clauses
+/// of which one must match. Such a query scores a document by the sum of the
+/// clauses it matches, a repeated term counted as often as it is written.
+/// Any other query (a boost, a phrase, a required or excluded clause, a
+/// nested one) has none.
+fn disjunct_weights(
+    query: &dyn Query,
+    statistics: &dyn tantivy::query::Bm25StatisticsProvider,
+    searcher: &Searcher,
+) -> Result<Option<Vec<Box<dyn tantivy::query::Weight>>>> {
+    use tantivy::query::{BooleanQuery, Occur, TermQuery};
+    let terms: Vec<&TermQuery> = if let Some(term) = query.downcast_ref::<TermQuery>() {
+        vec![term]
+    } else if let Some(boolean) = query.downcast_ref::<BooleanQuery>() {
+        if boolean.clauses().is_empty() || boolean.get_minimum_number_should_match() != 1 {
+            return Ok(None);
+        }
+        let mut terms = Vec::with_capacity(boolean.clauses().len());
+        for (occur, clause) in boolean.clauses() {
+            match (occur, clause.downcast_ref::<TermQuery>()) {
+                (Occur::Should, Some(term)) => terms.push(term),
+                _ => return Ok(None),
+            }
+        }
+        terms
+    } else {
+        return Ok(None);
+    };
+    terms
+        .into_iter()
+        .map(|term| {
+            term.weight(EnableScoring::enabled_from_statistics_provider(statistics, searcher))
+                .map_err(|e| LimboError::InternalError(format!("FTS term weight: {e}")))
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
+}
+
+/// The documents a blob names in one segment, ascending, as a doc set a
+/// query's scorer is intersected with. It scores nothing.
+struct NamedDocs {
+    docs: Vec<tantivy::DocId>,
+    at: usize,
+}
+
+impl DocSet for NamedDocs {
+    fn advance(&mut self) -> tantivy::DocId {
+        self.at = (self.at + 1).min(self.docs.len());
+        self.doc()
+    }
+
+    fn seek(&mut self, target: tantivy::DocId) -> tantivy::DocId {
+        self.at += self.docs[self.at..].partition_point(|&doc| doc < target);
+        self.doc()
+    }
+
+    fn doc(&self) -> tantivy::DocId {
+        self.docs.get(self.at).copied().unwrap_or(TERMINATED)
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.docs.len() as u32
+    }
+}
+
+impl Scorer for NamedDocs {
+    fn score(&mut self) -> f32 {
+        0.0
+    }
+}
 
 /// One hit of a filtered query. A better hit has the higher score, then the
 /// lower tie key, then the earlier document, so the heap's minimum is the
@@ -2272,7 +2349,12 @@ impl FtsCursor {
             let population = Self::population_of(admitted, self.sum_field.is_some());
             self.remember_population(&filter_text, population);
         }
-        if limit == 0 {
+        // No row is asked for, or the blob names none: nothing is opened.
+        let none_named = among
+            .as_ref()
+            .and_then(|among| among.named())
+            .is_some_and(|named| named.is_empty());
+        if limit == 0 || none_named {
             return Ok(false);
         }
         let weight = query
@@ -2303,6 +2385,10 @@ impl FtsCursor {
         let mut best: std::collections::BinaryHeap<std::cmp::Reverse<FilteredHit>> =
             std::collections::BinaryHeap::with_capacity(limit + 1);
         let mut near: Vec<FilteredHit> = Vec::new();
+        let disjuncts = match among {
+            Some(_) => disjunct_weights(query.as_ref(), statistics, searcher)?,
+            None => None,
+        };
         for (segment_ord, reader) in readers.iter().enumerate() {
             let bits = admitted.as_ref().map(|admitted| &admitted[segment_ord].bits);
             if bits.is_some_and(|bits| bits.count() == 0) {
@@ -2362,43 +2448,63 @@ impl FtsCursor {
             // Where the blob names few of the segment's documents, the scorers
             // would report nearly every match only to have it turned away,
             // with no threshold to prune by until `limit` are kept. The named
-            // documents are found first, in one pass over the rowids, and the
-            // scorer is moved to each of them in turn.
-            let few = among.as_ref().and_then(|among| among.named()).is_some_and(|named| {
-                named.len().saturating_mul(AMONG_FEW) <= u64::from(reader.max_doc())
+            // documents are found first and the query is moved to each of
+            // them in turn.
+            let few = among.as_ref().filter(|among| {
+                among.named().is_some_and(|named| {
+                    named.len().saturating_mul(AMONG_FEW) <= u64::from(reader.max_doc())
+                })
             });
-            if few {
-                let mut named = filter::DocBits::empty(reader.max_doc());
-                // A column with a value for every document is read a run at a time.
-                if let (Some(among), true) = (&among, rowids.index.get_cardinality().is_full()) {
-                    let mut run = [0i64; 1024];
-                    for start in (0..reader.max_doc()).step_by(run.len()) {
-                        let len = run.len().min((reader.max_doc() - start) as usize);
-                        let run = &mut run[..len];
-                        rowids.values.get_range(u64::from(start), run);
-                        for (doc, rowid) in (start..).zip(run.iter()) {
-                            if among.has(*rowid) && alive.is_none_or(|alive| alive.is_alive(doc)) {
-                                named.insert(doc);
+            // An id whose rowids no range holds is not looked up: its segment
+            // is searched as one a blob names much of.
+            let docs = match few {
+                Some(among) => self.named_docs(reader, among)?,
+                None => None,
+            };
+            if let Some(docs) = docs {
+                if docs.is_empty() {
+                    continue;
+                }
+                match &disjuncts {
+                    // A disjunction of terms scores a document by its terms'
+                    // scores added in clause order. A term's scorer moves to
+                    // a document by its postings' skip data; the union's
+                    // would refill and score a window of 4,096 documents for
+                    // each one out of its window.
+                    Some(disjuncts) => {
+                        let mut scorers = disjuncts
+                            .iter()
+                            .map(|weight| weight.scorer(reader, 1.0).map_err(map))
+                            .collect::<Result<Vec<_>>>()?;
+                        for &doc in &docs {
+                            let (mut score, mut matched) = (0.0f32, false);
+                            for scorer in &mut scorers {
+                                if scorer.doc() < doc {
+                                    scorer.seek(doc);
+                                }
+                                if scorer.doc() == doc {
+                                    score += scorer.score();
+                                    matched = true;
+                                }
+                            }
+                            if matched {
+                                take(doc, score, true);
                             }
                         }
                     }
-                } else {
-                    for doc in 0..reader.max_doc() {
-                        if admits(doc) {
-                            named.insert(doc);
+                    // Any other query meets the named documents as tantivy
+                    // intersects: a phrase or a required term is asked of
+                    // each without being run on past it.
+                    None => {
+                        let named: Box<dyn Scorer> = Box::new(NamedDocs { docs, at: 0 });
+                        let scorer = weight.scorer(reader, 1.0).map_err(map)?;
+                        let mut both =
+                            tantivy::query::intersect_scorers(vec![named, scorer], reader.max_doc());
+                        let mut doc = both.doc();
+                        while doc != TERMINATED {
+                            take(doc, both.score(), true);
+                            doc = both.advance();
                         }
-                    }
-                }
-                let mut scorer = weight.scorer(reader, 1.0).map_err(map)?;
-                for doc in named.docs() {
-                    if scorer.doc() < doc {
-                        scorer.seek(doc);
-                    }
-                    if scorer.doc() == tantivy::TERMINATED {
-                        break;
-                    }
-                    if scorer.doc() == doc {
-                        take(doc, scorer.score(), true);
                     }
                 }
                 continue;
@@ -2487,6 +2593,63 @@ impl FtsCursor {
             start = end;
         }
         Ok(())
+    }
+
+    /// The live documents of a segment that a `rowid_among` blob names,
+    /// ascending: each id's rowids looked up in the rowid field's term
+    /// dictionary, as a delete finds its document. None where an id's rowids
+    /// are no range (`Among::rowids`).
+    fn named_docs(
+        &self,
+        reader: &SegmentReader,
+        among: &crate::vector::among::Among,
+    ) -> Result<Option<Vec<tantivy::DocId>>> {
+        let map = |e: tantivy::TantivyError| LimboError::InternalError(format!("FTS named rows: {e}"));
+        let io = |e: std::io::Error| LimboError::InternalError(format!("FTS named rows: {e}"));
+        let named = among.named().expect("a blob that names its rows");
+        let Some(ranges) = named.iter().map(|id| among.rowids(id)).collect::<Option<Vec<_>>>() else {
+            return Ok(None);
+        };
+        let alive = reader.alive_bitset();
+        let inverted = reader.inverted_index(self.rowid_field).map_err(map)?;
+        let mut docs = Vec::new();
+        let mut read = |info: &tantivy::postings::TermInfo| -> Result<()> {
+            let mut postings = inverted
+                .read_postings_from_terminfo(info, IndexRecordOption::Basic)
+                .map_err(io)?;
+            while postings.doc() != TERMINATED {
+                if alive.is_none_or(|alive| alive.is_alive(postings.doc())) {
+                    docs.push(postings.doc());
+                }
+                postings.advance();
+            }
+            Ok(())
+        };
+        for (start, end) in ranges {
+            let first = Term::from_field_i64(self.rowid_field, start);
+            // One rowid to the id: its term, looked up.
+            if end - start == 1 {
+                if let Some(info) = inverted.get_term_info(&first).map_err(io)? {
+                    read(&info)?;
+                }
+                continue;
+            }
+            let past = Term::from_field_i64(self.rowid_field, end);
+            let mut terms = inverted
+                .terms()
+                .range()
+                .ge(first.serialized_value_bytes())
+                .lt(past.serialized_value_bytes())
+                .into_stream()
+                .map_err(io)?;
+            while terms.advance() {
+                read(terms.value())?;
+            }
+        }
+        // Rowids do not run in document order, and a document is named once.
+        docs.sort_unstable();
+        docs.dedup();
+        Ok(Some(docs))
     }
 
     /// The tie key a segment's documents are cut by: the `tie_field` (a

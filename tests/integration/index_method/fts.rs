@@ -431,6 +431,108 @@ fn a_scored_query_under_a_rowid_among_blob_gives_the_best_of_the_named_documents
     }
 }
 
+/// A blob that names few of a segment's documents is answered from those documents alone,
+/// found by their rowid terms: whatever the query's shape (one term, several, a term written
+/// twice, a phrase, a required term, a second weighted field), whatever the ids (one, a
+/// scattered few, an id of several rowids, one below zero), the rows and scores are those of
+/// the unfiltered query cut to the named documents, and an erased document is not among them.
+#[test]
+fn a_blob_that_names_few_documents_is_answered_from_them_alone_whatever_the_query() {
+    use turso_core::vector::among::blob;
+    use turso_core::{ConnectOpts, Database, DatabaseOpts, MemoryIO, OpenFlags};
+    let db = Database::open_file_with_flags(
+        Arc::new(MemoryIO::new()),
+        "fts-among-few.db",
+        OpenFlags::default(),
+        DatabaseOpts::new().with_index_method(true),
+        None,
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(turso_core::SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT, body TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX docs_fts ON docs USING fts(title, body) WITH (weights = 'title=2.0,body=1.0')")
+        .unwrap();
+    // Document `id` says "alpha" once for each of its low three bits set; every seventh says
+    // "beta gamma" together and every seventh after it says both words apart; every fifth has
+    // "alpha" for a title. Ids run from -8 to 3999, a thousand a statement.
+    let text = |id: i64| {
+        let alphas = "alpha ".repeat((id.rem_euclid(8)).count_ones() as usize);
+        let pair = match id.rem_euclid(7) {
+            0 => "beta gamma ",
+            3 => "gamma spacer beta ",
+            _ => "",
+        };
+        let title = if id.rem_euclid(5) == 0 { "alpha" } else { "untitled" };
+        format!("({id}, '{title}', '{alphas}{pair}filler words of document number{}')", id.rem_euclid(1000))
+    };
+    for ids in [(-8..992), (992..1992), (1992..2992), (2992..4000)] {
+        let values: Vec<String> = ids.map(text).collect();
+        conn.execute(format!("INSERT INTO docs VALUES {}", values.join(","))).unwrap();
+    }
+    conn.execute("DELETE FROM docs WHERE id % 10 = 0").unwrap();
+    let scored = |sql: String| -> Vec<(i64, f64)> {
+        conn.prepare(sql)
+            .unwrap()
+            .run_collect_rows()
+            .unwrap()
+            .into_iter()
+            .map(|row| (row[0].as_int().unwrap(), row[1].as_float()))
+            .collect()
+    };
+    let hex = |blob: Vec<u8>| -> String {
+        let digits: String = blob.iter().map(|byte| format!("{byte:02x}")).collect();
+        format!("X'{digits}'")
+    };
+    type Named = Box<dyn Fn(i64) -> bool>;
+    let scattered: Vec<u64> = (0..20).map(|i| 7 + i * 199).collect();
+    let cases: Vec<(&str, Vec<u8>, Named)> = vec![
+        ("one document", blob(false, 0, [2107]), Box::new(|id| id == 2107)),
+        ("an erased document", blob(false, 0, [2110]), Box::new(|_| false)),
+        ("three scattered", blob(false, 0, [35, 1403, 3997]), Box::new(|id| [35, 1403, 3997].contains(&id))),
+        ("twenty scattered", blob(false, 0, scattered.clone()), Box::new(move |id| id >= 0 && scattered.contains(&(id as u64)))),
+        ("ids of four rowids", blob(false, 2, [7, 350, 900]), Box::new(|id| [7, 350, 900].contains(&(id >> 2)))),
+        ("an id below zero", blob(false, 2, [(-2i64) as u64, 10]), Box::new(|id| [-2, 10].contains(&(id >> 2)))),
+        ("no id at all", blob(false, 0, []), Box::new(|_| false)),
+    ];
+    let queries = ["alpha", "alpha beta", "alpha beta alpha", "\"beta gamma\"", "+gamma alpha", "gamma -alpha"];
+    for columns in ["body", "title, body"] {
+        for query in queries {
+            let every = scored(format!(
+                "SELECT id, fts_score({columns}, '{query}') AS score FROM docs WHERE fts_match({columns}, '{query}') ORDER BY score DESC LIMIT 100000"
+            ));
+            assert!(every.len() > 100, "{columns} {query}: {} matches", every.len());
+            for (case, rows, named) in &cases {
+                let got = scored(format!(
+                    "SELECT id, fts_filtered_score({columns}, '{query}', {}) AS score FROM docs ORDER BY score DESC LIMIT 10",
+                    hex(rows.clone())
+                ));
+                let among: Vec<(i64, f64)> = every.iter().copied().filter(|(id, _)| named(*id)).collect();
+                let at = format!("{columns} / {query} / {case}");
+                assert_eq!(got.len(), among.len().min(10), "{at}: {got:?} of {among:?}");
+                for (id, score) in &got {
+                    let unfiltered = among.iter().find(|(other, _)| other == id).unwrap_or_else(|| panic!("{at}: document {id} is not a named match"));
+                    assert!((score - unfiltered.1).abs() <= unfiltered.1.abs() * 1e-5, "{at}: document {id} scores {score}, unfiltered {}", unfiltered.1);
+                }
+                if let Some((_, last)) = got.last() {
+                    let better = among.iter().filter(|(_, score)| *score > last + last.abs() * 1e-5).count();
+                    assert!(better < 10, "{at}: {better} named documents score above the last kept");
+                }
+            }
+        }
+    }
+    // A phrase is its two words together: a document that has both apart is no match of it,
+    // named or not.
+    let phrase = scored(format!(
+        "SELECT id, fts_filtered_score(body, '\"beta gamma\"', {}) AS score FROM docs ORDER BY score DESC LIMIT 10",
+        hex(blob(false, 0, [7, 3, 14, 17]))
+    ));
+    assert_eq!(phrase.iter().map(|(id, _)| *id).collect::<std::collections::BTreeSet<_>>(), [7, 14].into_iter().collect());
+}
+
 /// A LIMIT value that an FTS pattern cannot coerce to an integer is a datatype mismatch, as for a
 /// plain LIMIT, and not a constraint error.
 #[test]

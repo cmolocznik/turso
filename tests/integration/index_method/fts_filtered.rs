@@ -1693,9 +1693,11 @@ fn the_ceiling_is_the_sum_of_the_terms_weights_and_bounds_every_score() {
     // A rarer term weighs more, and a document full of a term nears the term's weight.
     assert!(ceiling("beta") > ceiling("alpha"));
     assert!(best("gamma").unwrap() > 0.8 * ceiling("gamma"));
-    // A term no document holds adds nothing; alone it is a ceiling of nothing.
-    assert_eq!(ceiling("alpha absent"), ceiling("alpha"));
-    assert_eq!(ceiling("absent"), 0.0);
+    // A term no document holds counts in full: a hit without it holds less of the query.
+    assert!(ceiling("alpha absent") > 2.0 * ceiling("alpha"));
+    assert!(best("alpha absent").unwrap() < 0.5 * ceiling("alpha absent"));
+    // A clause a document must not match is no part of what it could score.
+    assert!((ceiling("alpha -beta") - ceiling("alpha")).abs() < 1e-5);
 }
 
 #[test]
@@ -1750,4 +1752,93 @@ fn length_scale_divides_the_length_part_of_the_normalization() {
     assert!(conn
         .execute("CREATE INDEX other_fts ON other USING fts(body) WITH (length_scale = 0)")
         .is_err());
+}
+
+/// A fresh database with `notes(id, title, body)` under an fts index made `with` these options.
+fn notes(with: &str) -> (tempfile::TempDir, Arc<Database>, Arc<Connection>) {
+    let dir = tempfile::tempdir().unwrap();
+    let io: Arc<dyn turso_core::IO> = Arc::new(PlatformIO::new().unwrap());
+    let db = Database::open_file_with_flags(
+        io,
+        dir.path().join("notes.db").to_str().unwrap(),
+        OpenFlags::default(),
+        DatabaseOpts::new().with_index_method(true),
+        None,
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(turso_core::SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE notes(id INTEGER PRIMARY KEY, title TEXT, body TEXT)")
+        .unwrap();
+    conn.execute(format!(
+        "CREATE INDEX notes_fts ON notes USING fts(title, body) WITH ({with})"
+    ))
+    .unwrap();
+    (dir, db, conn)
+}
+
+#[test]
+fn the_ceiling_bounds_every_score_under_a_length_scale_field_weights_and_short_documents() {
+    for with in [
+        "length_scale = 3",
+        "length_scale = 0.01",
+        "weights = 'title=2.0,body=1.0'",
+        "weights = 'title=3.0,body=1.0', length_scale = 3",
+    ] {
+        let (_dir, _db, conn) = notes(with);
+        conn.execute(
+            "INSERT INTO notes VALUES (1, 'alpha', 'beta'), (2, 'alpha alpha', 'gamma'), \
+             (3, 'delta', 'alpha beta'), (4, 'beta', 'delta')",
+        )
+        .unwrap();
+        for query in ["alpha", "alpha beta", "beta delta gamma"] {
+            let ceiling = one_real(
+                &conn,
+                "SELECT fts_ceiling(title, body, ?1) AS ceiling FROM notes ORDER BY ceiling DESC LIMIT 1",
+                query,
+            )
+            .expect("one ceiling row");
+            let best = one_real(
+                &conn,
+                "SELECT fts_score(title, body, ?1) AS score FROM notes ORDER BY score DESC LIMIT 1",
+                query,
+            )
+            .expect("a hit");
+            assert!(
+                best.is_finite() && best > 0.0 && best <= ceiling * 1.000_001,
+                "{with}, {query}: best {best}, ceiling {ceiling}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_ceiling_after_a_streamed_match_on_one_statement_cache_answers_its_own_row() {
+    let (_dir, _db, conn) = notes("length_scale = 3");
+    conn.execute("INSERT INTO notes VALUES (1, 'alpha', 'beta'), (2, 'alpha', 'gamma')")
+        .unwrap();
+    for _ in 0..2 {
+        let mut matched = conn
+            .prepare("SELECT id FROM notes WHERE fts_match(title, body, 'alpha')")
+            .unwrap();
+        assert_eq!(matched.run_collect_rows().unwrap().len(), 2);
+        let ceiling = one_real(
+            &conn,
+            "SELECT fts_ceiling(title, body, ?1) AS ceiling FROM notes ORDER BY ceiling DESC LIMIT 1",
+            "alpha",
+        );
+        assert!(ceiling.is_some_and(|c| c > 0.0), "{ceiling:?}");
+    }
+    // An empty index: a ceiling of nothing, not a division by no documents.
+    let (_dir, _db, conn) = notes("length_scale = 3");
+    assert_eq!(
+        one_real(
+            &conn,
+            "SELECT fts_ceiling(title, body, ?1) AS ceiling FROM notes ORDER BY ceiling DESC LIMIT 1",
+            "alpha",
+        ),
+        Some(0.0)
+    );
 }

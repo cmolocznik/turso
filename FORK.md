@@ -2691,8 +2691,10 @@ holds and measured better with other BM25 constants than tantivy's.
   `SELECT fts_ceiling(text, ?1) AS ceiling FROM t ORDER BY ceiling DESC LIMIT 1` gives one row,
   the most any document could score for the query: the sum over its term clauses of the term's
   BM25 weight (`Bm25Weight::max_score`), which a document reaches as the term's frequency in it
-  grows. A term no document holds adds nothing. The statistics are the index's own, as
-  `fts_score`'s. A hit's score divided by it is the share of the query the hit holds. Before it the
+  grows, times the weight of the term's field. The weights are built from the same statistics
+  `fts_score` uses, the index's `length_scale` included, so every score is at or under it. A term
+  no document holds counts at the weight of a term in no document (the question asked for it and
+  no hit can hold it); an excluded clause (`-term`) counts nothing; an empty index gives 0. A hit's score divided by it is the share of the query the hit holds. Before it the
   store asked one top-1 search per question word: 2 to 9 ms a question against 0.2 to 0.8 ms.
 - **`WITH (length_scale = c)`**, a number from 0.01 to 100, default 1 (tantivy's scoring,
   unchanged). tantivy fixes BM25's k1 at 1.2 and b at 0.75 as private constants and normalizes a

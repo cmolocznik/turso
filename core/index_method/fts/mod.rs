@@ -898,10 +898,11 @@ struct Lengthened<'a> {
 impl tantivy::query::Bm25StatisticsProvider for Lengthened<'_> {
     fn total_num_tokens(&self, field: Field) -> tantivy::Result<u64> {
         let tokens = self.inner.total_num_tokens(field)?;
-        Ok(if self.scale == 1.0 {
+        // Never down to none while there are tokens: an average length of zero has no score.
+        Ok(if self.scale == 1.0 || tokens == 0 {
             tokens
         } else {
-            (tokens as f64 * f64::from(self.scale)).round() as u64
+            ((tokens as f64 * f64::from(self.scale)).round() as u64).max(1)
         })
     }
 
@@ -2860,10 +2861,13 @@ impl FtsCursor {
 
     /// `fts_ceiling(cols, ?1 query)`: one row, the most any document could
     /// score for the query: the sum over its term clauses of the term's BM25
-    /// weight, which a document reaches as the term's frequency in it grows.
-    /// A caller divides a hit's score by it to learn how much of the query
-    /// the hit holds. The statistics are the index's own, as `fts_score`'s,
-    /// and a term no document holds adds nothing.
+    /// weight, which a document nears as the term's frequency in it grows,
+    /// times its field's weight. Clauses a document must not match are left
+    /// out. A term no document holds counts at its full weight: a hit that
+    /// lacks it holds that much less of the query. A caller divides a hit's
+    /// score by the ceiling to learn how much of the query the hit holds. The
+    /// statistics are the ones `fts_score` scores with, `length_scale`
+    /// included. A boost written in the query text is not read.
     fn query_ceiling(&mut self, values: &[Register]) -> Result<bool> {
         // values: [pattern, query, limit, fields]
         let query_str = match values.get(1).map(Register::get_value) {
@@ -2885,24 +2889,43 @@ impl FtsCursor {
             .searcher
             .as_ref()
             .expect("FTS searcher initialized by query_start");
+        /// The terms of the clauses a document may match.
+        fn wanted(query: &dyn Query, terms: &mut Vec<Term>) {
+            match query.downcast_ref::<tantivy::query::BooleanQuery>() {
+                Some(boolean) => {
+                    for (occur, clause) in boolean.clauses() {
+                        if *occur != tantivy::query::Occur::MustNot {
+                            wanted(clause.as_ref(), terms);
+                        }
+                    }
+                }
+                None => query.query_terms(&mut |term, _| terms.push(term.clone())),
+            }
+        }
+        let mut terms = Vec::new();
+        wanted(query.as_ref(), &mut terms);
+        let statistics = Lengthened {
+            inner: searcher,
+            scale: self.length_scale,
+        };
         let mut ceiling = 0f64;
-        let mut failed = None;
-        query.query_terms(&mut |term, _| {
-            // A term no document holds is nothing the index could give the query.
-            match searcher.doc_freq(term) {
-                Ok(0) => return,
-                Ok(_) => {}
-                Err(error) => return failed = Some(error),
+        // An empty index scores nothing, and has no average length to weigh by.
+        if searcher.num_docs() > 0 {
+            for term in &terms {
+                let weight =
+                    tantivy::query::Bm25Weight::for_terms(&statistics, std::slice::from_ref(term))
+                        .map_err(|error| {
+                            LimboError::InternalError(format!(
+                                "FTS ceiling statistics error: {error}"
+                            ))
+                        })?;
+                let boost = self
+                    .field_boosts
+                    .iter()
+                    .find(|(field, _)| *field == term.field())
+                    .map_or(1.0, |(_, boost)| *boost);
+                ceiling += f64::from(weight.max_score()) * f64::from(boost);
             }
-            match tantivy::query::Bm25Weight::for_terms(searcher, std::slice::from_ref(term)) {
-                Ok(weight) => ceiling += f64::from(weight.max_score()),
-                Err(error) => failed = Some(error),
-            }
-        });
-        if let Some(error) = failed {
-            return Err(LimboError::InternalError(format!(
-                "FTS ceiling statistics error: {error}"
-            )));
         }
         self.ceiling_row = Some(ceiling);
         self.current_hits.clear();
@@ -4864,6 +4887,9 @@ impl IndexMethodCursor for FtsCursor {
         self.current_pattern = pattern_idx;
         self.population_row = None;
         self.ceiling_row = None;
+        // Before any pattern answers: a pattern with its own row or hits must not be read
+        // through a stream an earlier query left.
+        self.streaming_hits = None;
         if pattern_idx == FTS_PATTERN_CEILING {
             return Ok(IOResult::Done(self.query_ceiling(values)?));
         }

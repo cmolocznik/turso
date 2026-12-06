@@ -99,6 +99,85 @@ fn rows_of(conn: &Arc<Connection>, sql: &str) -> Vec<Vec<Value>> {
     conn.prepare(sql).unwrap().run_collect_rows().unwrap()
 }
 
+/// Fifteen documents, three of which (ids 5, 10 and 15) mention 'hello' three times and twelve
+/// once, so their scores take two values. Each list of `statements` is one INSERT, so one segment
+/// holding its documents in the order given.
+fn tied_documents(statements: &[Vec<i64>]) -> Arc<Connection> {
+    let db = turso_core::Database::open(
+        Arc::new(turso_core::MemoryIO::new()),
+        ":memory:",
+        turso_core::OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(turso_core::DatabaseOpts::default().with_index_method(true)),
+    )
+    .unwrap();
+    let conn = db
+        .connect(turso_core::ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX notes_fts ON notes USING fts(body)")
+        .unwrap();
+    for ids in statements {
+        let rows: Vec<String> = ids
+            .iter()
+            .map(|id| {
+                let body = if id % 5 == 0 {
+                    "hello hello hello world"
+                } else {
+                    "hello world"
+                };
+                format!("({id}, '{body}')")
+            })
+            .collect();
+        conn.execute(format!("INSERT INTO notes VALUES {}", rows.join(", ")))
+            .unwrap();
+    }
+    conn
+}
+
+/// Hits with equal scores come in rowid order, and a LIMIT that cuts through them keeps the
+/// lowest rowids, whatever order the documents were written in and however many segments hold
+/// them: a segment's place among the segments is the order of a random id, and a document's
+/// place in its segment is the order it was written in, so neither may order a result.
+#[test]
+fn hits_with_equal_scores_come_in_rowid_order_however_they_were_written() {
+    let ascending: Vec<i64> = (1..=15).collect();
+    let descending: Vec<i64> = ascending.iter().rev().copied().collect();
+    // Five segments of three documents, each written against its rowids.
+    let scattered: Vec<Vec<i64>> = (0..5)
+        .map(|k| descending.iter().copied().filter(|id| id % 5 == k).collect())
+        .collect();
+    let want: Vec<i64> = [5, 10, 15]
+        .into_iter()
+        .chain((1..=15).filter(|id| id % 5 != 0))
+        .collect();
+    let scored = "SELECT id, fts_score(body, 'hello') AS score FROM notes \
+                  WHERE fts_match(body, 'hello') ORDER BY score DESC";
+    for (way, statements) in [vec![ascending], vec![descending], scattered]
+        .iter()
+        .enumerate()
+    {
+        let conn = tied_documents(statements);
+        let ids = |sql: &str| -> Vec<i64> {
+            rows_of(&conn, sql)
+                .into_iter()
+                .map(|row| row[0].as_int().unwrap())
+                .collect()
+        };
+        // Below the number of documents the best are kept in a heap as they are met.
+        for limit in [1usize, 2, 3, 4, 7, 14] {
+            assert_eq!(
+                ids(&format!("{scored} LIMIT {limit}")),
+                want[..limit],
+                "way {way}, LIMIT {limit}"
+            );
+        }
+        // At it or with none, every match is sorted.
+        assert_eq!(ids(&format!("{scored} LIMIT 15")), want, "way {way}, LIMIT 15");
+        assert_eq!(ids(scored), want, "way {way}, no LIMIT");
+    }
+}
+
 /// The score the FTS index provides for a query is a computed value with no column collation, so
 /// a DISTINCT, a compound SELECT and an IN subquery over it plan and run.
 #[test]

@@ -2711,6 +2711,70 @@ Tests (`tests/integration/index_method/fts_filtered.rs`):
 `length_scale_divides_the_length_part_of_the_normalization` (scores against the formula at 1 and
 at 3, and an out-of-range scale refused).
 
+### `fts`: a sum of terms is searched exactly, and equal scores are cut by rowid
+2026-12-06. `core/index_method/fts/sum.rs` (new) and `core/index_method/fts/mod.rs`
+(`FtsCursor::query_filtered`, the ordered arm of `query_start`, `term_query`, `sum_of`,
+`ScoredHit`). For the store's recall, which rests on the first hits of a keyword search and found
+them different between two builds of one brain.
+
+Three things were wrong, measured on 590,118 rows and 3,120 questions, first 20 hits, the index at
+`length_scale = 3`, two builds of the same rows compared row for row:
+- **Equal scores came in index order.** tantivy's `TopDocs` and the filtered search's own heap cut
+  a tie by `(segment, document)`, and a segment's place is the order of a random id. 1,592
+  questions gave different lists on the two builds.
+- **The pruned search left out hits that belong in the answer.** tantivy stores one
+  `(fieldnorm_id, term_freq)` pair a block of postings, the document of the block that scores
+  highest under the segment's own average length when it is written
+  (`postings/serializer.rs`, `write_block`), and Block-Max WAND skips a block by that pair's score
+  under the query's weight. A query that scores under another average, which `length_scale` and a
+  filter's admitted set both give it, can score another document of the block higher, so the pair
+  is no bound. Against every match scored, 43 questions lost a row that stands in the first 20
+  (the best of them 7th, its score 7.9% above the cut); with the scale taken out at query time,
+  none.
+- **One document's score differed in its last bits.** The pruning scorers add a document's term
+  scores in the order they meet them. Between the two builds 1,055 scores differed by 1 to 4 ulps,
+  which reorders near ties.
+
+What changed:
+- **`sum.rs`** searches any query that is a sum of terms: a parsed query of plain terms
+  (`sum_of`: one term, or `should` terms of which one must match), and every JSON term query
+  (`must`, `should`, and a `phrase` that admits without scoring). A document's score is the f32
+  sum of its terms' scores in the order the query wrote them, so it is the same whichever search
+  finds it. The search is MaxScore over tantivy's public `BlockSegmentPostings`, with bounds that
+  hold under any statistics: a term's is its weight, and a block's is worked out from its stored
+  pair. With `M` the pair's factor under the segment's average, `K = 1/M - 1`, `a` the constant
+  part of a factor's length term and `c` the query's average over the segment's, no document of
+  the block scores a factor above `1 / (1 + K/c)` where `c >= 1`, or above `M` (`K <= a`) or
+  `1 / (1 + K/c + a(1 - 1/c))` where `c < 1`. Bounds are summed in f64 and raised by a part in
+  ten thousand against f32 rounding, and a document is passed over only where its bound is
+  strictly below the lowest kept score. Nothing stored changes, so no index is built again.
+- It serves the unfiltered ordered search with and without a LIMIT, the search among the rows of
+  a `rowid_among` blob (driven by the named documents where they are few), and the search under a
+  JSON filter. `rescore_in_clause_order`, the slack band beside the heap and `disjunct_weights`
+  are gone.
+- **Any other query** (a boost, a parsed phrase, a required or excluded clause, a nested one)
+  keeps tantivy's scorers. Its pruning is used only where the query scores under the index's own
+  statistics (`length_scale` of 1 and no filter); otherwise every match is scored.
+- **`ScoredHit`** orders by score, then the tie key, then the rowid ascending; a segment's or a
+  document's place orders nothing. `TieKeys::Rowid` holds no column.
+
+Measured after, same brains: the pruned search equals every match scored on all 3,120 questions,
+ids and score bits, on both builds, and the two builds give identical lists. Time of the keyword
+search a question, median by family: 0.8 to 5.5 ms, against 0.8 to 3.4 ms for tantivy's pruning
+(which lost rows) and 1.2 to 19.2 ms for tantivy scoring every match. The engine with no LIMIT is
+slower than tantivy's union (1.6 to 48 ms): it walks its lists a document at a time.
+
+Tests (`tests/integration/index_method/`):
+`fts_filtered::a_filtered_sum_of_terms_equals_the_oracle_at_every_limit_under_any_length_scale`
+(tantivy's own `Bm25Weight` as the oracle, scale 0.5, 1 and 3, random filters, required terms,
+five segments with erased documents, limits 1 to all: ids and score bits),
+`fts_filtered::an_unfiltered_sum_cut_at_a_limit_is_the_head_of_the_sum_uncut` (the same scales;
+the oracle while nothing was deleted; blobs naming a third, all but a third and a few),
+`fts_filtered::a_sum_over_two_columns_cut_at_a_limit_is_the_head_of_the_sum_uncut`,
+`fts_filtered::equal_scores_and_equal_tie_keys_come_in_rowid_order_however_they_were_written`,
+`fts::hits_with_equal_scores_come_in_rowid_order_however_they_were_written`. The suite's earlier
+oracle tests of the filtered search pass unchanged.
+
 ## Taken upstream
 
 ### Lost wakeup in `Completion::set_waker`

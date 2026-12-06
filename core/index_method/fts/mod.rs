@@ -69,6 +69,7 @@ mod directory;
 mod filter;
 mod format;
 mod rows;
+mod sum;
 
 use directory::{BuildDirectory, FileBytes, SnapshotDirectory};
 use format::{
@@ -1625,43 +1626,40 @@ pub(crate) const FTS_PATTERN_SEGMENTS: i64 = 10;
 /// up once a segment.
 const AMONG_FEW: u64 = 32;
 
-/// The weight of each clause of a query that is a disjunction of terms and
-/// nothing else: one term query, or a boolean query of `should` term clauses
-/// of which one must match. Such a query scores a document by the sum of the
-/// clauses it matches, a repeated term counted as often as it is written.
-/// Any other query (a boost, a phrase, a required or excluded clause, a
-/// nested one) has none.
-fn disjunct_weights(
-    query: &dyn Query,
-    statistics: &dyn tantivy::query::Bm25StatisticsProvider,
-    searcher: &Searcher,
-) -> Result<Option<Vec<Box<dyn tantivy::query::Weight>>>> {
+/// A parsed query as a sum of terms, where it is one and nothing else: one
+/// term, or a boolean query of `should` terms of which one must match. A
+/// repeated term stands as often as it is written. Any other query (a boost,
+/// a phrase, a required or excluded clause, a nested one) is none.
+fn sum_of(query: &dyn Query) -> Option<sum::Sum> {
     use tantivy::query::{BooleanQuery, Occur, TermQuery};
     let terms: Vec<&TermQuery> = if let Some(term) = query.downcast_ref::<TermQuery>() {
         vec![term]
     } else if let Some(boolean) = query.downcast_ref::<BooleanQuery>() {
         if boolean.clauses().is_empty() || boolean.get_minimum_number_should_match() != 1 {
-            return Ok(None);
+            return None;
         }
         let mut terms = Vec::with_capacity(boolean.clauses().len());
         for (occur, clause) in boolean.clauses() {
             match (occur, clause.downcast_ref::<TermQuery>()) {
                 (Occur::Should, Some(term)) => terms.push(term),
-                _ => return Ok(None),
+                _ => return None,
             }
         }
         terms
     } else {
-        return Ok(None);
+        return None;
     };
-    terms
+    let clauses = terms
         .into_iter()
-        .map(|term| {
-            term.weight(EnableScoring::enabled_from_statistics_provider(statistics, searcher))
-                .map_err(|e| LimboError::InternalError(format!("FTS term weight: {e}")))
+        .map(|term| sum::Clause {
+            term: term.term().clone(),
+            required: false,
         })
-        .collect::<Result<Vec<_>>>()
-        .map(Some)
+        .collect();
+    Some(sum::Sum {
+        clauses,
+        gate: None,
+    })
 }
 
 /// The documents a blob names in one segment, ascending, as a doc set a
@@ -1697,47 +1695,67 @@ impl Scorer for NamedDocs {
     }
 }
 
-/// One hit of a filtered query. A better hit has the higher score, then the
-/// lower tie key, then the earlier document, so the heap's minimum is the
-/// hit a better one displaces.
+/// One hit of a scored query cut at a limit. A better hit has the higher
+/// score, then the lower tie key, then the lower rowid (a document with none
+/// last), so the heap's minimum is the hit a better one displaces. Nothing
+/// in the order is a segment's or a document's place in the index, so the
+/// same rows give the same hits in the same order however they were written.
 #[derive(Debug, Clone, Copy)]
-struct FilteredHit {
+struct ScoredHit {
     score: f32,
     key: (u64, u64),
+    rowid: Option<i64>,
     segment_ord: u32,
     doc: tantivy::DocId,
 }
 
-impl PartialEq for FilteredHit {
+impl ScoredHit {
+    /// The row the hit is, or the error of a document indexed without one.
+    fn row(&self) -> Result<i64> {
+        self.rowid
+            .ok_or_else(|| LimboError::InternalError("FTS: rowid fast field missing value".into()))
+    }
+}
+
+impl PartialEq for ScoredHit {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == std::cmp::Ordering::Equal
     }
 }
 
-impl Eq for FilteredHit {}
+impl Eq for ScoredHit {}
 
-impl PartialOrd for FilteredHit {
+impl PartialOrd for ScoredHit {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for FilteredHit {
+impl Ord for ScoredHit {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let rowid = |hit: &Self| hit.rowid.map_or((1, 0), |rowid| (0, rowid));
         self.score
             .total_cmp(&other.score)
-            .then((other.key, other.segment_ord, other.doc).cmp(&(
-                self.key,
-                self.segment_ord,
-                self.doc,
-            )))
+            .then((other.key, rowid(other)).cmp(&(self.key, rowid(self))))
     }
 }
 
-/// A segment's tie keys.
+/// The lowest score tantivy's pruning scorers must still report once `limit`
+/// hits are kept: one step below the lowest kept score, so a document tied
+/// with it is still seen and enters when it orders before it. Every score
+/// until then.
+fn floor_of(best: &std::collections::BinaryHeap<std::cmp::Reverse<ScoredHit>>, limit: usize) -> f32 {
+    if best.len() < limit {
+        return f32::MIN;
+    }
+    best.peek().map_or(f32::MIN, |hit| hit.0.score.next_down())
+}
+
+/// A segment's tie keys: the tie field's two columns, or none where hits
+/// tie by rowid alone.
 enum TieKeys {
     Field(Column<u64>, Column<u64>),
-    Rowid(Column<i64>),
+    Rowid,
 }
 
 impl TieKeys {
@@ -1747,13 +1765,7 @@ impl TieKeys {
                 (Some(high), Some(low)) => (high, low),
                 _ => (u64::MAX, u64::MAX),
             },
-            // Ascending i64 order as unsigned: flip the sign bit.
-            Self::Rowid(rowid) => (
-                rowid
-                    .first(doc)
-                    .map_or(u64::MAX, |r| (r as u64) ^ (1 << 63)),
-                0,
-            ),
+            Self::Rowid => (0, 0),
         }
     }
 }
@@ -2306,15 +2318,18 @@ impl FtsCursor {
             Some(_) => None,
             None => Some(self.parse_filter(&filter_text)?),
         };
-        // A term query's clause order is the order its kept documents'
-        // scores are summed in.
-        let (query, clauses): (Box<dyn Query>, Option<Vec<Term>>) =
+        // A query that is a sum of terms is searched by `sum`; any other by
+        // tantivy's scorers.
+        let (query, summed): (Option<Box<dyn Query>>, Option<sum::Sum>) =
             if query_str.trim_start().starts_with('{') {
-                let (query, clauses) = self.term_query(&query_str, &fields)?;
-                (query, Some(clauses))
+                (None, Some(self.term_query(&query_str, &fields)?))
             } else {
                 let parser = self.selected_parser(&fields)?;
-                (parse_bounded_query(&parser, &query_str)?, None)
+                let query = parse_bounded_query(&parser, &query_str)?;
+                match sum_of(query.as_ref()) {
+                    Some(summed) => (None, Some(summed)),
+                    None => (Some(query), None),
+                }
             };
         let admitted = match &filter {
             Some(filter) => Some(self.admitted_sets(&filter_text, filter)?),
@@ -2325,12 +2340,17 @@ impl FtsCursor {
             .as_ref()
             .expect("FTS searcher initialized by query_start");
         let readers = searcher.segment_readers();
-        let mut terms = Vec::new();
-        query.query_terms(&mut |term, _| {
-            if !terms.contains(term) {
-                terms.push(term.clone());
-            }
-        });
+        let mut terms = match &summed {
+            Some(summed) => summed.terms(),
+            None => Vec::new(),
+        };
+        if let Some(query) = &query {
+            query.query_terms(&mut |term, _| {
+                if !terms.contains(term) {
+                    terms.push(term.clone());
+                }
+            });
+        }
         let counted = match &admitted {
             Some(admitted) => Some(filter::FilteredStatistics::count(readers, admitted, &terms)?),
             None => None,
@@ -2357,38 +2377,34 @@ impl FtsCursor {
         if limit == 0 || none_named {
             return Ok(false);
         }
-        let weight = query
-            .weight(EnableScoring::enabled_from_statistics_provider(
-                statistics, searcher,
-            ))
-            .map_err(|e| LimboError::InternalError(format!("FTS query weight error: {e}")))?;
-        // The best `limit` hits in a min-heap: by score, then the tie key
-        // ascending, so the cut is exactly `limit` rows. The scorers report a
-        // document only above their threshold, so the threshold sits just
-        // below the lowest kept score: a document tied with it still enters
-        // when its key orders before the last kept one.
-        //
-        // A term query's scores are summed afterwards in clause order: the
-        // pruning scorers add a document's term scores in whatever order they
-        // meet them, and f32 addition is not associative. The selection then
-        // keeps, beside the heap, every hit within a slack of its lowest
-        // score (far wider than any reordering moves a sum), and the kept
-        // hits are scored again in clause order before the cut.
-        let fixed = clauses.is_some();
-        let slack = |score: f32| {
-            if fixed {
-                score.abs() * 1e-5 + f32::MIN_POSITIVE
-            } else {
-                0.0
-            }
-        };
-        let mut best: std::collections::BinaryHeap<std::cmp::Reverse<FilteredHit>> =
-            std::collections::BinaryHeap::with_capacity(limit + 1);
-        let mut near: Vec<FilteredHit> = Vec::new();
-        let disjuncts = match among {
-            Some(_) => disjunct_weights(query.as_ref(), statistics, searcher)?,
+        let map =
+            |e: tantivy::TantivyError| LimboError::InternalError(format!("FTS search error: {e}"));
+        let mut search = match &summed {
+            Some(summed) => Some(sum::Search::new(summed, statistics, searcher, limit)?),
             None => None,
         };
+        let weight = match &query {
+            Some(query) => Some(
+                query
+                    .weight(EnableScoring::enabled_from_statistics_provider(
+                        statistics, searcher,
+                    ))
+                    .map_err(|e| {
+                        LimboError::InternalError(format!("FTS query weight error: {e}"))
+                    })?,
+            ),
+            None => None,
+        };
+        // tantivy's pruning skips a block of postings by a maximum stored when
+        // its segment was written, under that segment's statistics. It is
+        // used only where the query scores under the index's own: with a
+        // `length_scale` or a filter's admitted set every match is scored.
+        let prunable = self.length_scale == 1.0 && counted.is_none();
+        // The best `limit` hits of a query that is no sum, in a min-heap: by
+        // score, then the tie key and the rowid ascending, so the cut is
+        // exactly `limit` rows.
+        let mut best: std::collections::BinaryHeap<std::cmp::Reverse<ScoredHit>> =
+            std::collections::BinaryHeap::new();
         for (segment_ord, reader) in readers.iter().enumerate() {
             let bits = admitted.as_ref().map(|admitted| &admitted[segment_ord].bits);
             if bits.is_some_and(|bits| bits.count() == 0) {
@@ -2404,52 +2420,10 @@ impl FtsCursor {
                 (None, None) => false,
             };
             let keys = self.tie_keys(reader)?;
-            let floor = |best: &std::collections::BinaryHeap<std::cmp::Reverse<FilteredHit>>| {
-                if best.len() == limit {
-                    best.peek().map_or(f32::MIN, |hit| {
-                        (hit.0.score - slack(hit.0.score)).next_down()
-                    })
-                } else {
-                    f32::MIN
-                }
-            };
-            let threshold = floor(&best);
-            // Keep a hit the filter admits, and say what the next must score above.
-            let mut take = |doc: tantivy::DocId, score: f32, admitted: bool| {
-                if !admitted {
-                    return floor(&best);
-                }
-                let hit = FilteredHit {
-                    score,
-                    key: keys.key(doc),
-                    segment_ord: segment_ord as u32,
-                    doc,
-                };
-                if best.len() < limit {
-                    best.push(std::cmp::Reverse(hit));
-                } else if best.peek().is_some_and(|lowest| hit > lowest.0) {
-                    best.push(std::cmp::Reverse(hit));
-                    let out = best.pop().expect("over the limit").0;
-                    if fixed {
-                        near.push(out);
-                    }
-                } else if fixed
-                    && best
-                        .peek()
-                        .is_some_and(|lowest| score >= lowest.0.score - slack(lowest.0.score))
-                {
-                    near.push(hit);
-                }
-                floor(&best)
-            };
-            let map = |e: tantivy::TantivyError| {
-                LimboError::InternalError(format!("FTS search error: {e}"))
-            };
-            // Where the blob names few of the segment's documents, the scorers
-            // would report nearly every match only to have it turned away,
-            // with no threshold to prune by until `limit` are kept. The named
-            // documents are found first and the query is moved to each of
-            // them in turn.
+            // Where the blob names few of the segment's documents, a search
+            // over the query's postings would meet nearly every match only to
+            // turn it away. The named documents are found first and the query
+            // is moved to each of them in turn.
             let few = among.as_ref().filter(|among| {
                 among.named().is_some_and(|named| {
                     named.len().saturating_mul(AMONG_FEW) <= u64::from(reader.max_doc())
@@ -2461,138 +2435,87 @@ impl FtsCursor {
                 Some(among) => self.named_docs(reader, among)?,
                 None => None,
             };
-            if let Some(docs) = docs {
-                if docs.is_empty() {
-                    continue;
-                }
-                match &disjuncts {
-                    // A disjunction of terms scores a document by its terms'
-                    // scores added in clause order. A term's scorer moves to
-                    // a document by its postings' skip data; the union's
-                    // would refill and score a window of 4,096 documents for
-                    // each one out of its window.
-                    Some(disjuncts) => {
-                        let mut scorers = disjuncts
-                            .iter()
-                            .map(|weight| weight.scorer(reader, 1.0).map_err(map))
-                            .collect::<Result<Vec<_>>>()?;
-                        for &doc in &docs {
-                            let (mut score, mut matched) = (0.0f32, false);
-                            for scorer in &mut scorers {
-                                if scorer.doc() < doc {
-                                    scorer.seek(doc);
-                                }
-                                if scorer.doc() == doc {
-                                    score += scorer.score();
-                                    matched = true;
-                                }
-                            }
-                            if matched {
-                                take(doc, score, true);
-                            }
-                        }
-                    }
-                    // Any other query meets the named documents as tantivy
-                    // intersects: a phrase or a required term is asked of
-                    // each without being run on past it.
-                    None => {
-                        let named: Box<dyn Scorer> = Box::new(NamedDocs { docs, at: 0 });
-                        let scorer = weight.scorer(reader, 1.0).map_err(map)?;
-                        let mut both =
-                            tantivy::query::intersect_scorers(vec![named, scorer], reader.max_doc());
-                        let mut doc = both.doc();
-                        while doc != TERMINATED {
-                            take(doc, both.score(), true);
-                            doc = both.advance();
-                        }
-                    }
-                }
+            if docs.as_ref().is_some_and(|docs| docs.is_empty()) {
                 continue;
             }
-            weight
-                .for_each_pruning(threshold, reader, &mut |doc, score| {
-                    take(doc, score, admits(doc))
-                })
-                .map_err(map)?;
-        }
-        let mut kept: Vec<FilteredHit> = best.into_iter().map(|hit| hit.0).collect();
-        if let Some(clauses) = &clauses {
-            let lowest = kept.iter().map(|hit| hit.score).fold(f32::MAX, f32::min);
-            kept.extend(
-                near.into_iter()
-                    .filter(|hit| hit.score >= lowest - slack(lowest)),
-            );
-            self.rescore_in_clause_order(&mut kept, clauses, statistics)?;
-        }
-        kept.sort_by(|a, b| b.cmp(a));
-        kept.truncate(limit);
-        self.current_hits.clear();
-        for hit in kept {
-            let rowid = self.rowid_readers[hit.segment_ord as usize]
-                .first(hit.doc)
-                .ok_or_else(|| {
-                    LimboError::InternalError("FTS: rowid fast field missing value".into())
-                })?;
-            self.current_hits
-                .push((hit.score, DocAddress::new(hit.segment_ord, hit.doc), rowid));
-        }
-        Ok(!self.current_hits.is_empty())
-    }
-
-    /// Score each hit again as the f32 sum of its terms' BM25 scores in
-    /// clause order, every term scored as its own term query under the
-    /// filtered statistics (exactly what the pruning scorers add).
-    fn rescore_in_clause_order(
-        &self,
-        hits: &mut [FilteredHit],
-        clauses: &[Term],
-        statistics: &dyn tantivy::query::Bm25StatisticsProvider,
-    ) -> Result<()> {
-        let searcher = self
-            .searcher
-            .as_ref()
-            .expect("FTS searcher initialized by query_start");
-        let map = |e: tantivy::TantivyError| LimboError::InternalError(format!("FTS rescore: {e}"));
-        let weights = clauses
-            .iter()
-            .map(|term| {
-                tantivy::query::TermQuery::new(term.clone(), IndexRecordOption::WithFreqs)
-                    .weight(EnableScoring::enabled_from_statistics_provider(
-                        statistics, searcher,
-                    ))
-                    .map_err(map)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        hits.sort_by_key(|hit| (hit.segment_ord, hit.doc));
-        let readers = searcher.segment_readers();
-        let mut start = 0;
-        while start < hits.len() {
-            let segment_ord = hits[start].segment_ord;
-            let end = start
-                + hits[start..]
-                    .iter()
-                    .take_while(|hit| hit.segment_ord == segment_ord)
-                    .count();
-            let reader = &readers[segment_ord as usize];
-            let mut scorers = weights
-                .iter()
-                .map(|weight| weight.scorer(reader, 1.0).map_err(map))
-                .collect::<Result<Vec<_>>>()?;
-            for hit in &mut hits[start..end] {
-                let mut score = 0.0f32;
-                for scorer in &mut scorers {
-                    if scorer.doc() < hit.doc {
-                        scorer.seek(hit.doc);
-                    }
-                    if scorer.doc() == hit.doc {
-                        score += scorer.score();
+            if let Some(search) = &mut search {
+                let segment = sum::Segment {
+                    ord: segment_ord as u32,
+                    reader,
+                    rowids,
+                    keys: &keys,
+                    named: docs.as_deref(),
+                };
+                // A named document was found alive under the blob's own rowids.
+                let named = docs.is_some();
+                search.segment(&segment, &|doc| named || admits(doc))?;
+                continue;
+            }
+            let weight = weight.as_ref().expect("a query that is no sum has a weight");
+            // Keep a hit the filter admits, and say what the next must score above.
+            let mut take = |doc: tantivy::DocId, score: f32, admitted: bool| {
+                if admitted {
+                    let hit = ScoredHit {
+                        score,
+                        key: keys.key(doc),
+                        rowid: rowids.first(doc),
+                        segment_ord: segment_ord as u32,
+                        doc,
+                    };
+                    if best.len() < limit {
+                        best.push(std::cmp::Reverse(hit));
+                    } else if best.peek().is_some_and(|lowest| hit > lowest.0) {
+                        best.push(std::cmp::Reverse(hit));
+                        best.pop();
                     }
                 }
-                hit.score = score;
+                floor_of(&best, limit)
+            };
+            if let Some(docs) = docs {
+                // The named documents are met as tantivy intersects: a phrase
+                // or a required term is asked of each without being run on
+                // past it.
+                let named: Box<dyn Scorer> = Box::new(NamedDocs { docs, at: 0 });
+                let scorer = weight.scorer(reader, 1.0).map_err(map)?;
+                let mut both =
+                    tantivy::query::intersect_scorers(vec![named, scorer], reader.max_doc());
+                let mut doc = both.doc();
+                while doc != TERMINATED {
+                    take(doc, both.score(), true);
+                    doc = both.advance();
+                }
+            } else if prunable {
+                let threshold = take(0, 0.0, false);
+                weight
+                    .for_each_pruning(threshold, reader, &mut |doc, score| {
+                        take(doc, score, admits(doc))
+                    })
+                    .map_err(map)?;
+            } else {
+                let mut scorer = weight.scorer(reader, 1.0).map_err(map)?;
+                let mut doc = scorer.doc();
+                while doc != TERMINATED {
+                    if admits(doc) {
+                        take(doc, scorer.score(), true);
+                    }
+                    doc = scorer.advance();
+                }
             }
-            start = end;
         }
-        Ok(())
+        let kept = match search {
+            Some(search) => search.finish(),
+            None => {
+                let mut kept: Vec<ScoredHit> = best.into_iter().map(|hit| hit.0).collect();
+                kept.sort_by(|a, b| b.cmp(a));
+                kept
+            }
+        };
+        self.current_hits.clear();
+        for hit in kept {
+            self.current_hits
+                .push((hit.score, DocAddress::new(hit.segment_ord, hit.doc), hit.row()?));
+        }
+        Ok(!self.current_hits.is_empty())
     }
 
     /// The live documents of a segment that a `rowid_among` blob names,
@@ -2668,7 +2591,7 @@ impl FtsCursor {
                     .u64(self.schema.get_field_name(low))
                     .map_err(map)?,
             ),
-            None => TieKeys::Rowid(reader.fast_fields().i64(ROWID_FIELD).map_err(map)?),
+            None => TieKeys::Rowid,
         })
     }
 
@@ -2762,7 +2685,7 @@ impl FtsCursor {
     /// BM25 with its frequency; a `must` term is also required. A repeated
     /// term counts once. `field` may be left out when the query selects one
     /// column.
-    fn term_query(&self, text: &str, fields: &str) -> Result<(Box<dyn Query>, Vec<Term>)> {
+    fn term_query(&self, text: &str, fields: &str) -> Result<sum::Sum> {
         let invalid = |what: &str| LimboError::InvalidArgument(format!("FTS term query: {what}"));
         if text.len() > FTS_MAX_QUERY_BYTES {
             return Err(invalid("too long"));
@@ -2833,33 +2756,22 @@ impl FtsCursor {
                 should.push(term);
             }
         }
-        let clause = |occur, term: &String| -> (tantivy::query::Occur, Box<dyn Query>) {
-            (
-                occur,
-                Box::new(tantivy::query::TermQuery::new(
-                    Term::from_field_text(field, term),
-                    IndexRecordOption::WithFreqs,
-                )),
-            )
+        // Clause order: the `must` terms, then the `should` terms.
+        let clause = |required: bool| {
+            move |term: &String| sum::Clause {
+                term: Term::from_field_text(field, term),
+                required,
+            }
         };
-        let clauses: Vec<_> = must
+        let clauses = must
             .iter()
-            .map(|t| clause(tantivy::query::Occur::Must, t))
-            .chain(
-                should
-                    .iter()
-                    .map(|t| clause(tantivy::query::Occur::Should, t)),
-            )
-            .collect();
-        let order = must
-            .iter()
-            .chain(&should)
-            .map(|t| Term::from_field_text(field, t))
+            .map(clause(true))
+            .chain(should.iter().map(clause(false)))
             .collect();
         // `phrase`, `[[position, term], ..]`: the document must carry the terms at those positions
         // relative to one another. It only admits: it adds nothing to a score, which stays the sum
         // of the `must` and `should` terms' scores.
-        let mut clauses = clauses;
+        let mut gate: Option<Box<dyn Query>> = None;
         if let Some(phrase) = object.get("phrase") {
             let pairs = phrase
                 .as_array()
@@ -2875,29 +2787,20 @@ impl FtsCursor {
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;
-            match pairs.len() {
+            gate = Some(match pairs.len() {
                 0 => return Err(invalid("a phrase names a term")),
-                1 => clauses.push((
-                    tantivy::query::Occur::Must,
-                    Box::new(tantivy::query::BoostQuery::new(
-                        Box::new(tantivy::query::TermQuery::new(pairs[0].1.clone(), IndexRecordOption::Basic)),
-                        0.0,
-                    )),
+                1 => Box::new(tantivy::query::TermQuery::new(
+                    pairs[0].1.clone(),
+                    IndexRecordOption::Basic,
                 )),
                 _ => {
                     let first = pairs.iter().map(|(position, _)| *position).min().unwrap_or(0);
                     let pairs = pairs.into_iter().map(|(position, term)| (position - first, term)).collect();
-                    clauses.push((
-                        tantivy::query::Occur::Must,
-                        Box::new(tantivy::query::BoostQuery::new(
-                            Box::new(tantivy::query::PhraseQuery::new_with_offset(pairs)),
-                            0.0,
-                        )),
-                    ));
+                    Box::new(tantivy::query::PhraseQuery::new_with_offset(pairs))
                 }
-            }
+            });
         }
-        Ok((Box::new(tantivy::query::BooleanQuery::new(clauses)), order))
+        Ok(sum::Sum { clauses, gate })
     }
 
     /// The admitted population: its document count and, where the index has
@@ -5379,21 +5282,46 @@ impl IndexMethodCursor for FtsCursor {
             return Ok(IOResult::Done(has_result));
         }
 
-        // A global score ordering with no effective LIMIT: TopDocs would
-        // eagerly allocate per-segment heaps sized to the whole corpus before
-        // scoring a single document. Walk the scorers and sort what actually
-        // matched instead, so memory is proportional to the matches.
-        if limit >= searcher.num_docs() as usize {
-            let statistics = Lengthened {
-                inner: searcher,
-                scale: self.length_scale,
-            };
-            let weight = query
-                .weight(EnableScoring::enabled_from_statistics_provider(
-                    &statistics,
-                    searcher,
-                ))
-                .map_err(|e| LimboError::InternalError(format!("FTS query weight error: {e}")))?;
+        let statistics = Lengthened {
+            inner: searcher,
+            scale: self.length_scale,
+        };
+        let every = limit >= searcher.num_docs() as usize;
+        // A query that is a sum of terms is searched by `sum`, with or
+        // without a limit.
+        if let Some(summed) = sum_of(query.as_ref()) {
+            let limit = if every { usize::MAX } else { limit };
+            let mut search = sum::Search::new(&summed, &statistics, searcher, limit)?;
+            for (segment_ord, reader) in searcher.segment_readers().iter().enumerate() {
+                let alive = reader.alive_bitset();
+                let segment = sum::Segment {
+                    ord: segment_ord as u32,
+                    reader,
+                    rowids: &self.rowid_readers[segment_ord],
+                    keys: &TieKeys::Rowid,
+                    named: None,
+                };
+                search.segment(&segment, &|doc| alive.is_none_or(|alive| alive.is_alive(doc)))?;
+            }
+            for hit in search.finish() {
+                self.current_hits
+                    .push((hit.score, DocAddress::new(hit.segment_ord, hit.doc), hit.row()?));
+            }
+            return Ok(IOResult::Done(!self.current_hits.is_empty()));
+        }
+        let weight = query
+            .weight(EnableScoring::enabled_from_statistics_provider(
+                &statistics,
+                searcher,
+            ))
+            .map_err(|e| LimboError::InternalError(format!("FTS query weight error: {e}")))?;
+
+        // Any other query with no effective LIMIT, or under a `length_scale`:
+        // every match is scored, and memory is proportional to the matches.
+        // tantivy's pruning skips a block of postings by a maximum stored
+        // under the segment's own average length, which is no bound once the
+        // average is scaled.
+        if every || self.length_scale != 1.0 {
             for (segment_ord, segment_reader) in searcher.segment_readers().iter().enumerate() {
                 let mut scorer = weight
                     .scorer(segment_reader, 1.0)
@@ -5421,47 +5349,57 @@ impl IndexMethodCursor for FtsCursor {
                 }
             }
             self.current_hits
-                .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                .sort_by(|a, b| b.0.total_cmp(&a.0).then(a.2.cmp(&b.2)));
+            self.current_hits.truncate(limit);
             return Ok(IOResult::Done(!self.current_hits.is_empty()));
         }
 
-        let top_docs = searcher
-            .search_with_statistics_provider(
-                &query,
-                &tantivy::collector::TopDocs::with_limit(limit).order_by_score(),
-                &Lengthened {
-                    inner: searcher,
-                    scale: self.length_scale,
-                },
-            )
-            .map_err(|e| LimboError::InternalError(format!("FTS search error: {e}")))?;
-
-        // Group results by segment for efficient fast field access.
-        // This avoids creating a new fast field reader for each document.
-        let mut by_segment: HashMap<u32, Vec<(f32, tantivy::DocAddress)>> = HashMap::default();
-        for (score, doc_addr) in top_docs {
-            by_segment
-                .entry(doc_addr.segment_ord)
-                .or_default()
-                .push((score, doc_addr));
+        // The best `limit` hits in a min-heap: by score, then the rowid
+        // ascending. The pruning scorers skip every block of postings that
+        // cannot score above the threshold they are given, so it sits one
+        // step below the lowest kept score: a document tied with that score
+        // is still reported, and enters when its rowid is the lower. The heap
+        // is one for every segment, so a later segment is pruned by what the
+        // earlier ones kept, and the rowid is read only for a document that
+        // can enter.
+        let mut best: std::collections::BinaryHeap<std::cmp::Reverse<ScoredHit>> =
+            std::collections::BinaryHeap::new();
+        for (segment_ord, reader) in searcher.segment_readers().iter().enumerate() {
+            let (rowids, alive) = (&self.rowid_readers[segment_ord], reader.alive_bitset());
+            let threshold = floor_of(&best, limit);
+            weight
+                .for_each_pruning(threshold, reader, &mut |doc, score| {
+                    let lowest = best
+                        .peek()
+                        .filter(|_| best.len() == limit)
+                        .map(|lowest| lowest.0);
+                    let out = alive.is_some_and(|alive| alive.is_deleted(doc))
+                        || lowest.is_some_and(|lowest| score < lowest.score);
+                    if !out {
+                        let hit = ScoredHit {
+                            score,
+                            key: (0, 0),
+                            rowid: rowids.first(doc),
+                            segment_ord: segment_ord as u32,
+                            doc,
+                        };
+                        if lowest.is_none_or(|lowest| hit > lowest) {
+                            best.push(std::cmp::Reverse(hit));
+                            if best.len() > limit {
+                                best.pop();
+                            }
+                        }
+                    }
+                    floor_of(&best, limit)
+                })
+                .map_err(|e| LimboError::InternalError(format!("FTS search error: {e}")))?;
         }
-
-        // Process each segment's results with a single fast field reader.
-        // Fast fields provide columnar O(1) access to rowids without loading full documents.
-        for (segment_ord, hits) in by_segment {
-            let rowid_reader = &self.rowid_readers[segment_ord as usize];
-
-            for (score, doc_addr) in hits {
-                let rowid = rowid_reader.first(doc_addr.doc_id).ok_or_else(|| {
-                    LimboError::InternalError("FTS: rowid fast field missing value".into())
-                })?;
-                self.current_hits.push((score, doc_addr, rowid));
-            }
+        let mut kept: Vec<ScoredHit> = best.into_iter().map(|hit| hit.0).collect();
+        kept.sort_by(|a, b| b.cmp(a));
+        for hit in kept {
+            self.current_hits
+                .push((hit.score, DocAddress::new(hit.segment_ord, hit.doc), hit.row()?));
         }
-
-        // Re-sort by score since we grouped by segment (preserves original ranking order)
-        self.current_hits
-            .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
         Ok(IOResult::Done(!self.current_hits.is_empty()))
     }

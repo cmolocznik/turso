@@ -364,6 +364,11 @@ fn oracle_population(docs: &StdHashMap<i64, Doc>, filter: &F) -> Vec<u8> {
 }
 
 fn open(mvcc: bool) -> (tempfile::TempDir, Arc<Database>, Arc<Connection>) {
+    open_with(mvcc, "")
+}
+
+/// The filtered index with more of its `WITH` list: `more` begins with a comma, or is empty.
+fn open_with(mvcc: bool, more: &str) -> (tempfile::TempDir, Arc<Database>, Arc<Connection>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("filtered.db");
     let io: Arc<dyn turso_core::IO> = Arc::new(PlatformIO::new().unwrap());
@@ -386,10 +391,10 @@ fn open(mvcc: bool) -> (tempfile::TempDir, Arc<Database>, Arc<Connection>) {
         "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT, shape INTEGER, closed INTEGER, observed INTEGER, ivs BLOB, dig BLOB, tk BLOB)",
     )
     .unwrap();
-    conn.execute(
+    conn.execute(format!(
         "CREATE INDEX docs_fts ON docs USING fts(body, shape, closed, observed, ivs, dig, tk) \
-         WITH (filter_fields = 'shape,closed,observed', interval_field = 'ivs', sum_field = 'dig', tie_field = 'tk')",
-    )
+         WITH (filter_fields = 'shape,closed,observed', interval_field = 'ivs', sum_field = 'dig', tie_field = 'tk'{more})",
+    ))
     .unwrap();
     (dir, db, conn)
 }
@@ -996,6 +1001,51 @@ fn equal_scores_are_cut_by_the_tie_key_to_exactly_the_limit() {
     assert_eq!(ids, vec![3, 4, 5], "rowid orders ties without a tie field");
 }
 
+/// Documents whose scores and tie keys are both equal come in rowid order,
+/// whatever order they were written in and whichever segment holds them: a
+/// segment's place among the segments is the order of a random id, and a
+/// document's place in its segment is the order it was written in, so
+/// neither may order a result.
+#[test]
+fn equal_scores_and_equal_tie_keys_come_in_rowid_order_however_they_were_written() {
+    let (_dir, _db, conn) = open(false);
+    let rows = |ids: &[i64]| -> Vec<(i64, Doc)> {
+        ids.iter()
+            .map(|&id| {
+                let doc = Doc {
+                    words: vec![1, 2],
+                    shape: Some(1),
+                    closed: 0,
+                    observed: None,
+                    intervals: Vec::new(),
+                    digest: [0; 32],
+                    tie: 7u128.to_be_bytes(),
+                };
+                (id, doc)
+            })
+            .collect()
+    };
+    // Three segments, each written against its rowids.
+    conn.execute(insert_sql(&rows(&[9, 4, 12, 1]))).unwrap();
+    conn.execute(insert_sql(&rows(&[11, 3, 8]))).unwrap();
+    conn.execute(insert_sql(&rows(&[10, 2, 6, 5, 7]))).unwrap();
+    let all = F::In("shape", vec![1]);
+    for limit in [1usize, 3, 5, 12, 20] {
+        let want: Vec<i64> = (1..=12).take(limit).collect();
+        let ids = |hits: Vec<(f64, i64)>| hits.into_iter().map(|h| h.1).collect::<Vec<_>>();
+        assert_eq!(
+            ids(filtered(&conn, &[1], &all.json(), limit as i64)),
+            want,
+            "LIMIT {limit}"
+        );
+        assert_eq!(
+            ids(filtered_terms(&conn, &[1], &[], &all.json(), limit as i64)),
+            want,
+            "terms, LIMIT {limit}"
+        );
+    }
+}
+
 /// The store's oracle for a term query, in f32 exactly as Tantivy computes
 /// it: each term's BM25 score from `Bm25Weight` under the admitted set's
 /// statistics, summed in clause order (the `must` terms as given, then the
@@ -1058,6 +1108,343 @@ fn oracle_clause_order(
     scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(tie(&a.1).cmp(&tie(&b.1))));
     scored.truncate(limit);
     scored
+}
+
+/// The oracle for a sum of terms: each term's BM25 score from tantivy's own
+/// `Bm25Weight` under the statistics of the documents `filter` admits, their
+/// average length scaled as the index's `length_scale` scales it, added in
+/// f32 in the order given: the `must` terms, then the `should` terms. Where
+/// `filtered`, the statistics are a filter's: the lengths summed are the
+/// stored, quantized ones, and equal scores are cut by the tie key, then the
+/// rowid. Otherwise they are the index's own: the lengths summed are the
+/// documents' token counts, and equal scores are cut by the rowid.
+fn oracle_sum(
+    docs: &StdHashMap<i64, Doc>,
+    filter: &F,
+    scale: f32,
+    must: &[usize],
+    should: &[usize],
+    filtered: bool,
+) -> Vec<(u32, i64)> {
+    use tantivy::fieldnorm::FieldNormReader;
+    use tantivy::query::Bm25Weight;
+    let admitted: Vec<(&i64, &Doc)> = docs
+        .iter()
+        .filter(|(id, d)| filter.admits(**id, d))
+        .collect();
+    if admitted.is_empty() {
+        return Vec::new();
+    }
+    let norm = |len: usize| FieldNormReader::fieldnorm_to_id(len as u32);
+    let total: u64 = admitted
+        .iter()
+        .map(|(_, d)| match filtered {
+            true => u64::from(FieldNormReader::id_to_fieldnorm(norm(d.words.len()))),
+            false => d.words.len() as u64,
+        })
+        .sum();
+    let total = if scale == 1.0 || total == 0 {
+        total
+    } else {
+        ((total as f64 * f64::from(scale)).round() as u64).max(1)
+    };
+    let n = admitted.len() as u64;
+    let average = total as f32 / n as f32;
+    let clauses: Vec<usize> = must.iter().chain(should).copied().collect();
+    let weights: Vec<Bm25Weight> = clauses
+        .iter()
+        .map(|t| {
+            let df = admitted.iter().filter(|(_, d)| d.words.contains(t)).count() as u64;
+            Bm25Weight::for_one_term(df, n, average)
+        })
+        .collect();
+    let mut scored: Vec<(f32, i64)> = Vec::new();
+    for (id, doc) in &admitted {
+        if must.iter().any(|t| !doc.words.contains(t)) {
+            continue;
+        }
+        let mut score = 0.0f32;
+        let mut matched = false;
+        for (t, weight) in clauses.iter().zip(&weights) {
+            let tf = doc.words.iter().filter(|&w| w == t).count() as u32;
+            if tf > 0 {
+                matched = true;
+                score += weight.score(norm(doc.words.len()), tf);
+            }
+        }
+        if matched {
+            scored.push((score, **id));
+        }
+    }
+    let tie = |id: &i64| match filtered {
+        true => u128::from_be_bytes(docs[id].tie),
+        false => 0,
+    };
+    scored.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then(tie(&a.1).cmp(&tie(&b.1)))
+            .then(a.1.cmp(&b.1))
+    });
+    scored
+        .into_iter()
+        .map(|(score, id)| (score.to_bits(), id))
+        .collect()
+}
+
+/// Rows as their scores' f32 bits and ids.
+fn bits(rows: Vec<(f64, i64)>) -> Vec<(u32, i64)> {
+    rows.into_iter()
+        .map(|(score, id)| ((score as f32).to_bits(), id))
+        .collect()
+}
+
+/// An unfiltered scored query of plain words: the best `limit`, or every match.
+fn unfiltered(conn: &Arc<Connection>, terms: &[usize], limit: Option<i64>) -> Vec<(f64, i64)> {
+    let query: Vec<String> = terms.iter().map(|&t| word(t)).collect();
+    let mut statement = conn
+        .prepare(format!(
+            "SELECT id, fts_score(body, ?1) AS score FROM docs WHERE fts_match(body, ?1) \
+             ORDER BY score DESC{}",
+            limit.map_or(String::new(), |limit| format!(" LIMIT {limit}"))
+        ))
+        .unwrap();
+    statement
+        .bind_at(1.try_into().unwrap(), Value::build_text(query.join(" ")))
+        .unwrap();
+    statement
+        .run_collect_rows()
+        .unwrap()
+        .into_iter()
+        .map(|row| (row[1].as_float(), row[0].as_int().unwrap()))
+        .collect()
+}
+
+/// A corpus written a statement a round, so a segment a round, with deletes
+/// and updates between: lists of many blocks, some segments holding erased
+/// documents. `each` is called after every round with the documents as they
+/// stand and whether any was ever deleted.
+fn rounds(
+    conn: &Arc<Connection>,
+    rng: &mut Rng,
+    each: &mut dyn FnMut(&mut Rng, &StdHashMap<i64, Doc>, bool),
+) {
+    let mut docs: StdHashMap<i64, Doc> = StdHashMap::new();
+    let mut next_id = 1i64;
+    for round in 0..5 {
+        let batch: Vec<(i64, Doc)> = (0..400)
+            .map(|_| {
+                let id = next_id;
+                next_id += 1;
+                (id, random_doc(rng))
+            })
+            .collect();
+        conn.execute(insert_sql(&batch)).unwrap();
+        docs.extend(batch);
+        // The first two rounds delete nothing, so the index's own statistics
+        // are the documents'.
+        if round >= 2 {
+            let ids: Vec<i64> = docs.keys().copied().collect();
+            for _ in 0..40 {
+                let id = ids[rng.below(ids.len() as u64) as usize];
+                if docs.remove(&id).is_some() {
+                    conn.execute(format!("DELETE FROM docs WHERE id = {id}"))
+                        .unwrap();
+                }
+            }
+        }
+        if round == 3 {
+            conn.execute("OPTIMIZE INDEX docs_fts").unwrap();
+        }
+        each(rng, &docs, round >= 2);
+    }
+}
+
+/// Terms to ask for: up to `most`, repeats allowed.
+fn random_terms(rng: &mut Rng, least: u64, most: u64) -> Vec<usize> {
+    (0..least + rng.below(most - least + 1))
+        .map(|_| rng.word(VOCAB))
+        .collect()
+}
+
+/// The terms without their repeats, each where it first stands: what the
+/// parser makes of words written more than once.
+fn once(terms: &[usize]) -> Vec<usize> {
+    let mut once: Vec<usize> = Vec::with_capacity(terms.len());
+    for &term in terms {
+        if !once.contains(&term) {
+            once.push(term);
+        }
+    }
+    once
+}
+
+/// A filtered sum of terms equals the oracle bit for bit at every limit,
+/// under a `length_scale` below, at and above 1: every score is the f32 sum
+/// of its terms' scores in clause order, and no document that belongs in the
+/// first `limit` is left out. The index skips postings by bounds that hold
+/// under the query's statistics, which a filter and a scale both move away
+/// from the ones each segment was written under.
+#[test]
+fn a_filtered_sum_of_terms_equals_the_oracle_at_every_limit_under_any_length_scale() {
+    for (scale, with) in [(0.5f32, ", length_scale = 0.5"), (1.0, ""), (3.0, ", length_scale = 3")] {
+        let (_dir, _db, conn) = open_with(false, with);
+        let mut rng = Rng(0x5EED_0001 ^ u64::from(scale.to_bits()));
+        let mut asked = 0;
+        rounds(&conn, &mut rng, &mut |rng, docs, _| {
+            for _ in 0..10 {
+                let filter = random_filter(rng, 0);
+                let must = random_terms(rng, 0, 2);
+                let should = random_terms(rng, 1, 8);
+                // A term query counts a repeated term once, a `must` term first.
+                let once_must = once(&must);
+                let mut once_should = once(&should);
+                once_should.retain(|term| !once_must.contains(term));
+                let terms = oracle_sum(docs, &filter, scale, &once_must, &once_should, true);
+                // Plain words are a sum with nothing required.
+                let words = oracle_sum(docs, &filter, scale, &[], &once(&should), true);
+                for limit in [1usize, 2, 5, 20, 100, 100_000] {
+                    let context = format!("scale {scale}, {filter:?}, must {must:?}, should {should:?}, LIMIT {limit}");
+                    assert_eq!(
+                        bits(filtered_terms(&conn, &should, &must, &filter.json(), limit as i64)),
+                        terms[..limit.min(terms.len())],
+                        "terms: {context}"
+                    );
+                    assert_eq!(
+                        bits(filtered(&conn, &should, &filter.json(), limit as i64)),
+                        words[..limit.min(words.len())],
+                        "words: {context}"
+                    );
+                }
+                asked += 1;
+            }
+        });
+        assert_eq!(asked, 50);
+    }
+}
+
+/// An unfiltered sum of plain words cut at a limit is the head of the same
+/// sum uncut, bit for bit, under a `length_scale` below, at and above 1,
+/// across segments and with erased documents in them; and while nothing was
+/// ever deleted, so the index's statistics are the documents', it equals the
+/// oracle. The same holds among the rows a `rowid_among` blob names, few or
+/// many.
+#[test]
+fn an_unfiltered_sum_cut_at_a_limit_is_the_head_of_the_sum_uncut() {
+    use turso_core::vector::among::blob;
+    let hex = |blob: Vec<u8>| -> String {
+        blob.iter().map(|byte| format!("{byte:02x}")).collect()
+    };
+    for (scale, with) in [(0.5f32, ", length_scale = 0.5"), (1.0, ""), (3.0, ", length_scale = 3")] {
+        let (_dir, _db, conn) = open_with(false, with);
+        let mut rng = Rng(0x5EED_0002 ^ u64::from(scale.to_bits()));
+        let among = |terms: &[usize], rows: &str, limit: i64| -> Vec<(f64, i64)> {
+            let query: Vec<String> = terms.iter().map(|&t| word(t)).collect();
+            conn.prepare(format!(
+                "SELECT id, fts_filtered_score(body, '{}', X'{rows}') AS score FROM docs \
+                 ORDER BY score DESC LIMIT {limit}",
+                query.join(" ")
+            ))
+            .unwrap()
+            .run_collect_rows()
+            .unwrap()
+            .into_iter()
+            .map(|row| (row[1].as_float(), row[0].as_int().unwrap()))
+            .collect()
+        };
+        let mut pruned = 0;
+        rounds(&conn, &mut rng, &mut |rng, docs, deleted| {
+            let last = *docs.keys().max().unwrap();
+            for _ in 0..10 {
+                let terms = random_terms(rng, 1, 8);
+                let every = bits(unfiltered(&conn, &terms, None));
+                if !deleted {
+                    let all = F::All(Vec::new());
+                    assert_eq!(
+                        every,
+                        oracle_sum(docs, &all, scale, &[], &once(&terms), false),
+                        "scale {scale}, {terms:?}: every match"
+                    );
+                }
+                for limit in [1usize, 3, 10, 50] {
+                    assert_eq!(
+                        bits(unfiltered(&conn, &terms, Some(limit as i64))),
+                        every[..limit.min(every.len())],
+                        "scale {scale}, {terms:?}, LIMIT {limit}"
+                    );
+                    pruned += usize::from(every.len() > limit);
+                }
+                // A third of the rows, all but a third, and a few.
+                let (start, last) = (1 + rng.below(3), last as u64);
+                let third = hex(blob(false, 0, (start..=last).step_by(3)));
+                let rest = hex(blob(true, 0, (start..=last).step_by(3)));
+                let few = hex(blob(false, 0, (start..=last).step_by(97)));
+                for rows in [&third, &rest, &few] {
+                    let every = bits(among(&terms, rows, 100_000));
+                    for limit in [1usize, 3, 10, 50] {
+                        assert_eq!(
+                            bits(among(&terms, rows, limit as i64)),
+                            every[..limit.min(every.len())],
+                            "scale {scale}, {terms:?}, among, LIMIT {limit}"
+                        );
+                    }
+                }
+            }
+        });
+        // The limits cut real lists: the comparison was of a pruned search.
+        assert!(pruned > 100, "scale {scale}: {pruned} lists were longer than their limit");
+    }
+}
+
+/// A sum whose terms are of two columns, each scored under its own column's
+/// lengths, cut at a limit is the head of the sum uncut.
+#[test]
+fn a_sum_over_two_columns_cut_at_a_limit_is_the_head_of_the_sum_uncut() {
+    let (_dir, _db, conn) = notes("length_scale = 3");
+    let mut rng = Rng(0x5EED_0003);
+    let text = |rng: &mut Rng, most: u64| -> String {
+        let words: Vec<String> = (0..1 + rng.below(most)).map(|_| word(rng.word(VOCAB))).collect();
+        words.join(" ")
+    };
+    for statement in 0..4 {
+        let rows: Vec<String> = (1..=500)
+            .map(|n| {
+                let (title, body) = (text(&mut rng, 6), text(&mut rng, 120));
+                format!("({}, '{title}', '{body}')", statement * 500 + n)
+            })
+            .collect();
+        conn.execute(format!("INSERT INTO notes VALUES {}", rows.join(",")))
+            .unwrap();
+    }
+    conn.execute("DELETE FROM notes WHERE id % 13 = 0").unwrap();
+    let scored = |query: &str, limit: Option<usize>| -> Vec<(u32, i64)> {
+        let rows = conn
+            .prepare(format!(
+                "SELECT id, fts_score(title, body, '{query}') AS score FROM notes \
+                 WHERE fts_match(title, body, '{query}') ORDER BY score DESC{}",
+                limit.map_or(String::new(), |limit| format!(" LIMIT {limit}"))
+            ))
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        bits(rows
+            .into_iter()
+            .map(|row| (row[1].as_float(), row[0].as_int().unwrap()))
+            .collect())
+    };
+    for _ in 0..40 {
+        let terms: Vec<String> = (0..2 + rng.below(6))
+            .map(|_| {
+                let column = if rng.below(2) == 0 { "title" } else { "body" };
+                format!("{column}:{}", word(rng.word(VOCAB)))
+            })
+            .collect();
+        let query = terms.join(" ");
+        let every = scored(&query, None);
+        assert!(!every.is_empty(), "{query}");
+        for limit in [1usize, 3, 10, 50] {
+            assert_eq!(scored(&query, Some(limit)), every[..limit.min(every.len())], "{query}, LIMIT {limit}");
+        }
+    }
 }
 
 /// Term queries of 3 to 12 terms score bit for bit as the f32 sum of their

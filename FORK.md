@@ -2775,6 +2775,38 @@ the oracle while nothing was deleted; blobs naming a third, all but a third and 
 `fts::hits_with_equal_scores_come_in_rowid_order_however_they_were_written`. The suite's earlier
 oracle tests of the filtered search pass unchanged.
 
+### The page cache gives up its oldest unreferenced page, not its newest
+2026-12-06. `core/storage/page_cache.rs` (`PageCache::_insert`). For the store, where a connection
+that had read its `places` (two ordered scans and a count) answered the questions that read many
+rows about twice as slow for the rest of its life.
+
+The cache is a clock: a ring, a hand that sweeps it following `next`, and a page given up when the
+hand finds it unreferenced. A new page was inserted **after** the hand, which in the sweep's
+direction is right in front of it. So once the cache was full, the page the hand examined next
+was the one read a moment ago: it was given up at the next miss unless it had been asked for
+again in between, and the pages that were in the cache before it filled were never reached. A full
+cache held its old pages for good and each new page for one or two more reads.
+
+Measured with counters in the cache (taken out again) on a 400 MB database of 16 KiB pages, 600
+questions that verify phrases against rows, the default cache of 2,000 pages:
+
+| | misses | evictions | of them, a page read at most two reads earlier | time a question, median |
+|---|---|---|---|---|
+| nothing scanned first | 15,057 | 11,161 | 8,432 | 4.3 ms |
+| two tables scanned first (1,894 pages) | 196,429 | 194,427 | 191,837 | 5.3 ms, 7.1 ms over the first quarter |
+| nothing scanned, a cache of 200 pages | 376,498 | 374,402 | 370,632 | 6.4 ms |
+
+A new page is now inserted just **behind** the hand, the place the sweep reaches last, so the hand
+meets pages in the order they came in and a referenced page still gets its further rounds. The
+same three runs after: 8,522, 8,508 and 23,835 misses; 4.2, 4.2 and 4.2 ms; no page given up that
+was read fewer than three reads earlier.
+
+Tests (`core/storage/page_cache.rs`): `a_page_read_into_a_full_cache_outlives_the_pages_before_it`
+(a full cache of unreferenced pages, then twice its capacity read: after every read the newest
+pages are the ones held). `clock_second_chance_decrements_tail_then_evicts_next` and
+`test_sieve_second_chance_preserves_marked_page` asserted that the newest unreferenced page was
+the one given up; they now assert the oldest.
+
 ## Taken upstream
 
 ### Lost wakeup in `Completion::set_waker`

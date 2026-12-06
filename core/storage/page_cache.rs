@@ -182,10 +182,11 @@ pub enum SpillResult {
 /// The bit is set to `Clear` on initial insertion and then bumped on each access and decremented
 /// during eviction scans.
 ///
-/// The ring is circular. `clock_hand` points at the tail (LRU).
-/// Sweep order follows next: tail (LRU) -> head (MRU) -> .. -> tail
-/// New pages are inserted after the clock hand in the `next` direction,
-/// which places them at head (MRU) (i.e. `tail.next` is the head).
+/// The ring is circular. `clock_hand` points at the page the sweep examines next (the oldest
+/// it has not yet passed), and the sweep follows `next`, wrapping from the back to the front.
+/// A new page is inserted just behind the clock hand, the place the sweep reaches last: the
+/// hand meets pages in the order they came in, so a page read into a full cache outlives
+/// every unreferenced page that was there before it.
 #[cfg_attr(feature = "aristo-instr", derive(aristo::instrument::Inspect))]
 pub struct PageCache {
     /// Capacity in pages
@@ -349,8 +350,8 @@ impl PageCache {
     }
 
     /// Advances the clock hand to the next entry in the circular queue.
-    /// Follows the "next" direction: from tail/LRU through the list back to tail.
-    /// With our insertion-after-hand strategy, this moves through entries in age order.
+    /// Follows the "next" direction and wraps from the back to the front. A new entry goes in
+    /// just behind the hand, so this moves through entries in age order.
     fn advance_clock_hand(&mut self) {
         if self.clock_hand.is_null() {
             return;
@@ -510,12 +511,13 @@ impl PageCache {
             self.map.insert(key, entry_ptr);
             self.clock_hand = entry_ptr;
         } else {
-            // Insert after clock hand (in circular list semantics, this makes it the new head/MRU)
+            // Insert just behind the clock hand: the sweep follows `next`, so the place the
+            // hand has just left is the last it reaches again.
             unsafe {
                 let mut cursor = self.queue.cursor_mut_from_ptr(self.clock_hand);
-                cursor.insert_after(entry);
-                // The inserted entry is now at the next position after clock hand
-                cursor.move_next();
+                cursor.insert_before(entry);
+                // The inserted entry is now at the position before the clock hand
+                cursor.move_prev();
                 let entry_ptr = cursor.get().ok_or_else(|| {
                     CacheError::InternalError("Failed to get inserted entry pointer".into())
                 })? as *const PageCacheEntry as *mut PageCacheEntry;
@@ -1560,13 +1562,39 @@ mod tests {
         assert!(cache.get(&key1).unwrap().is_some());
         let key4 = insert_page(&mut cache, 4);
         assert!(cache.get(&key1).unwrap().is_some(), "key1 should survive");
-        assert!(cache.get(&key2).unwrap().is_some(), "key2 remains");
+        assert!(cache.get(&key3).unwrap().is_some(), "key3 remains");
         assert!(cache.get(&key4).unwrap().is_some(), "key4 inserted");
         assert!(
-            cache.get(&key3).unwrap().is_none(),
-            "key3 (next after tail) evicted"
+            cache.get(&key2).unwrap().is_none(),
+            "key2 (the oldest unmarked) evicted"
         );
         assert_eq!(cache.len(), 3);
+        cache.verify_cache_integrity();
+    }
+
+    /// A page read into a full cache outlives every unreferenced page that was there before
+    /// it: the hand reaches pages in the order they came in. A cache that gave up its newest
+    /// unreferenced page first would keep the old ones for good and hold each page it reads
+    /// for one more read only.
+    #[test]
+    fn a_page_read_into_a_full_cache_outlives_the_pages_before_it() {
+        const CAPACITY: usize = 8;
+        // Page 1, the header's, is never given up: the pages here start above it.
+        const FIRST: usize = 10;
+        let mut cache = PageCache::new_with_spill(CAPACITY, true);
+        let old: Vec<PageCacheKey> = (FIRST..FIRST + CAPACITY)
+            .map(|id| insert_page(&mut cache, id))
+            .collect();
+        let mut new: Vec<PageCacheKey> = Vec::new();
+        for id in FIRST + CAPACITY..FIRST + CAPACITY * 3 {
+            new.push(insert_page(&mut cache, id));
+            // The newest CAPACITY pages are the ones held, and nothing else.
+            let held = new.iter().rev().take(CAPACITY).all(|key| cache.contains_key(key));
+            assert!(held, "after reading page {id}, a page newer than a kept one is gone");
+            let stale = old.iter().filter(|key| cache.contains_key(key)).count();
+            assert_eq!(stale, CAPACITY.saturating_sub(new.len()), "after reading page {id}");
+        }
+        assert_eq!(cache.len(), CAPACITY);
         cache.verify_cache_integrity();
     }
 
@@ -2178,19 +2206,19 @@ mod tests {
         let key4 = insert_page(&mut cache, 4);
         // CLOCK sweep from hand:
         // - key1 marked -> decrement, continue
-        // - key3 (MRU) unmarked -> evict
+        // - key2 (the oldest unmarked) -> evict
         assert!(
             cache.get(&key1).unwrap().is_some(),
             "key1 had ref bit set, got second chance"
         );
         assert!(
-            cache.get(&key3).unwrap().is_none(),
-            "key3 (MRU) should be evicted"
+            cache.get(&key2).unwrap().is_none(),
+            "key2 (the oldest unmarked) should be evicted"
         );
         assert!(cache.get(&key4).unwrap().is_some(), "key4 just inserted");
         assert!(
-            cache.get(&key2).unwrap().is_some(),
-            "key2 (middle) should remain"
+            cache.get(&key3).unwrap().is_some(),
+            "key3 (the newest before it) should remain"
         );
         cache.verify_cache_integrity();
     }

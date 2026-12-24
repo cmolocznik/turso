@@ -10397,9 +10397,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     ///         delete/overwrite hasn't been checkpointed.
     /// Rule 3: last remaining current (end unpacks as None) — drop it when
     ///         the B-tree already has it
-    ///         (stamped, and for Truncate inside `ckpt_max`), and
-    ///         `lwm == u64::MAX`. Idle-only on both Passive and Truncate: a
-    ///         dual-cursor can lose the row if the SkipMap empties mid-scan.
+    ///         (stamped, and for Truncate inside `ckpt_max`), and no scan can
+    ///         tell that it is gone: a dual-cursor can lose the row if the
+    ///         SkipMap empties mid-scan. That is so when no snapshot is open
+    ///         (`lwm == u64::MAX`), and under Passive also when every open one
+    ///         reads the row from the B-tree (`covered_through`). For an index
+    ///         the callers allow the first alone (`gc_index_chain_now`).
     ///
     /// Passive gates Rule 2 on `materialized_at` + `min_reader_mark`. Blocking
     /// Truncate uses `ckpt_max` instead. Both require `materialized_at` before
@@ -12893,10 +12896,10 @@ fn version_chain_well_formed(versions: &[RowVersion]) -> bool {
 /// transaction reads from the chain. `before` is the chain before GC, `after` is
 /// the chain after GC. A removed version has no `TxID` stamp, and it is aborted
 /// garbage (no begin and no end), or it ended at or below `lwm`, or it was the
-/// last current version of an idle store (`lwm == u64::MAX`), or a passive GC
-/// removed the last current version that each open transaction reads from the
-/// B-tree: it committed at or below `covered_through`, and the read marks reach
-/// the frame that has it.
+/// last current version and the read marks reach the frame of the B-tree that
+/// has it. The store was then idle (`lwm == u64::MAX`), or the GC is passive and
+/// each open transaction reads the version from the B-tree: it committed at or
+/// below `covered_through`.
 #[cfg(anodized_panic)]
 fn gc_removed_only_dead_versions(
     before: &[RowVersion],
@@ -12916,8 +12919,8 @@ fn gc_removed_only_dead_versions(
             (Some(TxTimestampOrID::Timestamp(begin)), None) => {
                 let in_btree = removed.materialized_at() != WalPos::ORIGIN
                     && removed.materialized_at() <= min_reader_mark;
-                let is_read_there = passive && in_btree && begin <= covered_through;
-                after.is_empty() && (lwm == u64::MAX || is_read_there)
+                let is_read_there = passive && begin <= covered_through;
+                after.is_empty() && in_btree && (lwm == u64::MAX || is_read_there)
             }
         })
 }

@@ -855,7 +855,8 @@ while snapshots are open, if each of them reads the row from the B-tree. Upstrea
 panicked on every one. Six integration tests did; the core's unit tests do not come there.
 What: the condition takes the bounds that the GC decides by, and allows such a drop only if the
 version committed at or below what every open transaction reads from the B-tree, and their read
-marks reach the frame that has it. No GC changed.
+marks reach the frame that has it. With no snapshot open it asks for the frame as well, which
+upstream's does not. No GC changed.
 Tests: `the_gc_condition_refuses_a_current_version_that_a_reader_needs` in
 `core/mvcc/database/tests.rs`, built with that flag, and `mvcc::database` of the integration tests
 with it.

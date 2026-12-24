@@ -659,6 +659,10 @@ fn the_gc_condition_refuses_a_current_version_that_a_reader_needs() {
         !holds(&current, 10, true, frame(100), 5),
         "it is in no B-tree"
     );
+    assert!(
+        !holds(&current, u64::MAX, false, frame(100), 0),
+        "it is in no B-tree, and the store is idle"
+    );
     current.set_materialized_at(frame(100));
     assert!(holds(&current, 10, true, frame(100), 5));
     assert!(

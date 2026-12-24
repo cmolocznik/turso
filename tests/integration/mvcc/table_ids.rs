@@ -9,8 +9,10 @@
 use super::test_db::MvccTestDbNoConn;
 use crate::common::ExecRows;
 use std::os::unix::fs::FileExt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 use turso_core::io::PlatformIO;
 use turso_core::mvcc::database::checkpoint::CheckpointYieldPoint;
 use turso_core::mvcc::database::{
@@ -347,6 +349,13 @@ fn a_row_committed_beside_a_truncate_checkpoint_outlives_a_reopen() {
     });
 }
 
+fn copy_files(from: &Path, into: &Path) {
+    for file in std::fs::read_dir(from).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), into.join(file.file_name())).unwrap();
+    }
+}
+
 /// The files as a crash leaves them between the checkpoint's commit and its publication: the root
 /// page of the id that the row beside it was logged under came with that commit.
 #[test]
@@ -355,17 +364,14 @@ fn a_row_committed_beside_a_checkpoint_is_there_after_a_crash_before_the_publica
     let conn = connect(&db);
     conn.execute("CREATE TABLE first (id INTEGER PRIMARY KEY, name TEXT)")
         .unwrap();
-    let path = std::path::PathBuf::from(db.path());
+    let path = Path::new(db.path()).to_path_buf();
     let image = tempfile::TempDir::new().unwrap();
     let copy_to = image.path().join(path.file_name().unwrap());
     let into = image.path().to_path_buf();
     let store = db.get_mvcc_store();
     *store.publish_hook.lock().unwrap() = Some(PublishHook(Box::new(move |reached| {
         if reached == PublishPoint::RootsBound {
-            for file in std::fs::read_dir(path.parent().unwrap()).unwrap() {
-                let file = file.unwrap();
-                std::fs::copy(file.path(), into.join(file.file_name())).unwrap();
-            }
+            copy_files(path.parent().unwrap(), &into);
         }
     })));
     checkpoint_beside(&db, move || {
@@ -1244,4 +1250,372 @@ fn an_old_log_with_rows_of_a_table_its_commit_dropped_opens() {
     reopen_with_frame(&mut db, &ops).unwrap();
     let count: Vec<(i64,)> = connect(&db).exec_rows("SELECT count(*) FROM filler");
     assert_eq!(count, [(60,)]);
+}
+
+/// When a checkpoint runs, seen from the transaction that changes the schema.
+#[derive(Debug, Clone, Copy)]
+enum Moment {
+    /// Before the instruction of the statement with this number. If it has fewer, between the
+    /// statement and the commit.
+    Instruction(usize),
+    /// At a point of the commit.
+    Commit(CommitYieldPoint),
+}
+
+/// Runs `run` before the instruction of `conn` with the number `at`, counted from now.
+/// `set_progress_handler(0, None)` ends it.
+fn before_instruction(conn: &Connection, at: usize, run: impl Fn() + Send + Sync + 'static) {
+    let seen = AtomicUsize::new(0);
+    conn.set_progress_handler(
+        1,
+        Some(Box::new(move || {
+            if seen.fetch_add(1, Ordering::SeqCst) == at {
+                run();
+            }
+            false
+        })),
+    );
+}
+
+/// A checkpoint gives a table its root page at every moment of a transaction that changes the
+/// schema: before each instruction of a statement, after it, and at the points of the commit. For
+/// each moment `make` makes a table, by the name it is given. `change` gives that statement, and
+/// one that the transaction runs after it. After the commit, `check` is given the connection, the
+/// table's name and the moment. It has to leave as many tables as there were: with one more, a
+/// statement can have more instructions. Returns the name of the last table.
+fn checkpoint_at_every_moment(
+    db: &MvccTestDbNoConn,
+    make: impl Fn(&Arc<Connection>, &str),
+    change: impl Fn(&str) -> [String; 2],
+    check: impl Fn(&Arc<Connection>, &str, &str),
+) -> String {
+    let conn = connect(db);
+    let checkpointer = connect(db);
+    let ran = Arc::new(AtomicUsize::new(0));
+    let checkpoints = ran.clone();
+    let checkpoint = move || {
+        checkpointer
+            .execute("PRAGMA wal_checkpoint(PASSIVE)")
+            .unwrap();
+        checkpoints.fetch_add(1, Ordering::SeqCst);
+    };
+    let of_commit = [
+        CommitYieldPoint::CommitValidation,
+        CommitYieldPoint::BuildLogRecordStart,
+        CommitYieldPoint::LogRecordPrepared,
+        CommitYieldPoint::BeforeGlobalHeaderUpdate,
+        CommitYieldPoint::BeforeFinishCommittedTx,
+    ];
+    let mut name = String::new();
+    let mut turn = 0;
+    for begin in ["BEGIN", "BEGIN CONCURRENT"] {
+        let instructions = (0..).map(Moment::Instruction);
+        for moment in of_commit
+            .map(Moment::Commit)
+            .into_iter()
+            .chain(instructions)
+        {
+            name = table(turn);
+            turn += 1;
+            make(&conn, &name);
+            // The transaction has its snapshot before the checkpoint.
+            conn.execute(begin).unwrap();
+            rows(&conn, &name);
+            let before = ran.load(Ordering::SeqCst);
+            let has_run = || ran.load(Ordering::SeqCst) > before;
+            if let Moment::Instruction(at) = moment {
+                before_instruction(&conn, at, checkpoint.clone());
+            }
+            let [change, after_it] = change(&name);
+            conn.execute(change).unwrap();
+            conn.set_progress_handler(0, None);
+            conn.execute(after_it).unwrap();
+            let is_last = match moment {
+                Moment::Instruction(at) if !has_run() => {
+                    assert!(at > 10, "the statement has {at} instructions");
+                    checkpoint();
+                    true
+                }
+                Moment::Instruction(_) => false,
+                Moment::Commit(point) => {
+                    let park = ParkOnceAt(point, AtomicBool::new(false));
+                    conn.set_yield_injector(Some(Arc::new(park)));
+                    false
+                }
+            };
+            let mut commit = conn.prepare("COMMIT").unwrap();
+            loop {
+                match commit.step().unwrap() {
+                    StepResult::Yield if !has_run() => checkpoint(),
+                    StepResult::Yield => {}
+                    StepResult::IO => db.get_db().io.step().unwrap(),
+                    StepResult::Done => break,
+                    other => panic!("{other:?}"),
+                }
+            }
+            drop(commit);
+            if let Moment::Commit(_) = moment {
+                conn.set_yield_injector(None);
+            }
+            let when = format!("{begin}, a checkpoint at {moment:?}");
+            assert!(has_run(), "{when}: the commit does not reach it");
+            check(&conn, &name, &when);
+            if is_last {
+                break;
+            }
+        }
+    }
+    name
+}
+
+/// A table with one row, which has the table's name.
+fn make_table_with_a_row(conn: &Arc<Connection>, name: &str) {
+    conn.execute(format!(
+        "CREATE TABLE {name} (id INTEGER PRIMARY KEY, name TEXT, spare TEXT)"
+    ))
+    .unwrap();
+    conn.execute(format!("INSERT INTO {name} VALUES (1, '{name}', 'spare')"))
+        .unwrap();
+}
+
+/// Changes a table while a checkpoint gives it its root page, at every moment of the change, and
+/// writes a second row to it. Reads both with `select` from the log, as a crash after the commit
+/// leaves the files, and after the next checkpoint, which makes and destroys B-trees as the rows of
+/// `sqlite_schema` say. `renamed` is the name the table has then.
+fn check_a_table_changed_beside_a_checkpoint(
+    change: impl Fn(&str) -> String,
+    renamed: impl Fn(&str) -> String,
+    select: impl Fn(&str) -> String,
+) {
+    let db = database_with_pages();
+    let written = |name: &str| [(1, name.to_string()), (2, "after".to_string())];
+    let before = std::cell::RefCell::new(None);
+    let last = checkpoint_at_every_moment(
+        &db,
+        |conn, name| {
+            if let Some(before) = before.take() {
+                conn.execute(format!("DROP TABLE {before}")).unwrap();
+            }
+            make_table_with_a_row(conn, name);
+        },
+        |name| {
+            let renamed = renamed(name);
+            let insert = format!("INSERT INTO {renamed} (id, name) VALUES (2, 'after')");
+            [change(name), insert]
+        },
+        |_, name, when| {
+            let path = Path::new(db.path());
+            let image = tempfile::TempDir::new().unwrap();
+            copy_files(path.parent().unwrap(), image.path());
+            let copy = image.path().join(path.file_name().unwrap());
+            let crashed = open_file(copy.to_str().unwrap()).unwrap();
+            for (db, when) in [
+                (&crashed, format!("{when}, after a crash")),
+                (&db.get_db(), format!("{when}, after the next checkpoint")),
+            ] {
+                let conn = db
+                    .connect(ConnectOpts::new(SessionRole::Superuser))
+                    .unwrap();
+                if !Arc::ptr_eq(db, &crashed) {
+                    conn.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+                }
+                let read: Vec<(i64, String)> = conn.exec_rows(&select(name));
+                assert_eq!(read, written(name), "{when}");
+                assert_integrity_ok(&conn);
+            }
+            before.replace(Some(renamed(name)));
+        },
+    );
+    check_over_reopens(db, |conn, when| {
+        let read: Vec<(i64, String)> = conn.exec_rows(&select(&last));
+        assert_eq!(read, written(&last), "{when}");
+    });
+}
+
+/// A table altered while a checkpoint gives it its root page keeps its rows. The statement reads
+/// the row of `sqlite_schema` with the id the table was made with, and can write it back after the
+/// checkpoint has put the root page there.
+#[test]
+fn a_table_altered_as_a_checkpoint_gives_it_a_page_keeps_its_rows() {
+    check_a_table_changed_beside_a_checkpoint(
+        |name| format!("ALTER TABLE {name} ADD COLUMN more TEXT"),
+        str::to_string,
+        |name| format!("SELECT id, name FROM {name} WHERE more IS NULL"),
+    );
+}
+
+#[test]
+fn a_table_renamed_as_a_checkpoint_gives_it_a_page_keeps_its_rows() {
+    check_a_table_changed_beside_a_checkpoint(
+        |name| format!("ALTER TABLE {name} RENAME TO {name}_renamed"),
+        |name| format!("{name}_renamed"),
+        |name| format!("SELECT id, name FROM {name}_renamed"),
+    );
+}
+
+#[test]
+fn a_column_renamed_as_a_checkpoint_gives_its_table_a_page_keeps_its_values() {
+    check_a_table_changed_beside_a_checkpoint(
+        |name| format!("ALTER TABLE {name} RENAME COLUMN spare TO kept"),
+        str::to_string,
+        |name| format!("SELECT id, name FROM {name} WHERE kept = 'spare' OR id = 2"),
+    );
+}
+
+/// This one also writes every row of the table.
+#[test]
+fn a_column_dropped_as_a_checkpoint_gives_its_table_a_page_leaves_the_others() {
+    check_a_table_changed_beside_a_checkpoint(
+        |name| format!("ALTER TABLE {name} DROP COLUMN spare"),
+        str::to_string,
+        |name| format!("SELECT * FROM {name}"),
+    );
+}
+
+#[test]
+fn an_index_made_as_a_checkpoint_gives_its_table_a_page_has_its_rows() {
+    check_a_table_changed_beside_a_checkpoint(
+        |name| format!("CREATE INDEX {name}_by_name ON {name} (name)"),
+        str::to_string,
+        |name| format!("SELECT id, name FROM {name} WHERE name IN ('{name}', 'after') ORDER BY id"),
+    );
+}
+
+/// The publication binds the root page to the id, then puts it into the row of `sqlite_schema`, and
+/// then into the shared schema. An ALTER TABLE held before each of its instructions in turn goes on
+/// between two of these steps, up to its end: the table keeps its rows, and its page is not taken
+/// for one of a dropped table.
+#[test]
+fn a_table_altered_between_the_steps_of_a_publication_keeps_its_rows() {
+    let db = database_with_pages();
+    let mut turn = 0;
+    for step in [PublishPoint::RootsBound, PublishPoint::SchemaRowsPatched] {
+        for at in 0.. {
+            let name = table(turn);
+            turn += 1;
+            let conn = connect(&db);
+            make_table_with_a_row(&conn, &name);
+            conn.execute("BEGIN").unwrap();
+            rows(&conn, &name);
+            let (held, is_held) = mpsc::channel();
+            let (go_on, goes_on) = mpsc::channel();
+            let (ended, has_ended) = mpsc::channel();
+            let goes_on = Mutex::new(goes_on);
+            before_instruction(&conn, at, move || {
+                held.send(()).unwrap();
+                goes_on.lock().unwrap().recv().unwrap();
+            });
+            let alter = format!("ALTER TABLE {name} ADD COLUMN more TEXT");
+            let altering = std::thread::spawn(move || {
+                conn.execute(alter).unwrap();
+                // Ends the handler, and `held` with it.
+                conn.set_progress_handler(0, None);
+                ended.send(()).unwrap();
+                conn
+            });
+            let is_last = is_held.recv().is_err();
+            let when = format!("{step:?}, the statement goes on at instruction {at}");
+            if !is_last {
+                let store = db.get_mvcc_store();
+                *store.publish_hook.lock().unwrap() = Some(PublishHook(Box::new(move |point| {
+                    if point == step {
+                        go_on.send(()).unwrap();
+                        has_ended
+                            .recv_timeout(Duration::from_secs(30))
+                            .expect("the statement waits for the publication");
+                    }
+                })));
+                connect(&db)
+                    .execute("PRAGMA wal_checkpoint(PASSIVE)")
+                    .unwrap();
+                *store.publish_hook.lock().unwrap() = None;
+            }
+            let conn = altering.join().unwrap();
+            // At the later step the statement can have ended the old version with no new one yet.
+            let dropped = db.get_db().clone_schema().dropped_root_pages.clone();
+            let is_listed = dropped.contains(&root_page(&conn, &name));
+            assert!(step != PublishPoint::RootsBound || !is_listed, "{when}");
+            conn.execute("COMMIT").unwrap();
+            conn.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+            assert_eq!(rows(&conn, &name), [(1, name.clone())], "{when}");
+            assert_integrity_ok(&conn);
+            conn.execute(format!("DROP TABLE {name}")).unwrap();
+            if is_last {
+                assert!(at > 10, "the statement has {at} instructions");
+                break;
+            }
+        }
+    }
+}
+
+/// A connection that takes over the shared schema before the publication has patched it finds the
+/// root pages itself, and with them the names of the tables that are looked up by root page.
+#[test]
+fn a_schema_adopted_during_a_publication_names_a_table_by_its_root_page() {
+    let db = database_with_pages();
+    let adopting = connect(&db);
+    let _: Vec<(i64,)> = adopting.exec_rows("SELECT count(*) FROM filler");
+    let conn = connect(&db);
+    make_table_with_a_row(&conn, "first");
+    let id = root_page(&conn, "first");
+    let seen = Arc::new(Mutex::new(None));
+    let sees = seen.clone();
+    let store = db.get_mvcc_store();
+    *store.publish_hook.lock().unwrap() = Some(PublishHook(Box::new(move |reached| {
+        if reached == PublishPoint::RootsBound {
+            adopting.prepare("SELECT id FROM first").unwrap();
+            *sees.lock().unwrap() = Some(adopting.current_schema());
+        }
+    })));
+    conn.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    *store.publish_hook.lock().unwrap() = None;
+    let schema = seen.lock().unwrap().take().unwrap();
+    let page = root_page(&conn, "first");
+    assert!(id < 0 && page > 0, "{id} and {page}");
+    assert_eq!(schema.table_name_for_root_page(page), Some("first"));
+    assert_eq!(schema.table_name_for_root_page(id), None);
+}
+
+/// An ALTER TABLE that writes the row of `sqlite_schema` between two steps of a publication: the
+/// version it ends has the id, and the new one the root page. Its commit has to wait for the
+/// publication, which makes the two alike. Taken for a DROP of the one and a CREATE of the other,
+/// the rows written after the ALTER would be missing in the log.
+#[test]
+fn a_commit_waits_for_the_publication_that_its_alter_table_ran_into() {
+    let db = database_with_pages();
+    let conn = connect(&db);
+    make_table_with_a_row(&conn, "first");
+    conn.execute("BEGIN").unwrap();
+    rows(&conn, "first");
+    let committing = Arc::new(Mutex::new(None));
+    let started = committing.clone();
+    let store = db.get_mvcc_store();
+    *store.publish_hook.lock().unwrap() = Some(PublishHook(Box::new(move |reached| {
+        if reached != PublishPoint::RootsBound {
+            return;
+        }
+        conn.execute("ALTER TABLE first DROP COLUMN spare").unwrap();
+        conn.execute("INSERT INTO first VALUES (2, 'after')")
+            .unwrap();
+        let (committed, has_committed) = mpsc::channel();
+        let conn = conn.clone();
+        *started.lock().unwrap() = Some(std::thread::spawn(move || {
+            conn.execute("COMMIT").unwrap();
+            let _ = committed.send(());
+        }));
+        let waited = has_committed.recv_timeout(Duration::from_millis(200));
+        assert!(waited.is_err(), "the commit did not wait");
+    })));
+    connect(&db)
+        .execute("PRAGMA wal_checkpoint(PASSIVE)")
+        .unwrap();
+    *store.publish_hook.lock().unwrap() = None;
+    let committing = committing.lock().unwrap().take().unwrap();
+    committing.join().unwrap();
+    drop(store);
+    // What the log has of it is all that the reopen reads: there was no checkpoint since.
+    check_over_reopens(db, |conn, when| {
+        let expected = [(1, "first".to_string()), (2, "after".to_string())];
+        assert_eq!(rows(conn, "first"), expected, "{when}");
+    });
 }

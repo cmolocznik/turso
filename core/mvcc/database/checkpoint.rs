@@ -2229,13 +2229,19 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             // the placeholder into its version. If that version kept it, the next checkpoint
             // would take the patched version for a DROP and the ALTER's version for a CREATE,
             // and replace the B-tree with an empty one (#8077).
-            let mut newest_patched_ended = None;
+            //
+            // One that was written after the root page was bound has it already
+            // (`MvStore::with_published_root`). It can be the newest.
+            let mut newest_ended = None;
             for existing in row_versions.iter_mut() {
-                let refers_to_created_btree = existing.id == row_version.id
-                    || sqlite_schema_btree_identity(SQLITE_SCHEMA_MVCC_TABLE_ID, existing)
-                        .expect("sqlite_schema rows in the MVCC store are valid records")
-                        .is_some_and(|identity| identity.root_page == i64::from(table_id));
-                if !refers_to_created_btree {
+                let says = sqlite_schema_btree_identity(SQLITE_SCHEMA_MVCC_TABLE_ID, existing)
+                    .expect("sqlite_schema rows in the MVCC store are valid records")
+                    .map(|identity| identity.root_page);
+                if says == Some(root_page as i64) {
+                    newest_ended = Some(existing.end().is_some());
+                    continue;
+                }
+                if existing.id != row_version.id && says != Some(i64::from(table_id)) {
                     continue;
                 }
                 let record = SqliteSchemaRow::from_record_bytes(existing.payload(&key))
@@ -2245,9 +2251,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     record.get_payload(),
                     self.mvstore.allocator(),
                 )?);
-                newest_patched_ended = Some(existing.end().is_some());
+                newest_ended = Some(existing.end().is_some());
             }
-            match newest_patched_ended {
+            match newest_ended {
                 Some(true) => {
                     self.ended_created_roots.insert(root_page as i64);
                 }

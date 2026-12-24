@@ -791,6 +791,41 @@ it, an id kept is not given again, VACUUM, the clock's lock in every mode, an en
 an old log with rows of a table its commit dropped. `logged_roots_are_read_as_written` in
 `core/mvcc/database/tests.rs`.
 
+### A table altered beside the checkpoint that gives it a root page was emptied by the next one
+2026-12-24, on branch `table-ids`, in the commit that adds this entry (audit A-1353).
+`core/mvcc/database/mod.rs` (`with_published_root`), `core/mvcc/database/checkpoint.rs`
+(`publish_checkpointed_schema_roots`).
+Why: an ALTER TABLE reads the row of `sqlite_schema` and writes it back some instructions later. If
+a passive checkpoint published the table's root page in between, it wrote back the id the table was
+made with, next to the version that had the page. The next checkpoint took the one for a DROP and
+the other for a CREATE, and replaced the B-tree with an empty one: every row of the table gone,
+live, without an error, and `PRAGMA integrity_check` said ok. Upstream's fix (#8077, `20dd1c153b`)
+patches the versions that are in the chain when the root page is published; this one came after.
+What: a version of a `sqlite_schema` row gets the published root page as it is inserted, under the
+lock of its chain. The publication, which has the clock's lock throughout, binds the page in
+`table_id_to_rootpage` first and then takes the lock of the chain to patch it. So an insert that has
+the chain before the publication is patched there, and one that has it after finds the page in the
+map; no order leaves a version with the id, and no transaction has to be aborted for it. The map is
+read without a lock, so nothing waits for the publication with a chain locked. Between the two steps
+an ALTER leaves a chain in which the old version has the id and the new one the page. The commit
+cannot see that, as it takes its timestamp under the clock's lock, so after the publication; and
+`BuildLogRecord` compares the two by the root page they resolve to, as it would leave the rows
+written after the ALTER out of the log if it took them for two B-trees. The publication counts the
+new version as the newest, or it would list the page as one of a dropped table.
+`resolve_schema_negative_roots`, with which a connection adopts the shared schema, moves the names
+in `table_names_by_root_page` along (`conn_raw_api`): a portable change asks there for the id first,
+and an entry left for the id would name the table as it was called before a later RENAME.
+Tests: `tests/integration/mvcc/table_ids.rs`, a checkpoint before every instruction of the
+statement, after it, and at five points of the commit, for BEGIN and BEGIN CONCURRENT, read from the
+log after a crash and again after the next checkpoint. Seen failing without the change: ADD COLUMN,
+RENAME TO and RENAME COLUMN, each at four instructions, and DROP COLUMN (`left: [] right: [(1,
+"first")]` after the next checkpoint). CREATE INDEX lost nothing.
+`a_table_altered_between_the_steps_of_a_publication_keeps_its_rows` holds the statement before every
+instruction and lets it go on inside the publication, after the page is bound and after the row is
+patched; `a_commit_waits_for_the_publication_that_its_alter_table_ran_into` has the commit begin
+there: without the lock and the comparison in `BuildLogRecord` the reopen had no row of the table;
+either one alone keeps them.
+
 ## Additions
 
 ### Background checkpoint (`PRAGMA mvcc_background_checkpoint`)

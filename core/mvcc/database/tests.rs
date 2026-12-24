@@ -209,7 +209,7 @@ fn mv_store_skiplist_allocations_are_fallible() {
         materialized_at: crate::mvcc::database::WalPos::ORIGIN,
     };
     let result = store.insert_version(row_id, row_version);
-    assert!(matches!(result, Err(crate::alloc::TryReserveError)));
+    assert!(matches!(result, Err(LimboError::OutOfMemory)));
     assert!(store.rows.is_empty());
 }
 

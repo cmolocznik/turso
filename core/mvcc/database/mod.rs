@@ -3041,19 +3041,24 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                         else {
                             continue;
                         };
+                        // One version can say the id a B-tree was made with and the next its root
+                        // page, while a publication is between the two. No commit gets here in
+                        // that time, as the publication has the clock's lock; read as two B-trees,
+                        // the rows of an altered table would be missing in the log.
+                        let root_page = mvcc_store.resolve_root_page(identity.root_page);
                         let our_begin = is_our_begin(row_version);
                         let our_end = is_our_end(row_version);
                         if !our_begin {
-                            schema_roots_present_before_tx.insert(identity.root_page);
+                            schema_roots_present_before_tx.insert(root_page);
                         }
                         if our_end {
-                            schema_roots_deleted_by_tx.insert(identity.root_page);
+                            schema_roots_deleted_by_tx.insert(root_page);
                         }
                         if !our_end {
-                            schema_roots_present_after_tx.insert(identity.root_page);
+                            schema_roots_present_after_tx.insert(root_page);
                         }
                         if our_begin && our_end && !row_version.btree_resident {
-                            schema_roots_created_and_deleted_in_tx.insert(identity.root_page);
+                            schema_roots_created_and_deleted_in_tx.insert(root_page);
                         }
                     }
                 }
@@ -10437,7 +10442,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         refuse: Option<&Transaction<A>>,
     ) -> Result<(RowVersions<A>, bool)> {
         let Some(tx) = refuse else {
-            return Ok(self.insert_version(id, row_version)?);
+            return self.insert_version(id, row_version);
         };
         loop {
             let entry = self.get_or_create_table_row_entry(id.clone())?;
@@ -10450,17 +10455,46 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 return Err(LimboError::WriteWriteConflict);
             }
             let chain_in_write_set = chain_in_write_set_of_creator(&versions, &row_version);
+            let row_version = self.with_published_root(&id, row_version)?;
             self.insert_version_raw(&mut versions, row_version)?;
             drop(versions);
             return Ok((row_versions, chain_in_write_set));
         }
     }
 
+    /// `row_version` of the row `id`, with the root page of its table or index if it is a row of
+    /// `sqlite_schema` that says the id. The caller holds the lock of the row's chain.
+    ///
+    /// A statement can read the row before a checkpoint publishes the root page and write it back
+    /// after. Next to the version with the page, one with the id would say that the table was
+    /// dropped and another made, and the next checkpoint would give it an empty B-tree.
+    ///
+    /// The publication binds the root page in `table_id_to_rootpage`, and after that takes the lock
+    /// of the chain and patches the versions in it. An insert that has the lock before it is
+    /// patched there, whether it found the page or not. One that gets the lock after it finds the
+    /// page here. No order leaves a version with the id. Reading the map takes no lock, so nothing
+    /// waits for the publication with the chain locked.
+    fn with_published_root(&self, id: &RowID, mut row_version: RowVersion) -> Result<RowVersion> {
+        if id.table_id != SQLITE_SCHEMA_MVCC_TABLE_ID {
+            return Ok(row_version);
+        }
+        let row = SqliteSchemaRow::from_record_bytes(row_version.payload(id))?;
+        let root_page = self.resolve_root_page(row.root_page);
+        if root_page != row.root_page {
+            let record = row.with_root_page(root_page).to_record()?;
+            row_version.data = Some(crate::alloc::try_arc_slice_from_slice_in(
+                record.get_payload(),
+                self.allocator(),
+            )?);
+        }
+        Ok(row_version)
+    }
+
     fn insert_version(
         &self,
         id: RowID,
         row_version: RowVersion,
-    ) -> Result<(RowVersions<A>, bool), TryReserveError> {
+    ) -> Result<(RowVersions<A>, bool)> {
         // Retry if GC unlinked this slot while we waited for the write lock.
         loop {
             let entry = self.get_or_create_table_row_entry(id.clone())?;
@@ -10470,6 +10504,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 continue;
             }
             let chain_in_write_set = chain_in_write_set_of_creator(&versions, &row_version);
+            let row_version = self.with_published_root(&id, row_version)?;
             self.insert_version_raw(&mut versions, row_version)?;
             drop(versions);
             self.bump_table_rows_epoch();
@@ -11110,7 +11145,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 .and_then(|e| e.value().root_page)
                 .map(|r| r as i64)
         };
-        for (_, _, table) in schema.all_tables_mut() {
+        #[cfg(feature = "conn_raw_api")]
+        let mut moved_root_pages = Vec::new();
+        for (_, name, table) in schema.all_tables_mut() {
+            #[cfg(not(feature = "conn_raw_api"))]
+            let _ = name;
             let needs = table
                 .btree()
                 .is_some_and(|b| resolve(b.root_page).is_some());
@@ -11121,9 +11160,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             if let Some(btree_table) = table.btree_mut() {
                 let btree_table = Arc::make_mut(btree_table);
                 if let Some(rp) = resolve(btree_table.root_page) {
+                    #[cfg(feature = "conn_raw_api")]
+                    moved_root_pages.push((btree_table.root_page, rp, name.to_string()));
                     btree_table.root_page = rp;
                 }
             }
+        }
+        #[cfg(feature = "conn_raw_api")]
+        for (old_root_page, new_root_page, name) in moved_root_pages {
+            schema.table_names_by_root_page.remove(&old_root_page);
+            schema.table_names_by_root_page.insert(new_root_page, name);
         }
         for index in schema.all_indexes_mut() {
             if let Some(rp) = resolve(index.root_page) {

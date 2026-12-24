@@ -874,6 +874,33 @@ What: a refusing insert raises the epoch as every other does.
 Tests: `a_scan_sees_a_refusing_write_of_its_own_transaction` in `tests/integration/mvcc/database.rs`,
 seen failing without the change (`["a", "c"]` for three rows).
 
+### A write panicked when the GC dropped the copy of the row under it
+2026-12-24, on branch `missread-fix`, in the commit that adds this entry (audit A-1355).
+`core/mvcc/cursor.rs` (`insert`), `core/mvcc/database/mod.rs` (`supersede_or_insert_row`,
+`insert_version_of_tx`, `insert_index_version`).
+Why: a cursor's insert looked in the version store for the version its transaction reads, let the
+lock of the chain go, and then took it again to end that version and add the new one. Since
+`d25ad92b24` (2026-11-12) a passive GC drops the copy of a row that every open transaction has in
+its B-tree, the writer's too, and could do so between the two. The write then had nothing to
+supersede, and `read found a visible version but update could not supersede it` panicked, in a
+release build as well. A checkpoint on another thread is all it takes. Of the SQL statements tried,
+only `INSERT ... ON CONFLICT DO UPDATE` writes straight over the row; UPDATE and REPLACE delete it
+first. `ivf_rq` writes over rows of its own tables in the same way (`Step::Put`, by reading).
+What: the look and the write are one step under one lock of the chain, in the path that every insert
+of a cursor takes, so that a row of `sqlite_schema` still gets its published root page there. If the
+version is there it is superseded as before; if it is gone, the new one goes in as a version over a
+row of the B-tree, as when the GC had run before the write. The space for the new version is
+reserved before the old one is ended. A version whose creator aborted meanwhile ends the write with
+CommitDependencyAborted, where a moment before the abort was marked it panicked too.
+A cursor's delete decides under one lock already: a table cursor on a covered row stands on the
+B-tree's row, and writes a tombstone if the copy is gone. An index's copies do not drop while a
+transaction is open.
+Tests: `tests/integration/mvcc/passive_drop.rs`: ten transactions, each with the drop at every write
+of a cursor in turn, read before and after the commit, after a checkpoint and after a reopen; and
+two transactions that write the row. Both seen failing without the change, with the panic above. If
+the new version does not say that the B-tree has the row, an upsert followed by a DELETE brings the
+row back at the next checkpoint, and the first test fails.
+
 ## Additions
 
 ### Background checkpoint (`PRAGMA mvcc_background_checkpoint`)

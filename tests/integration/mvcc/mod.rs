@@ -10,6 +10,7 @@ mod database;
 mod group_commit;
 mod hermitage;
 mod logical_log;
+mod passive_drop;
 mod persistence;
 mod rolling_log;
 mod store;

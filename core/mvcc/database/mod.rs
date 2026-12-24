@@ -5103,6 +5103,18 @@ impl Debug for PublishHook {
     }
 }
 
+/// The test seam's hook (see `MvStore::before_cursor_write_hook`).
+#[cfg(any(test, feature = "test_helper"))]
+#[doc(hidden)]
+pub struct CursorWriteHook(pub Box<dyn FnMut() + Send>);
+
+#[cfg(any(test, feature = "test_helper"))]
+impl Debug for CursorWriteHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CursorWriteHook")
+    }
+}
+
 /// `durable_txid_max` values paired with the WAL position at which their rows are in the B-tree.
 #[derive(Debug, Clone, Copy)]
 struct DurableBound {
@@ -5570,6 +5582,11 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     #[cfg(any(test, feature = "test_helper"))]
     #[doc(hidden)]
     pub publish_hook: std::sync::Mutex<Option<PublishHook>>,
+    /// Test seam: called at each insert and delete of a cursor, once the cursor has looked at the
+    /// row it writes and before the version store takes the lock of the row's chain.
+    #[cfg(any(test, feature = "test_helper"))]
+    #[doc(hidden)]
+    pub before_cursor_write_hook: std::sync::Mutex<Option<CursorWriteHook>>,
     /// The timestamp of the last committed schema change.
     /// Schema changes always cause a [SchemaUpdated] error.
     last_committed_schema_change_ts: AtomicU64,
@@ -5768,6 +5785,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             after_read_mark_hook: std::sync::Mutex::new(None),
             #[cfg(any(test, feature = "test_helper"))]
             publish_hook: std::sync::Mutex::new(None),
+            #[cfg(any(test, feature = "test_helper"))]
+            before_cursor_write_hook: std::sync::Mutex::new(None),
             blocking_checkpoint_lock: Arc::new(TursoRwLock::new()),
             checkpoint_publish_in_progress: AtomicBool::new(false),
             schema_generation: AtomicU64::new(0),
@@ -6723,7 +6742,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         refuse_unseen: bool,
     ) -> Result<()> {
         tracing::trace!("insert(tx_id={}, row.id={:?})", tx_id, row.id);
-        self.insert_row_version(tx_id, row, maybe_index_id, false, refuse_unseen)
+        self.insert_row_version(tx_id, row, maybe_index_id, false, refuse_unseen, false)
     }
 
     /// Inserts a row that was read from the B-tree (not in MvStore).
@@ -6755,9 +6774,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             tx_id,
             row.id
         );
-        self.insert_row_version(tx_id, row, maybe_index_id, true, refuse_unseen)
+        self.insert_row_version(tx_id, row, maybe_index_id, true, refuse_unseen, false)
     }
 
+    /// With `supersede`, the new version takes the place of the one the transaction reads from the
+    /// version store, if it reads one there.
     fn insert_row_version(
         &self,
         tx_id: TxID,
@@ -6765,6 +6786,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         maybe_index_id: Option<MVTableId>,
         btree_resident: bool,
         refuse_unseen: bool,
+        supersede: bool,
     ) -> Result<()> {
         let tx = self
             .txs
@@ -6790,13 +6812,21 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 // Single SkipMap traversal: pass in a fresh Arc; the SkipMap
                 // returns the canonical Arc (ours on miss, an existing one
                 // on hit), which we hand to savepoint tracking.
-                let (canonical_key, row_versions, chain_in_write_set) =
-                    self.insert_index_version(index_id, sortable_key, row_version)?;
+                let (canonical_key, row_versions, chain_in_write_set, superseded) = self
+                    .insert_index_version(
+                        index_id,
+                        sortable_key,
+                        row_version,
+                        supersede.then_some(tx),
+                    )?;
                 if !chain_in_write_set {
                     tx.add_to_write_set(
                         RowID::new(id.table_id, RowKey::Record(canonical_key.clone())),
                         row_versions,
                     );
+                }
+                if let Some(superseded) = superseded {
+                    tx.record_deleted_index_version((index_id, canonical_key.clone()), superseded);
                 }
                 tx.record_created_index_version((index_id, canonical_key), version_id);
             }
@@ -6806,14 +6836,19 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 // Conflicts are detected at commit time using end_ts comparison.
                 // This allows multiple transactions to insert the same rowid,
                 // with first-committer-wins semantics.
-                let (row_versions, chain_in_write_set) = self.insert_version_refusing(
+                let (row_versions, chain_in_write_set, superseded) = self.insert_version_of_tx(
                     id.clone(),
                     row_version,
-                    refuse_unseen.then_some(tx),
+                    tx,
+                    refuse_unseen,
+                    supersede,
                 )?;
-                if !btree_resident {
+                if !btree_resident || superseded.is_some() {
                     let allocator = self.get_rowid_allocator(&id.table_id);
                     allocator.insert_row_id_maybe_update(id.row_id.to_int_or_panic());
+                }
+                if let Some(superseded) = superseded {
+                    tx.record_deleted_table_version(id.clone(), superseded);
                 }
                 tx.record_created_table_version(id.clone(), version_id);
                 if !chain_in_write_set {
@@ -6822,6 +6857,52 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             }
         }
         Ok(())
+    }
+
+    /// Writes a cursor's `row`: over the version the transaction reads from the version store, as
+    /// [`Self::update_to_table_or_index`] does, or where it reads none there, as a new version, as
+    /// [`Self::insert_row`] and [`Self::insert_btree_resident_row`] do.
+    ///
+    /// It looks for the version and writes over it under one lock of the chain. Between the two, a
+    /// passive GC could drop the version, as it drops the copy of a row that every open transaction
+    /// has in its B-tree.
+    pub(super) fn supersede_or_insert_row(
+        &self,
+        tx_id: TxID,
+        row: Row,
+        maybe_index_id: Option<MVTableId>,
+        btree_resident: bool,
+        refuse_unseen: bool,
+    ) -> Result<()> {
+        tracing::trace!("supersede_or_insert(tx_id={}, row.id={:?})", tx_id, row.id);
+        self.insert_row_version(
+            tx_id,
+            row,
+            maybe_index_id,
+            btree_resident,
+            refuse_unseen,
+            true,
+        )
+    }
+
+    /// Ends the version of `versions` that `tx` sees, if `is_read` says that `tx` reads it there,
+    /// for the new version of the same write. Returns the id of the version it ended.
+    fn end_superseded_version(
+        &self,
+        tx: &Transaction<A>,
+        is_read: bool,
+        versions: &mut [RowVersion],
+    ) -> Result<Option<u64>> {
+        if !is_read {
+            return Ok(None);
+        }
+        let ended = self.end_visible_version(tx, versions)?;
+        if ended.is_none() {
+            // The version's creator was committing when `tx` read it, and has aborted since. `tx`
+            // depends on it, so it must abort too.
+            return Err(LimboError::CommitDependencyAborted);
+        }
+        Ok(ended)
     }
 
     /// Updates a row in a table in the database with new values.
@@ -7174,8 +7255,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             None => {
                 if let Some(row_versions) = self.rows.get(id) {
                     let row_versions = row_versions.value().read();
-                    if let Some(row) = self.skipmap_row_while_uncovered(tx, id, &row_versions) {
-                        return Ok(Some(row));
+                    if let Some(version) =
+                        self.skipmap_version_while_uncovered(tx, id.table_id, &row_versions)
+                    {
+                        return Ok(Some(version.row(id)));
                     }
                 }
                 Ok(None)
@@ -7183,22 +7266,22 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
     }
 
-    /// SkipMap payload for `tx` while B-tree fallthrough is not allowed. Under Passive a covered
+    /// SkipMap version for `tx` while B-tree fallthrough is not allowed. Under Passive a covered
     /// chain's visible version is the very row the reader's B-tree holds, so the version store
     /// answers it: a caller that takes "none" as "the row is not in the version store" (the
     /// cursor's overwrite) then supersedes the live copy instead of adding a B-tree-resident one
     /// beside it. Truncate falls through, as its B-tree may be newer than the chain.
-    fn skipmap_row_while_uncovered(
+    fn skipmap_version_while_uncovered<'v>(
         &self,
         tx: &Transaction<A>,
-        id: &RowID,
-        versions: &[RowVersion],
-    ) -> Option<Row> {
+        table_id: MVTableId,
+        versions: &'v [RowVersion],
+    ) -> Option<&'v RowVersion> {
         if versions.is_empty() {
             return None;
         }
         if !self.experimental_mvcc_passive_checkpoint
-            && self.btree_covers_chain_for_tx(tx, id.table_id, versions)
+            && self.btree_covers_chain_for_tx(tx, table_id, versions)
         {
             return None;
         }
@@ -7206,7 +7289,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .iter()
             .rev()
             .find(|rv| rv.is_visible_to(tx, &self.txs, &self.finalized_tx_states))
-            .map(|rv| rv.row(id))
     }
 
     /// Like the table branch of [`read_from_table_or_index`], but reads from an
@@ -7400,6 +7482,19 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             let mut slot = self.publish_hook.lock().unwrap();
             if slot.is_none() {
                 *slot = Some(hook);
+            }
+        }
+    }
+
+    /// Calls the test seam's hook, if one is set, without the seam's lock held.
+    #[inline(always)]
+    pub(super) fn run_before_cursor_write_hook(&self) {
+        #[cfg(any(test, feature = "test_helper"))]
+        {
+            let hook = self.before_cursor_write_hook.lock().unwrap().take();
+            if let Some(mut hook) = hook {
+                (hook.0)();
+                *self.before_cursor_write_hook.lock().unwrap() = Some(hook);
             }
         }
     }
@@ -10435,17 +10530,22 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// is inserted in the correct order. Returns a reference to the modified version chain,
     /// and whether the chain was already in the write set of the transaction that created
     /// `row_version`.
-    /// [`Self::insert_version`]; with `refuse`, the version is not inserted where the chain holds a
-    /// write the refusing transaction's snapshot does not include.
-    fn insert_version_refusing(
+    /// [`Self::insert_version`] for a write of `tx`. With `refuse_unseen`, the version is not
+    /// inserted where the chain holds a write the transaction's snapshot does not include. With
+    /// `supersede`, it takes the place of the version the transaction reads from the chain. The
+    /// last value returned is the id of that version.
+    fn insert_version_of_tx(
         &self,
         id: RowID,
-        row_version: RowVersion,
-        refuse: Option<&Transaction<A>>,
-    ) -> Result<(RowVersions<A>, bool)> {
-        let Some(tx) = refuse else {
-            return self.insert_version(id, row_version);
-        };
+        mut row_version: RowVersion,
+        tx: &Transaction<A>,
+        refuse_unseen: bool,
+        supersede: bool,
+    ) -> Result<(RowVersions<A>, bool, Option<u64>)> {
+        if !refuse_unseen && !supersede {
+            let (row_versions, chain_in_write_set) = self.insert_version(id, row_version)?;
+            return Ok((row_versions, chain_in_write_set, None));
+        }
         loop {
             let entry = self.get_or_create_table_row_entry(id.clone())?;
             let row_versions = entry.value().clone();
@@ -10453,15 +10553,27 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             if entry.is_removed() {
                 continue;
             }
-            if chain_has_unseen_write(&versions, tx, &self.txs, &self.finalized_tx_states) {
+            let chain_in_write_set = chain_in_write_set_of_creator(&versions, &row_version);
+            row_version = self.with_published_root(&id, row_version)?;
+            // Nothing after the end of the superseded version fails, or the row would be deleted.
+            Self::reserve_space_for_one_version(&mut versions)?;
+            let is_read = supersede
+                && self
+                    .skipmap_version_while_uncovered(tx, id.table_id, &versions)
+                    .is_some();
+            let superseded = self.end_superseded_version(tx, is_read, &mut versions)?;
+            if superseded.is_some() {
+                // The version it ended says whether the B-tree has the row.
+                row_version.btree_resident = false;
+            } else if refuse_unseen
+                && chain_has_unseen_write(&versions, tx, &self.txs, &self.finalized_tx_states)
+            {
                 return Err(LimboError::WriteWriteConflict);
             }
-            let chain_in_write_set = chain_in_write_set_of_creator(&versions, &row_version);
-            let row_version = self.with_published_root(&id, row_version)?;
             self.insert_version_raw(&mut versions, row_version)?;
             drop(versions);
             self.bump_table_rows_epoch();
-            return Ok((row_versions, chain_in_write_set));
+            return Ok((row_versions, chain_in_write_set, superseded));
         }
     }
 
@@ -10551,13 +10663,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     /// Inserts (or appends to) the version chain for an index entry and returns
     /// the id and versions of the modified row, and whether the chain was already in
-    /// the write set of the transaction that created `row_version`.
+    /// the write set of the transaction that created `row_version`. With `supersede`, the version
+    /// takes the place of the one that transaction sees in the chain, and the last value returned
+    /// is the id of that version.
+    #[allow(clippy::type_complexity)]
     fn insert_index_version(
         &self,
         index_id: MVTableId,
         key: Arc<SortableIndexKey>,
-        row_version: RowVersion,
-    ) -> Result<(Arc<SortableIndexKey>, RowVersions<A>, bool)> {
+        mut row_version: RowVersion,
+        supersede: Option<&Transaction<A>>,
+    ) -> Result<(Arc<SortableIndexKey>, RowVersions<A>, bool, Option<u64>)> {
         let index = self.get_or_create_index_rows(index_id)?;
         let index = index.value();
         // Same drain-retry as `insert_version`.
@@ -10574,9 +10690,26 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 continue;
             }
             let chain_in_write_set = chain_in_write_set_of_creator(&versions, &row_version);
+            let superseded = match supersede {
+                Some(tx) => {
+                    // As in `insert_version_of_tx`.
+                    Self::reserve_space_for_one_version(&mut versions)?;
+                    let is_read = versions
+                        .iter()
+                        .any(|rv| rv.is_visible_to(tx, &self.txs, &self.finalized_tx_states));
+                    self.end_superseded_version(tx, is_read, &mut versions)?
+                }
+                None => None,
+            };
+            if superseded.is_some() {
+                row_version.btree_resident = false;
+            }
             self.insert_version_raw(&mut versions, row_version)?;
             drop(versions);
-            return Ok((canonical_key, row_versions, chain_in_write_set));
+            if superseded.is_some() {
+                self.bump_index_rows_epoch();
+            }
+            return Ok((canonical_key, row_versions, chain_in_write_set, superseded));
         }
     }
 
@@ -12204,7 +12337,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                             let RowKey::Record(sortable_key) = rowid.row_id.clone() else {
                                 panic!("Index writes must be to a record");
                             };
-                            self.insert_index_version(rowid.table_id, sortable_key, row_version)?;
+                            self.insert_index_version(
+                                rowid.table_id,
+                                sortable_key,
+                                row_version,
+                                None,
+                            )?;
                         }
                         StreamingResult::DeleteIndexRow {
                             row,
@@ -12250,7 +12388,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                                 btree_resident: true,
                                 materialized_at: crate::mvcc::database::WalPos::ORIGIN,
                             };
-                            self.insert_index_version(rowid.table_id, sortable_key, row_version)?;
+                            self.insert_index_version(
+                                rowid.table_id,
+                                sortable_key,
+                                row_version,
+                                None,
+                            )?;
                         }
                         StreamingResult::UpdateHeader { header, commit_ts } => {
                             max_commit_ts_seen = max_commit_ts_seen.max(commit_ts);

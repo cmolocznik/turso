@@ -2353,6 +2353,11 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
 
     /// Insert a row into the table or index.
     /// Sets the cursor to the inserted row.
+    ///
+    /// A caller that writes over a row which the B-tree alone has must stand on that row, by a seek
+    /// for its key: the cursor's position tells whether the new version says that the B-tree has
+    /// the row (`btree_resident`). A version that does not say so hides that from the checkpoint,
+    /// which then leaves out a delete of the row, and the row is back.
     fn insert(&mut self, key: &BTreeKey) -> IOResultOr<()> {
         self.assert_lineage_unmoved();
         let row_id = match key {
@@ -2424,41 +2429,20 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
             MvccCursorType::Table => None,
         };
         // FIXME: set btree to somewhere close to this rowid?
-        if self
-            .db
-            .read_from_table_or_index(self.tx_id, &row.id, maybe_index_id)?
-            .is_some()
-        {
-            let updated = self
-                .db
-                .update_to_table_or_index(self.tx_id, row, maybe_index_id)
-                .inspect_err(|_| {
-                    self.current_pos = CursorPosition::BeforeFirst;
-                })?;
-            turso_assert!(
-                updated,
-                "read found a visible version but update could not supersede it"
-            );
-        } else if was_btree_resident {
-            // The row exists in B-tree but not in MvStore - mark it as B-tree resident
-            // so that checkpoint knows to write deletes to the B-tree file.
-            self.db
-                .insert_btree_resident_row(
-                    self.tx_id,
-                    row,
-                    maybe_index_id,
-                    self.refuse_unseen_writes,
-                )
-                .inspect_err(|_| {
-                    self.current_pos = CursorPosition::BeforeFirst;
-                })?;
-        } else {
-            self.db
-                .insert_row(self.tx_id, row, maybe_index_id, self.refuse_unseen_writes)
-                .inspect_err(|_| {
-                    self.current_pos = CursorPosition::BeforeFirst;
-                })?;
-        }
+        self.db.run_before_cursor_write_hook();
+        // Where the row exists in B-tree but not in MvStore, the new version is marked as B-tree
+        // resident so that checkpoint knows to write deletes to the B-tree file.
+        self.db
+            .supersede_or_insert_row(
+                self.tx_id,
+                row,
+                maybe_index_id,
+                was_btree_resident,
+                self.refuse_unseen_writes,
+            )
+            .inspect_err(|_| {
+                self.current_pos = CursorPosition::BeforeFirst;
+            })?;
         self.invalidate_record();
         Ok(IOResult::Done(()))
     }
@@ -2497,6 +2481,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
         } else {
             None
         };
+        self.db.run_before_cursor_write_hook();
         self.db.delete_row(
             self.tx_id,
             rowid,

@@ -4092,6 +4092,33 @@ impl ParsedOp {
             | ParsedOp::UpdateHeader { commit_ts, .. } => *commit_ts,
         }
     }
+
+    /// The table or index of the entry.
+    pub(crate) fn table_id(&self) -> Option<MVTableId> {
+        match self {
+            ParsedOp::UpsertTable { table_id, .. }
+            | ParsedOp::UpsertIndex { table_id, .. }
+            | ParsedOp::DeleteIndex { table_id, .. } => Some(*table_id),
+            ParsedOp::DeleteTable { rowid, .. } => Some(rowid.table_id),
+            ParsedOp::UpdateHeader { .. } => None,
+        }
+    }
+
+    pub(crate) fn set_table_id(&mut self, id: MVTableId) {
+        match self {
+            ParsedOp::UpsertTable {
+                table_id, rowid, ..
+            } => {
+                *table_id = id;
+                rowid.table_id = id;
+            }
+            ParsedOp::DeleteTable { rowid, .. } => rowid.table_id = id,
+            ParsedOp::UpsertIndex { table_id, .. } | ParsedOp::DeleteIndex { table_id, .. } => {
+                *table_id = id
+            }
+            ParsedOp::UpdateHeader { .. } => {}
+        }
+    }
 }
 
 /// Reads a log that may have rolled as one log: its segments in order, each from its own file.

@@ -4361,6 +4361,72 @@ fn a_table_id_is_given_below_those_in_use() {
     assert_eq!(store.get_next_table_id().unwrap(), FIRST_TABLE_ID - 51);
 }
 
+/// What a checkpoint writes of the logged roots is what the next open reads, if no other
+/// checkpoint moved the replay boundary since; a value of another form is an error.
+#[test]
+fn logged_roots_are_read_as_written() {
+    let through = 7;
+    let roots = |ends: &[(i64, u64)]| -> LoggedRoots {
+        let root = |&(id, root_page)| (MVTableId(id), LoggedRoot { root_page, through });
+        ends.iter().map(root).collect()
+    };
+    let read = |bytes: Vec<u8>, cutoff| decode_logged_roots(&crate::Value::Blob(bytes), cutoff);
+    let ends = [(i32::MIN.into(), MAX_ROOT_PAGE as u64), (FIRST_TABLE_ID, 1)];
+    for written in [roots(&[]), roots(&ends)] {
+        let bytes = encode_logged_roots(through, &written);
+        assert_eq!(bytes.len(), 8 + written.len() * 8);
+        assert_eq!(read(bytes.clone(), through).unwrap(), written);
+        assert_eq!(read(bytes, through + 1).unwrap(), roots(&[]));
+    }
+    for wrong in [(FIRST_TABLE_ID + 1, 1), (FIRST_TABLE_ID, 0)] {
+        let bytes = encode_logged_roots(through, &roots(&[wrong]));
+        assert!(matches!(read(bytes, through), Err(LimboError::Corrupt(_))));
+    }
+    for length in [0, 7, 12] {
+        let read = read(vec![0; length], 0);
+        assert!(matches!(read, Err(LimboError::Corrupt(_))), "{length}");
+    }
+}
+
+/// Entries of no known table are left out only for a table that an old version logged by a small id
+/// and the frame dropped, not for one whose logged root is the page of nothing.
+#[test]
+fn entries_of_an_unknown_table_are_left_out_for_an_old_id_alone() {
+    let store = empty_mv_store();
+    let root = LoggedRoot {
+        root_page: 900,
+        through: 7,
+    };
+    let id = MVTableId(FIRST_TABLE_ID);
+    store.logged_roots.lock().insert(id, root);
+    let bytes = || crate::types::value_blob_from_slice(&[]).unwrap();
+    let frame_with_rows_of = |table_id| {
+        vec![
+            ParsedOp::DeleteTable {
+                rowid: RowID::new(SQLITE_SCHEMA_MVCC_TABLE_ID, RowKey::Int(5)),
+                record_bytes: bytes(),
+                pk_record_bytes: bytes(),
+                commit_ts: 9,
+                btree_resident: false,
+            },
+            ParsedOp::UpsertTable {
+                table_id,
+                rowid: RowID::new(table_id, RowKey::Int(1)),
+                record_bytes: bytes(),
+                commit_ts: 9,
+                btree_resident: false,
+            },
+        ]
+    };
+    let resolve =
+        |frame: &mut Vec<ParsedOp>| store.resolve_logged_ids(&Default::default(), frame);
+    let mut frame = frame_with_rows_of(MVTableId(-5));
+    resolve(&mut frame).unwrap();
+    assert!(matches!(frame[..], [ParsedOp::DeleteTable { .. }]));
+    let refused = resolve(&mut frame_with_rows_of(id));
+    assert!(matches!(refused, Err(LimboError::Corrupt(_))), "{refused:?}");
+}
+
 /// Two tables with one log id in a commit are an error, whatever gave them the id.
 #[test]
 fn table_origins_refuse_one_log_id_for_two_tables() {

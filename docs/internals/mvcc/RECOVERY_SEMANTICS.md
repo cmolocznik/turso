@@ -7,11 +7,13 @@ The checkpoint model is stop-the-world (blocking checkpoint lock).
 
 ## Durable Artifacts
 
-Startup decisions use four durable artifacts:
+Startup decisions use five durable artifacts:
 - Main database file (`.db`)
 - WAL file (`.db-wal`)
 - MVCC logical log (`.db-log`)
 - MVCC metadata table row: `__turso_internal_mvcc_meta(k='persistent_tx_ts_max')`
+- MVCC metadata table row: `__turso_internal_mvcc_meta(k='logged_roots')`, once a passive
+  checkpoint has given a table or index its root page
 
 The logical-log header (56 bytes) contains format metadata and a CRC chain seed:
 magic, version, flags, hdr_len, salt (u64), reserved, hdr_crc32c.
@@ -34,7 +36,21 @@ the same). The two ranges never meet:
 | `i32::MIN ..= -2^30` | a table or index by its id (`FIRST_TABLE_ID` is -2^30, counted down) |
 
 A root page past the one end and an id past the other are errors. After a reopen the ids go on
-below the lowest one in the log.
+below the lowest one in the log or in `logged_roots`.
+
+A passive checkpoint runs beside commits. One with a timestamp above its snapshot logs the id of a
+table that the checkpoint is giving a root page, and its frame is replayed; the `sqlite_schema` row
+that says whose id it is, is not, as the snapshot covers it. So the checkpoint writes `logged_roots`
+in the pager transaction that makes the B-trees: a blob of the replay boundary it writes (`u64`),
+then the id (`i32`) and root page (`u32`) of each B-tree, little-endian. Recovery puts the negative
+of the root page in the place of each of those ids before it replays a frame. The pairs count only
+for the replay boundary they were written with. A later checkpoint carries over those that a commit
+above its own snapshot can have logged, without those of the B-trees it destroys, and drops the
+rest; VACUUM copies none. The publication takes its timestamp from the clock, under the lock that
+commits take theirs under, so a commit above it logs the root page.
+
+An id that is in no row of `sqlite_schema`, in the file or the log, and not in `logged_roots` is
+`Corrupt`.
 
 Versions before counted the ids down from -2, among the negatives of the root pages. A log of theirs
 is read by the `sqlite_schema` rows in it: an id one of them says is moved down by 2^30. The log is
@@ -89,7 +105,8 @@ Notes:
 1. Acquire blocking checkpoint lock.
 2. Begin pager transaction.
 3. Write committed MVCC table/index versions into pager.
-4. Upsert metadata row `persistent_tx_ts_max` in the same pager transaction.
+4. Upsert metadata row `persistent_tx_ts_max` in the same pager transaction (a passive checkpoint
+   also `logged_roots`).
 5. Commit pager transaction. WAL now contains committed frames for both data and the metadata row. In-memory `durable_txid_max` advances on this transition.
 6. Checkpoint WAL (backfill WAL frames into DB file).
 7. Fsync DB file (unless `SyncMode::Off`).

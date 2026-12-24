@@ -4721,6 +4721,70 @@ pub(crate) const MVCC_META_TABLE_NAME: &str = "__turso_internal_mvcc_meta";
 /// Used to determine the replay boundary for recovery; only records with a higher timestamp
 /// are replayed.
 const MVCC_META_KEY_PERSISTENT_TX_TS_MAX: &str = "persistent_tx_ts_max";
+/// The [`LoggedRoot`]s of the database, as [`encode_logged_roots`] writes them.
+pub(crate) const MVCC_META_KEY_LOGGED_ROOTS: &str = "logged_roots";
+/// The rowid of that row; that of [`MVCC_META_KEY_PERSISTENT_TX_TS_MAX`] is 1.
+const MVCC_META_ROWID_LOGGED_ROOTS: i64 = 2;
+
+/// The root page that a checkpoint gave to a table or index which the log may still name by the id
+/// it was made with.
+///
+/// A commit beside a passive checkpoint logs the id until the root page is published, and can be
+/// above the checkpoint's snapshot. Recovery then replays its frame, but not the `sqlite_schema`
+/// row that says whose id it is, which the snapshot covers. So the checkpoint writes the root page
+/// of each id in the pager transaction that makes the B-tree, and recovery reads them before the
+/// log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LoggedRoot {
+    root_page: u64,
+    /// No commit above this timestamp logged the id: a checkpoint through it forgets the root.
+    through: u64,
+}
+
+type LoggedRoots = std::collections::BTreeMap<MVTableId, LoggedRoot>;
+
+/// `cutoff` as a `u64`, then for each root the id as an `i32` and the page as a `u32`, all
+/// little-endian. The roots are those of the checkpoint that wrote `cutoff` as the replay boundary.
+fn encode_logged_roots(cutoff: u64, roots: &LoggedRoots) -> std::vec::Vec<u8> {
+    let mut bytes = std::vec::Vec::with_capacity(8 + roots.len() * 8);
+    bytes.extend_from_slice(&cutoff.to_le_bytes());
+    for (table_id, root) in roots {
+        bytes.extend_from_slice(&(i64::from(*table_id) as i32).to_le_bytes());
+        bytes.extend_from_slice(&(root.root_page as u32).to_le_bytes());
+    }
+    bytes
+}
+
+/// The roots that a checkpoint through `cutoff` wrote: none if another boundary is in `value`, as
+/// a version that does not know this row has made a checkpoint since.
+fn decode_logged_roots(value: &crate::Value, cutoff: u64) -> Result<LoggedRoots> {
+    let corrupt = || {
+        LimboError::Corrupt(format!(
+            "Invalid MVCC metadata value for {MVCC_META_KEY_LOGGED_ROOTS}"
+        ))
+    };
+    let crate::Value::Blob(bytes) = value else {
+        return Err(corrupt());
+    };
+    let (written_through, entries) = bytes.split_first_chunk().ok_or_else(corrupt)?;
+    if entries.len() % 8 != 0 {
+        return Err(corrupt());
+    }
+    let mut roots = LoggedRoots::new();
+    if u64::from_le_bytes(*written_through) != cutoff {
+        return Ok(roots);
+    }
+    for entry in entries.chunks_exact(8) {
+        let table_id = i32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]).into();
+        let root_page = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]).into();
+        if table_id > FIRST_TABLE_ID || !(1..=MAX_ROOT_PAGE as u64).contains(&root_page) {
+            return Err(corrupt());
+        }
+        let through = cutoff;
+        roots.insert(MVTableId(table_id), LoggedRoot { root_page, through });
+    }
+    Ok(roots)
+}
 
 #[derive(Debug)]
 pub struct RowidAllocator {
@@ -4871,7 +4935,7 @@ pub enum RetryHeaderPhase {
 }
 
 /// Sub state machine for `MvStore::try_read_persistent_tx_ts_max_nonblock`.
-/// Holds the prepared metadata-read statement + accumulated value across IO
+/// Holds the prepared metadata-read statement + accumulated values across IO
 /// yields while the SELECT runs cooperatively.
 #[derive(Default)]
 pub enum ReadPersistentTxTsMaxState {
@@ -4880,6 +4944,7 @@ pub enum ReadPersistentTxTsMaxState {
     Running {
         stmt: Box<crate::Statement>,
         value: Option<i64>,
+        logged_roots: Option<crate::Value>,
     },
 }
 
@@ -5421,6 +5486,8 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     tx_ids: AtomicU64,
     version_id_counter: AtomicU64,
     next_table_id: AtomicI64,
+    /// What the file has under [`MVCC_META_KEY_LOGGED_ROOTS`].
+    logged_roots: Mutex<LoggedRoots>,
     clock: Clock,
 
     /// MVCC durable storage (logical log writes, checkpoint thresholding, recovery state).
@@ -5684,6 +5751,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             tx_ids: AtomicU64::new(1), // let's reserve transaction 0 for special purposes
             version_id_counter: AtomicU64::new(1), // Reserve 0 for special purposes
             next_table_id: AtomicI64::new(FIRST_TABLE_ID),
+            logged_roots: Mutex::new(LoggedRoots::new()),
             clock,
             storage,
             exclusive_tx: AtomicU64::new(NO_EXCLUSIVE_TX),
@@ -6175,6 +6243,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         // Clears live and retired bindings alike: both reference pre-VACUUM root pages that
         // would alias new objects after root-page reuse.
         self.table_id_to_rootpage.clear();
+        // The new file has none: VACUUM does not copy their row.
+        self.logged_roots.lock().clear();
         self.table_id_to_last_rowid.write().clear();
         // TODO: vacuum related code, not handling alloc errors for now
         self.insert_table_id_to_rootpage(SQLITE_SCHEMA_MVCC_TABLE_ID, Some(1));
@@ -6233,7 +6303,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     /// Shared validation/normalization for the persistent-tx-ts-max metadata
     /// value used by both the blocking and non-blocking readers.
-    fn validate_persistent_tx_ts_max(value: Option<i64>) -> Result<Option<u64>> {
+    fn validate_persistent_tx_ts_max(value: Option<i64>) -> Result<u64> {
         let value = value.ok_or_else(|| {
             LimboError::Corrupt(format!(
                 "Missing MVCC metadata row for key {MVCC_META_KEY_PERSISTENT_TX_TS_MAX}"
@@ -6245,24 +6315,25 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 "Invalid MVCC metadata value for {MVCC_META_KEY_PERSISTENT_TX_TS_MAX}: {value}"
             )));
         }
-        Ok(Some(value as u64))
+        Ok(value as u64)
     }
 
     /// Non-blocking variant of [`Self::try_read_persistent_tx_ts_max`]: runs the
     /// metadata SELECT cooperatively via the supplied
     /// [`ReadPersistentTxTsMaxState`], yielding IO instead of pumping it. Returns
-    /// `None` if the metadata table does not exist yet.
+    /// `None` if the metadata table does not exist yet. With the boundary come the
+    /// [`LoggedRoot`]s, which are of the checkpoint that wrote it.
     fn try_read_persistent_tx_ts_max_nonblock(
         &self,
         connection: &Arc<Connection>,
         st: &mut ReadPersistentTxTsMaxState,
-    ) -> IOResultOr<Option<u64>> {
+    ) -> IOResultOr<Option<(u64, LoggedRoots)>> {
         loop {
             match st {
                 ReadPersistentTxTsMaxState::Start => {
                     let stmt = match connection.prepare_engine_metadata_read(&format!(
-                        "SELECT v FROM {MVCC_META_TABLE_NAME}
-                         WHERE k = '{MVCC_META_KEY_PERSISTENT_TX_TS_MAX}'"
+                        "SELECT k, v FROM {MVCC_META_TABLE_NAME}
+                         WHERE k IN ('{MVCC_META_KEY_PERSISTENT_TX_TS_MAX}', '{MVCC_META_KEY_LOGGED_ROOTS}')"
                     )) {
                         Ok(stmt) => stmt,
                         Err(LimboError::UndefinedTable(_)) => {
@@ -6278,18 +6349,30 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     *st = ReadPersistentTxTsMaxState::Running {
                         stmt: Box::new(stmt),
                         value: None,
+                        logged_roots: None,
                     };
                 }
-                ReadPersistentTxTsMaxState::Running { stmt, value } => {
+                ReadPersistentTxTsMaxState::Running {
+                    stmt,
+                    value,
+                    logged_roots,
+                } => {
                     return_if_io!(stmt.run_with_row_callback_nonblock(|row| {
-                        *value = Some(row.get::<i64>(0)?);
+                        if row.get::<&str>(0)? == MVCC_META_KEY_LOGGED_ROOTS {
+                            *logged_roots = Some(row.get_value(1).clone());
+                        } else {
+                            *value = Some(row.get::<i64>(1)?);
+                        }
                         Ok(())
                     }));
-                    let value = *value;
+                    let (value, logged_roots) = (*value, logged_roots.take());
                     *st = ReadPersistentTxTsMaxState::Start;
-                    return Self::validate_persistent_tx_ts_max(value)
-                        .map(IOResult::Done)
-                        .map_err(Into::into);
+                    let cutoff = Self::validate_persistent_tx_ts_max(value)?;
+                    let logged_roots = match logged_roots {
+                        Some(value) => decode_logged_roots(&value, cutoff)?,
+                        None => LoggedRoots::new(),
+                    };
+                    return Ok(IOResult::Done(Some((cutoff, logged_roots))));
                 }
             }
         }
@@ -6576,7 +6659,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             })
             .map_err(|_| {
                 LimboError::InternalError(
-                    "no id is left for a new table or index: reopen the database after a checkpoint"
+                    "no id is left for a new table or index: two checkpoints, each after a commit, and a reopen free them"
                         .to_string(),
                 )
             })
@@ -9618,6 +9701,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         self.commit_coordinator.last_group_size()
     }
 
+    /// Whether the lock that a commit takes its timestamp under is held.
+    #[cfg(any(test, feature = "test_helper"))]
+    pub fn clock_is_locked_for_testing(&self) -> bool {
+        self.clock.is_locked()
+    }
+
     /// Takes the lock that a commit holds while it writes the logical log, so
     /// that commits started meanwhile wait for it. Returns false if it is
     /// already held.
@@ -11139,7 +11228,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                         match return_if_io!(
                             self.try_read_persistent_tx_ts_max_nonblock(connection, txts_st)
                         ) {
-                            Some(ts) => ts,
+                            Some((ts, logged_roots)) => {
+                                // A table made with one of those ids would be taken for the
+                                // one that has the root page.
+                                if let Some(lowest) = logged_roots.keys().next() {
+                                    self.bump_next_table_id_below(*lowest);
+                                }
+                                *self.logged_roots.lock() = logged_roots;
+                                ts
+                            }
                             None if !header_present => 0,
                             None => {
                                 return Err(LimboError::Corrupt(
@@ -11286,6 +11383,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     }
                     *connection.db.schema.lock() = connection.schema.read().clone();
                     self.clock.reset(max_commit_ts_seen + 1);
+                    for root in self.logged_roots.lock().values_mut() {
+                        root.through = max_commit_ts_seen;
+                    }
                     self.last_committed_tx_ts
                         .store(max_commit_ts_seen, Ordering::SeqCst);
                     *st = RecoverLogicalLogState::Done;
@@ -11380,21 +11480,86 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             return Ok(());
         }
         for op in frame {
-            let table_id = match op {
-                ParsedOp::UpsertTable { table_id, .. }
-                | ParsedOp::UpsertIndex { table_id, .. }
-                | ParsedOp::DeleteIndex { table_id, .. } => table_id,
-                ParsedOp::DeleteTable { rowid, .. } => &mut rowid.table_id,
-                ParsedOp::UpdateHeader { .. } => continue,
-            };
-            if !old_ids.contains(table_id) {
+            let Some(table_id) = op.table_id().filter(|id| old_ids.contains(id)) else {
                 continue;
+            };
+            op.set_table_id(MVTableId::from(i64::from(table_id) + FIRST_TABLE_ID));
+        }
+        Ok(())
+    }
+
+    /// Names the tables and indexes of `frame` by the ids they have in this store, before the frame
+    /// is replayed: one that the checkpoint beside its commit gave a root page is logged by the id
+    /// it was made with ([`LoggedRoot`]), and has the negative of the page as its id here.
+    ///
+    /// # Errors
+    ///
+    /// If neither the log nor the file says whose an id is: no table would have the entry.
+    fn resolve_logged_ids(
+        &self,
+        schema_rows: &HashMap<i64, ImmutableRecord>,
+        frame: &mut Vec<ParsedOp>,
+    ) -> Result<()> {
+        let logged_roots = self.logged_roots.lock();
+        // An entry can come before the row of the table or index that the frame makes.
+        let mut made: HashSet<MVTableId> = HashSet::default();
+        // Versions that wrote the row of a table after its entries also logged the entries of a
+        // table that the frame makes and drops, and of its row the delete alone.
+        let mut drops_one_it_made = false;
+        for op in frame.iter_mut() {
+            match op {
+                ParsedOp::UpsertTable {
+                    table_id: SQLITE_SCHEMA_MVCC_TABLE_ID,
+                    record_bytes,
+                    ..
+                } => {
+                    let row = SqliteSchemaRow::from_record_bytes(record_bytes)?;
+                    if row.root_page >= 0 {
+                        continue;
+                    }
+                    let id = MVTableId::from(row.root_page);
+                    if let Some(root) = logged_roots.get(&id) {
+                        let record = row.with_root_page(root.root_page as i64).to_record()?;
+                        *record_bytes = crate::types::value_blob_from_slice(record.get_payload())?;
+                    } else {
+                        made.insert(id);
+                    }
+                }
+                ParsedOp::DeleteTable { rowid, .. }
+                    if rowid.table_id == SQLITE_SCHEMA_MVCC_TABLE_ID =>
+                {
+                    drops_one_it_made |= !schema_rows.contains_key(&rowid.row_id.to_int_or_panic());
+                }
+                _ => {}
             }
-            *table_id = MVTableId::from(i64::from(*table_id) + FIRST_TABLE_ID);
-            let moved = *table_id;
-            if let ParsedOp::UpsertTable { rowid, .. } = op {
-                rowid.table_id = moved;
+        }
+        let is_known =
+            |id: &MVTableId| made.contains(id) || self.table_id_to_rootpage.get(id).is_some();
+        let mut has_dropped = false;
+        // The entries of one table come together.
+        let mut last = (SQLITE_SCHEMA_MVCC_TABLE_ID, SQLITE_SCHEMA_MVCC_TABLE_ID);
+        for op in frame.iter_mut() {
+            let Some(logged_id) = op.table_id() else {
+                continue;
+            };
+            if logged_id != last.0 {
+                let id = logged_roots
+                    .get(&logged_id)
+                    .map_or(logged_id, |root| MVTableId::from(-(root.root_page as i64)));
+                if !is_known(&id) {
+                    if !drops_one_it_made || !logged_id.is_root_page() {
+                        return Err(LimboError::Corrupt(format!(
+                            "the logical log has entries of {logged_id}, and neither it nor the database file says of which table or index"
+                        )));
+                    }
+                    has_dropped = true;
+                }
+                last = (logged_id, id);
             }
+            op.set_table_id(last.1);
+        }
+        if has_dropped {
+            frame.retain(|op| op.table_id().is_none_or(|id| is_known(&id)));
         }
         Ok(())
     }
@@ -11413,6 +11578,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .is_some_and(|op| op.commit_ts() > ctx.replay_cutoff_ts)
         {
             self.move_ids_among_root_pages(&mut ctx.old_ids, &ctx.schema_rows, &mut frame)?;
+            self.resolve_logged_ids(&ctx.schema_rows, &mut frame)?;
         }
         self.recover_replay_frame(connection, ctx, frame)
     }
@@ -11799,9 +11965,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                                             self.table_id_to_rootpage.get(&table_id)
                                         {
                                             if let Some(value) = entry.value().root_page {
-                                                panic!(
+                                                return Err(LimboError::Corrupt(format!(
                                                     "Logical log contains an insertion of a sqlite_schema record that has both a negative root page and a positive root page: {root_page} & {value}"
-                                                );
+                                                )));
                                             }
                                         }
                                         self.insert_table_id_to_rootpage(table_id, None);
@@ -11810,14 +11976,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                                         let table_id = self.get_table_id_from_root_page(root_page);
                                         let Some(entry) = self.table_id_to_rootpage.get(&table_id)
                                         else {
-                                            panic!(
+                                            return Err(LimboError::Corrupt(format!(
                                                 "Logical log contains root page reference {root_page} that does not exist in the table_id_to_rootpage map"
-                                            );
+                                            )));
                                         };
                                         let Some(value) = entry.value().root_page else {
-                                            panic!(
+                                            return Err(LimboError::Corrupt(format!(
                                                 "Logical log contains root page reference {root_page} that does not have a root page in the table_id_to_rootpage map"
-                                            );
+                                            )));
                                         };
                                         turso_assert_eq!(value, root_page as u64, "logical log root page does not match table_id_to_rootpage map", { "root_page": root_page, "map_value": value });
                                     }

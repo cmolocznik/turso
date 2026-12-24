@@ -4,10 +4,11 @@ use crate::alloc::{
 };
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::database::{
-    checked_root_page, DeleteRowStateMachine, DialectStateRows, ExplicitCheckpointWait,
-    IndexRowsEntry, MVTableId, MvStore, RowID, RowKey, RowVersion, RowVersions, RunningCheckpoint,
-    SortableIndexKey, TxTimestampOrID, WalPos, WriteRowStateMachine,
-    MVCC_META_KEY_PERSISTENT_TX_TS_MAX, MVCC_META_TABLE_NAME, SQLITE_SCHEMA_MVCC_TABLE_ID,
+    checked_root_page, encode_logged_roots, DeleteRowStateMachine, DialectStateRows,
+    ExplicitCheckpointWait, IndexRowsEntry, LoggedRoot, LoggedRoots, MVTableId, MvStore, RowID,
+    RowKey, RowVersion, RowVersions, RunningCheckpoint, SortableIndexKey, TxTimestampOrID, WalPos,
+    WriteRowStateMachine, MVCC_META_KEY_LOGGED_ROOTS, MVCC_META_KEY_PERSISTENT_TX_TS_MAX,
+    MVCC_META_ROWID_LOGGED_ROOTS, MVCC_META_TABLE_NAME, SQLITE_SCHEMA_MVCC_TABLE_ID,
 };
 use crate::mvcc::persistent_storage::LogicalLogHold;
 use crate::mvcc::sqlite_schema_row::{
@@ -78,6 +79,11 @@ enum CollectIndexPhase {
 enum DirtyMap {
     Table,
     Index,
+}
+
+/// The checkpoint is to write rows of `id`, or to destroy its B-tree, and it has none.
+fn no_root_page(id: MVTableId) -> LimboError {
+    LimboError::Corrupt(format!("{id} does not have a root page"))
 }
 
 fn sqlite_schema_row_range_start() -> RowID {
@@ -389,6 +395,8 @@ pub struct CheckpointStateMachine<Clock: LogicalClock, A: ConcurrentAllocator = 
     pending_rootmap_ops: Vec<RootMapOp>,
     /// Roots allocated this checkpoint; resolved until publish.
     pending_alloc_roots: std::collections::HashMap<MVTableId, u64>,
+    /// The [`LoggedRoot`]s that this checkpoint wrote, for the store to have from publish.
+    staged_logged_roots: Option<LoggedRoots>,
     collect_table_cursor: TableWalkCursor,
     collect_table_phase: CollectTablePhase,
     collect_index_tableid_cursor: Option<MVTableId>,
@@ -1034,6 +1042,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             pager_commit_done: false,
             pending_rootmap_ops: crate::alloc::vec![],
             pending_alloc_roots: std::collections::HashMap::new(),
+            staged_logged_roots: None,
             collect_table_cursor: TableWalkCursor::default(),
             collect_table_phase: CollectTablePhase::Schema,
             collect_index_tableid_cursor: None,
@@ -1224,6 +1233,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         // finds these already drained, so nothing is dropped.
         self.pending_rootmap_ops.clear();
         self.pending_alloc_roots.clear();
+        self.staged_logged_roots = None;
 
         if self.lock_states.pager_write_tx {
             self.pager.rollback_attached();
@@ -2360,14 +2370,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     fn apply_checkpoint_publish_window(
         &mut self,
         materialized_at: WalPos,
-        seq_delete_ts: Option<u64>,
+        published_ts: Option<u64>,
     ) -> Result<()> {
         // PASSIVE sequence compaction (Option B): turn the rows the sweep recorded into proper
         // end-stamped deletes, using the publish-window timestamp. It is allocated under the same
         // clock as concurrent `begin_tx`, so it is > every concurrent reader's begin (they see the
         // row live and conflict, never re-synthesize a tombstone) and > durable_txid_max_new (the
         // boundary stored below), so the next checkpoint still materializes the physical delete.
-        if let Some(ts) = seq_delete_ts {
+        if let Some(ts) = published_ts {
             for rowid in std::mem::replace(&mut self.pending_seq_deletes, crate::alloc::vec![]) {
                 self.mvstore.seqcompact_commit_delete(rowid, ts);
             }
@@ -2385,6 +2395,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 self.mvstore
                     .record_rootpage_alloc(*id, *root, self.snapshot_ts, WalPos::STAGED);
             }
+        }
+        if let Some(mut roots) = self.staged_logged_roots.take() {
+            // A commit gets its timestamp under the clock's lock too and reads the map after it, so
+            // one that logged the id of a root bound above has a lower timestamp than this.
+            for root in roots.values_mut() {
+                root.through = root.through.min(published_ts.unwrap_or(root.through));
+            }
+            *self.mvstore.logged_roots.lock() = roots;
         }
         #[cfg(any(test, feature = "test_helper"))]
         self.mvstore
@@ -2434,25 +2452,34 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         Ok(())
     }
 
-    /// Passive auto-checkpoint publish: clock-ordered apply (no RW lock). Caller must have
-    /// already acquired the publish drain bit via `try_begin_passive_publish_window`.
-    #[spec(requires: self.mvstore.checkpoint_publish_in_progress.load(Ordering::Acquire))]
-    fn apply_passive_publish_window_ordered(&mut self, materialized_at: WalPos) -> Result<()> {
+    /// Clock-ordered publish, for every mode where transactions begin and commit beside the
+    /// checkpoint: they do not take the RW lock that a TRUNCATE or RESTART holds. Elsewhere that
+    /// lock is enough. A passive checkpoint must have acquired the publish drain bit via
+    /// `try_begin_passive_publish_window`.
+    #[spec(
+        requires: !matches!(self.mode, CheckpointMode::Passive { .. })
+            || self.mvstore.checkpoint_publish_in_progress.load(Ordering::Acquire),
+    )]
+    fn apply_publish_window_ordered(&mut self, materialized_at: WalPos) -> Result<()> {
+        if !self.mvstore.uses_passive_checkpoint() {
+            // SeqCompact applied its deletes+purge directly under the lock, so there are no
+            // recorded passive deletes to publish (None).
+            return self.apply_checkpoint_publish_window(materialized_at, None);
+        }
         let mut publish_err = None;
         // SAFETY: `apply_checkpoint_publish_window` mutates only this state machine and the
-        // mvstore. The clock lock excludes concurrent `begin_tx` publication; the publish
-        // drain bit excludes new begins before they reach the clock lock.
+        // mvstore. The clock lock excludes concurrent `begin_tx` publication and the commits
+        // that take a timestamp.
         let sm = self as *mut Self;
         self.mvstore.clock.get_timestamp(|ts| {
-            // SAFETY: see above. `ts` is this publish's clock timestamp; pass it as the commit ts
-            // for passive sequence-compaction deletes (see apply_checkpoint_publish_window).
+            // SAFETY: see above. `ts` is this publish's clock timestamp, which is also the commit
+            // ts for passive sequence-compaction deletes (see apply_checkpoint_publish_window).
             if let Err(err) =
                 unsafe { (*sm).apply_checkpoint_publish_window(materialized_at, Some(ts)) }
             {
                 publish_err = Some(err);
             }
         });
-        self.mvstore.end_passive_publish_window();
         if let Some(err) = publish_err {
             return Err(err);
         }
@@ -2725,6 +2752,66 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             ))?;
         });
         Ok(())
+    }
+
+    /// Stages the metadata row with the [`LoggedRoot`]s, once every B-tree of this checkpoint is
+    /// made and destroyed: the ones it adds and those of before that the log may still name. Returns
+    /// whether the row changes.
+    fn maybe_stage_logged_roots(&mut self) -> Result<bool> {
+        if self.staged_logged_roots.is_some() || !self.durable_mvcc_metadata {
+            return Ok(false);
+        }
+        let Some((table_id, _)) = self.mvcc_meta_table else {
+            return Ok(false);
+        };
+        let cutoff = self.durable_txid_max_new;
+        let stored = self.mvstore.logged_roots.lock().clone();
+        let mut roots = stored.clone();
+        // The page of a B-tree destroyed here can be another's already. No commit above the cutoff
+        // logged the id of that one: a write beside the DROP is a schema conflict.
+        roots.retain(|_, root| {
+            root.through > cutoff && !self.freed_root_pages.contains(&(root.root_page as i64))
+        });
+        // Without passive checkpoints no commit runs beside this one.
+        if self.mvstore.uses_passive_checkpoint() {
+            roots.extend(self.pending_alloc_roots.iter().map(|(&id, &root_page)| {
+                let through = u64::MAX;
+                (id, LoggedRoot { root_page, through })
+            }));
+        }
+        let moves_cutoff = self.durable_txid_max_old.map_or(0, u64::from) < cutoff;
+        if roots == stored && (roots.is_empty() || !moves_cutoff) {
+            return Ok(false);
+        }
+        let record = ImmutableRecord::from_values(
+            &[
+                Value::build_text(MVCC_META_KEY_LOGGED_ROOTS),
+                Value::from_slice(&encode_logged_roots(cutoff, &roots))?,
+            ],
+            2,
+        )?;
+        let data = crate::alloc::try_arc_slice_from_slice_in(
+            record.get_payload(),
+            self.mvstore.allocator(),
+        )?;
+        self.written_table_rows.try_push(false)?;
+        self.write_set.try_reserve_exact(1)?;
+        self.write_set.try_push((
+            RowID::new(table_id, RowKey::Int(MVCC_META_ROWID_LOGGED_ROOTS)),
+            RowVersion {
+                id: 0,
+                begin: crate::mvcc::database::PackedTs::pack(Some(TxTimestampOrID::Timestamp(
+                    cutoff,
+                ))),
+                end: crate::mvcc::database::PackedTs::pack(None),
+                data: Some(data),
+                btree_resident: true,
+                materialized_at: crate::mvcc::database::WalPos::ORIGIN,
+            },
+            None,
+        ))?;
+        self.staged_logged_roots = Some(roots);
+        Ok(true)
     }
 
     fn step_inner(&mut self, _context: &()) -> Result<TransitionResult<CheckpointResult>> {
@@ -3008,9 +3095,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 }
                 self.lock_states.pager_write_tx = true;
                 // The write sets grow by doubling while the versions are collected, and they
-                // do not change from here. The writes and the GC after them keep the write
-                // sets, so free the room that they do not use.
-                self.write_set.shrink_to_fit();
+                // do not change from here, but for the row that `maybe_stage_logged_roots` may
+                // add. The writes and the GC after them keep the write sets, so free the room that
+                // they do not use.
+                self.write_set.shrink_to(self.write_set.len() + 1);
                 self.index_write_set.shrink_to_fit();
                 // Each table row and index row that the next states write or delete sets
                 // its flag.
@@ -3031,6 +3119,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 let write_set_index = *write_set_index;
                 let requires_seek = *requires_seek;
 
+                if !self.has_more_rows(write_set_index) && self.maybe_stage_logged_roots()? {
+                    return Ok(TransitionResult::Continue);
+                }
                 if !self.has_more_rows(write_set_index) {
                     // Done writing all table rows, now process index rows
                     if self.index_write_set.is_empty() {
@@ -3097,7 +3188,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                             let known_root_page = self
                                 .mvstore
                                 .current_root_page(&table_id)
-                                .expect("Table ID does not have a root page");
+                                .ok_or_else(|| no_root_page(table_id))?;
                             turso_assert_eq!(
                                 known_root_page,
                                 root_page,
@@ -3154,7 +3245,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                             let known_root_page = self
                                 .mvstore
                                 .current_root_page(&index_id)
-                                .expect("Index ID does not have a root page");
+                                .ok_or_else(|| no_root_page(index_id))?;
                             turso_assert_eq!(
                                 known_root_page,
                                 root_page,
@@ -3220,13 +3311,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     return Ok(TransitionResult::Continue);
                 }
 
-                let root_page = self.resolve_checkpoint_root(table_id).unwrap_or_else(|| {
-                    panic!(
-                        "Table ID does not have a root page: {table_id}, row_version: {:?}",
-                        self.get_current_row_version(write_set_index)
-                            .expect("row version should exist")
-                    )
-                });
+                let root_page = self
+                    .resolve_checkpoint_root(table_id)
+                    .ok_or_else(|| no_root_page(table_id))?;
 
                 tracing::debug!("WriteRow: resolved root page: root_page={root_page}");
 
@@ -3460,7 +3547,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 // Get root page for this index
                 let root_page = self
                     .resolve_checkpoint_root(*index_id)
-                    .unwrap_or_else(|| panic!("Index ID {index_id} does not have a root page"));
+                    .ok_or_else(|| no_root_page(*index_id))?;
 
                 // Get or create cursor for this index
                 let cursor = if let Some(cursor) = self.cursors.get(&root_page) {
@@ -3676,19 +3763,18 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                         return Err(crate::LimboError::Busy);
                     }
                     let materialized_at = WalPos::from_pair(self.pager.wal_pos());
-                    self.apply_passive_publish_window_ordered(materialized_at)?;
-                } else if !self.lock_states.blocking_checkpoint_lock_held {
-                    if !self.checkpoint_lock.write() {
-                        return Err(crate::LimboError::Busy);
-                    }
-                    self.lock_states.blocking_checkpoint_lock_held = true;
-                    let materialized_at = WalPos::from_pair(self.pager.wal_pos());
-                    // Blocking holds the lock: SeqCompact applied its deletes+purge directly under
-                    // the contract, so there are no recorded passive deletes to publish (None).
-                    self.apply_checkpoint_publish_window(materialized_at, None)?;
+                    let published = self.apply_publish_window_ordered(materialized_at);
+                    self.mvstore.end_passive_publish_window();
+                    published?;
                 } else {
+                    if !self.lock_states.blocking_checkpoint_lock_held {
+                        if !self.checkpoint_lock.write() {
+                            return Err(crate::LimboError::Busy);
+                        }
+                        self.lock_states.blocking_checkpoint_lock_held = true;
+                    }
                     let materialized_at = WalPos::from_pair(self.pager.wal_pos());
-                    self.apply_checkpoint_publish_window(materialized_at, None)?;
+                    self.apply_publish_window_ordered(materialized_at)?;
                 }
                 inject_transition_failure!(
                     self,

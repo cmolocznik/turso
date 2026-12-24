@@ -739,8 +739,8 @@ since the checkpoint that gave it its page, as the log then does not say that th
 the file. The sync engine keys the tables of a frame by the number without its sign
 (`read_logical_replay_table_map`); the ranges keep those apart too. `TableOrigins` and its refusals
 stay as a guard.
-Not fixed by this commit: a row committed beside a checkpoint is no longer put into another table,
-but the reopen loses it (A-1346).
+A row committed beside a checkpoint is no longer put into another table; that the reopen does not
+lose it either is the next entry (A-1346).
 Tests: `tests/integration/mvcc/table_ids.rs`, none by timing: the commits beside a checkpoint run
 inside it, from a yield point. Seen failing without the change: the reopen after tables made beside
 a checkpoint, the reopen after a commit of all of them (both the panic above), and the row in
@@ -756,6 +756,40 @@ next row now. Unit tests in `core/mvcc/database/tests.rs`: the borders, the ids 
 `TableOrigins`. Run `mvcc::table_ids` with `--cfg anodized_panic` too: the conditions of
 `recover_replay_frame` compare the entries of a frame with the store, so `recover_process_frame`
 gives them their ids before it.
+
+### What is committed beside the checkpoint that gives its table a root page was lost by a reopen
+2026-12-24, on branch `table-ids`, in the commit that adds this entry (audit A-1346).
+`core/mvcc/database/mod.rs` (`LoggedRoot`, `resolve_logged_ids`), `core/mvcc/database/checkpoint.rs`
+(`maybe_stage_logged_roots`, `apply_publish_window_ordered`), `core/vdbe/vacuum.rs`.
+Why: a passive checkpoint runs beside commits. One with a timestamp above its snapshot logs a table
+that the checkpoint is giving a root page by the id the table was made with. Recovery replays that
+frame, but not the `sqlite_schema` row that says whose id it is, as the snapshot covers it. So the
+reopened database had the rows under an id that no table has: they were gone without an error, and
+the next checkpoint panicked (`Table ID does not have a root page`). An index entry or a DROP TABLE
+of that kind failed the open (`Index with root page -5 not found in current schema`), and a table
+altered beside the checkpoint lost all its rows. One commit beside one checkpoint is enough.
+What: the checkpoint writes the id and root page of each B-tree it makes into the row `logged_roots`
+of `__turso_internal_mvcc_meta`, in the pager transaction that makes them; recovery puts the root
+page in the place of the id before it replays a frame, in the `sqlite_schema` rows too. The pairs
+count for the replay boundary they were written with, so a version that does not know the row
+leaves none that still count. A later checkpoint carries over those that a commit above its own
+snapshot can have logged, without those of the B-trees it destroys, whose pages it can give to
+others. Ids go on below the kept ones after a reopen. VACUUM copies none. An id that nothing
+explains is `Corrupt` at the open, where it was a loss and a later panic; the panics on this path
+are errors now.
+A TRUNCATE or RESTART checkpoint in a database with passive checkpoints publishes under the clock's
+lock too, as a passive one did: commits run beside it, and one that took its timestamp after the
+publication's has to see the root pages.
+Limits: a log that lost such a row before does not open now. An id is 8 bytes in the row, so a
+checkpoint that makes 1,000 tables writes 8 KB more, once.
+Tests: `tests/integration/mvcc/table_ids.rs`. Seen failing without the change: rows and index
+entries committed beside the checkpoint (one table, and forty), tables altered and one dropped
+beside it, and the files as a crash leaves them between the checkpoint's commit and its publication.
+The same beside a TRUNCATE passed without it. Also: a checkpoint held below the publication by a
+commit in flight carries the pair over, one that destroys the table does not, the next one forgets
+it, an id kept is not given again, VACUUM, the clock's lock in every mode, an entry of no table, and
+an old log with rows of a table its commit dropped. `logged_roots_are_read_as_written` in
+`core/mvcc/database/tests.rs`.
 
 ## Additions
 

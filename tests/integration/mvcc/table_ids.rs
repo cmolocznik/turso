@@ -9,14 +9,21 @@
 use super::test_db::MvccTestDbNoConn;
 use crate::common::ExecRows;
 use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use turso_core::io::PlatformIO;
 use turso_core::mvcc::database::checkpoint::CheckpointYieldPoint;
-use turso_core::mvcc::database::{FIRST_TABLE_ID, MAX_ROOT_PAGE};
+use turso_core::mvcc::database::{
+    CommitYieldPoint, LogRecord, MVTableId, PublishHook, PublishPoint, Row, RowID, RowKey,
+    RowVersion, TxTimestampOrID, FIRST_TABLE_ID, MAX_ROOT_PAGE,
+};
+use turso_core::mvcc::persistent_storage::logical_log::LogicalLog;
 use turso_core::mvcc::yield_hooks::YieldPointMarker;
 use turso_core::mvcc::yield_points::{YieldInjector, YieldPoint};
+use turso_core::types::{ImmutableRecord, Text};
 use turso_core::{
-    ConnectOpts, Connection, Database, DatabaseOpts, LimboError, OpenFlags, SessionRole,
+    Completion, ConnectOpts, Connection, Database, DatabaseOpts, LimboError, OpenFlags,
+    SessionRole, StepResult, Value,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -48,17 +55,70 @@ impl YieldInjector for AfterSnapshot {
 
 /// A passive checkpoint that runs `beside` after its snapshot.
 fn checkpoint_beside(db: &MvccTestDbNoConn, beside: impl FnOnce() + Send + 'static) {
+    checkpoint_of_mode_beside(db, "PASSIVE", beside);
+}
+
+fn checkpoint_of_mode_beside(
+    db: &MvccTestDbNoConn,
+    mode: &str,
+    beside: impl FnOnce() + Send + 'static,
+) {
     let checkpointer = db.connect();
     let injector = Arc::new(AfterSnapshot(Mutex::new(Some(Box::new(beside)))));
     checkpointer.set_yield_injector(Some(injector.clone()));
     checkpointer
-        .execute("PRAGMA wal_checkpoint(PASSIVE)")
+        .execute(format!("PRAGMA wal_checkpoint({mode})"))
         .unwrap();
     checkpointer.set_yield_injector(None);
     assert!(
         injector.0.lock().unwrap().is_none(),
         "the checkpoint did not reach the point"
     );
+}
+
+/// Parks a commit at a point of it.
+#[derive(Debug)]
+struct ParkOnceAt(CommitYieldPoint, AtomicBool);
+
+impl YieldInjector for ParkOnceAt {
+    fn should_yield(&self, _instance_id: u64, _selection_key: u64, point: YieldPoint) -> bool {
+        point == self.0.point() && !self.1.swap(true, Ordering::SeqCst)
+    }
+}
+
+/// The ids and root pages that the checkpoints keep for the log, and the replay boundary they are
+/// written for; none if the row is not there.
+fn logged_roots(conn: &Arc<Connection>) -> Option<(u64, Vec<(i32, u32)>)> {
+    let kept: Vec<(String,)> =
+        conn.exec_rows("SELECT hex(v) FROM __turso_internal_mvcc_meta WHERE k = 'logged_roots'");
+    let [(hex,)] = kept.as_slice() else {
+        assert_eq!(kept, []);
+        return None;
+    };
+    // Little-endian numbers: the last byte first.
+    let number = |from: usize, bytes: usize| {
+        (0..bytes).rev().fold(0, |number, n| {
+            let at = (from + n) * 2;
+            number << 8 | u64::from_str_radix(&hex[at..at + 2], 16).unwrap()
+        })
+    };
+    let roots = (8..hex.len() / 2)
+        .step_by(8)
+        .map(|at| (number(at, 4) as i32, number(at + 4, 4) as u32));
+    Some((number(0, 8), roots.collect()))
+}
+
+fn root_page(conn: &Arc<Connection>, table: &str) -> i64 {
+    let roots: Vec<(i64,)> = conn.exec_rows(&format!(
+        "SELECT rootpage FROM sqlite_schema WHERE name = '{table}'"
+    ));
+    roots[0].0
+}
+
+fn replay_boundary(conn: &Arc<Connection>) -> u64 {
+    let kept: Vec<(i64,)> =
+        conn.exec_rows("SELECT v FROM __turso_internal_mvcc_meta WHERE k = 'persistent_tx_ts_max'");
+    kept[0].0 as u64
 }
 
 fn open_file(path: &str) -> turso_core::Result<Arc<Database>> {
@@ -135,13 +195,11 @@ fn check_over_reopens(mut db: MvccTestDbNoConn, check: impl Fn(&Arc<Connection>,
 }
 
 /// Forty tables get their root pages from one checkpoint, and beside it a commit writes a row to
-/// each: the row is logged under the id its table was made with, as the table has no page yet, and
-/// the reopened database does not replay the row of `sqlite_schema` that says the id. If ids and
-/// pages can be the same number, the row lands in the table that was given that page, without an
-/// error.
+/// each: the row is logged under the id its table was made with, as the table has no page yet.
+/// Reopened, each table has the row written to it and no other's.
 #[test]
-fn a_row_committed_beside_a_checkpoint_is_in_no_other_table_after_a_reopen() {
-    let mut db = database_with_pages();
+fn rows_committed_beside_the_checkpoint_that_gives_their_table_a_page_are_in_it_after_a_reopen() {
+    let db = database_with_pages();
     let conn = connect(&db);
     make_tables(&conn, "id INTEGER PRIMARY KEY, name TEXT");
     let writer = connect(&db);
@@ -155,16 +213,172 @@ fn a_row_committed_beside_a_checkpoint_is_in_no_other_table_after_a_reopen() {
         writer.execute("COMMIT").unwrap();
     });
     drop(conn);
-    db.restart();
-    let conn = db.connect();
-    let of_others: Vec<_> = (0..TABLES)
-        .flat_map(|n| {
-            let rows = rows(&conn, &table(n));
-            rows.into_iter().map(move |(_, of)| (table(n), of))
-        })
-        .filter(|(table, of)| table != of)
-        .collect();
-    assert_eq!(of_others, [], "(table, the table its row was written to)");
+    check_over_reopens(db, |conn, when| {
+        let of_others: Vec<_> = (0..TABLES)
+            .flat_map(|n| {
+                let rows = rows(conn, &table(n));
+                rows.into_iter().map(move |(_, of)| (table(n), of))
+            })
+            .filter(|(table, of)| table != of)
+            .collect();
+        assert_eq!(
+            of_others,
+            [],
+            "{when}: (table, the table its row was written to)"
+        );
+        let without: Vec<_> = (0..TABLES)
+            .map(table)
+            .filter(|name| rows(conn, name).is_empty())
+            .collect();
+        assert_eq!(without, [""; 0], "{when}: tables that lost their row");
+    });
+}
+
+/// One table, whose id is no page of the file: its row is not lost either.
+#[test]
+fn a_row_committed_beside_the_checkpoint_that_gives_its_table_a_page_outlives_a_reopen() {
+    let db = database_with_pages();
+    let conn = connect(&db);
+    conn.execute("CREATE TABLE first (id INTEGER PRIMARY KEY, name TEXT)")
+        .unwrap();
+    checkpoint_beside(&db, move || {
+        conn.execute("INSERT INTO first VALUES (1, 'beside')")
+            .unwrap();
+    });
+    check_over_reopens(db, |conn, when| {
+        assert_eq!(rows(conn, "first"), [(1, "beside".to_string())], "{when}");
+    });
+}
+
+/// The same with entries of indexes, which are decoded by the index their id names.
+#[test]
+fn index_entries_committed_beside_the_checkpoint_that_makes_their_index_are_in_it_after_a_reopen() {
+    let db = database_with_pages();
+    let conn = connect(&db);
+    make_tables(&conn, "id INTEGER PRIMARY KEY, name TEXT UNIQUE");
+    let writer = connect(&db);
+    checkpoint_beside(&db, move || {
+        for n in 0..TABLES {
+            writer
+                .execute(format!("INSERT INTO {0} VALUES ({n}, '{0}')", table(n)))
+                .unwrap();
+        }
+    });
+    drop(conn);
+    check_over_reopens(db, |conn, when| {
+        for n in 0..TABLES {
+            let name = table(n);
+            assert_eq!(rows(conn, &name), [(n as i64, name.clone())], "{when}");
+            let found: Vec<(i64,)> =
+                conn.exec_rows(&format!("SELECT id FROM {name} WHERE name = '{name}'"));
+            assert_eq!(found, [(n as i64,)], "{when}: {name} by its index");
+        }
+    });
+}
+
+/// Tables altered beside the checkpoint that gives them their root pages: the commit writes their
+/// `sqlite_schema` rows with the ids they were made with. Reopened, they keep the rows the
+/// checkpoint wrote to those pages.
+#[test]
+fn tables_altered_beside_the_checkpoint_that_gives_them_a_page_keep_their_rows_over_a_reopen() {
+    let db = database_with_pages();
+    let conn = connect(&db);
+    make_tables(&conn, "id INTEGER PRIMARY KEY, name TEXT");
+    for n in 0..TABLES {
+        conn.execute(format!("INSERT INTO {0} VALUES (1, '{0}')", table(n)))
+            .unwrap();
+    }
+    let writer = connect(&db);
+    checkpoint_beside(&db, move || {
+        for n in 0..TABLES {
+            writer
+                .execute(format!("ALTER TABLE {} ADD COLUMN more TEXT", table(n)))
+                .unwrap();
+        }
+    });
+    drop(conn);
+    check_over_reopens(db, |conn, when| {
+        for n in 0..TABLES {
+            let name = table(n);
+            let read: Vec<(i64, String)> =
+                conn.exec_rows(&format!("SELECT id, name FROM {name} WHERE more IS NULL"));
+            assert_eq!(read, [(1, name)], "{when}");
+        }
+    });
+}
+
+/// A table dropped beside that checkpoint is gone, with the B-tree it was given.
+#[test]
+fn a_table_dropped_beside_the_checkpoint_that_gives_it_a_page_is_gone_after_a_reopen() {
+    let db = database_with_pages();
+    let conn = connect(&db);
+    for name in ["first", "second"] {
+        conn.execute(format!(
+            "CREATE TABLE {name} (id INTEGER PRIMARY KEY, name TEXT UNIQUE)"
+        ))
+        .unwrap();
+        conn.execute(format!("INSERT INTO {name} VALUES (1, '{name}')"))
+            .unwrap();
+    }
+    checkpoint_beside(&db, move || {
+        conn.execute("DELETE FROM second").unwrap();
+        conn.execute("DROP TABLE first").unwrap();
+    });
+    check_over_reopens(db, |conn, when| {
+        assert!(conn.prepare("SELECT * FROM first").is_err(), "{when}");
+        assert_eq!(rows(conn, "second"), [], "{when}");
+    });
+}
+
+/// The same beside a TRUNCATE checkpoint, which in a database with passive checkpoints lets
+/// commits run beside it too.
+#[test]
+fn a_row_committed_beside_a_truncate_checkpoint_outlives_a_reopen() {
+    let db = database_with_pages();
+    let conn = connect(&db);
+    conn.execute("CREATE TABLE first (id INTEGER PRIMARY KEY, name TEXT)")
+        .unwrap();
+    checkpoint_of_mode_beside(&db, "TRUNCATE", move || {
+        conn.execute("INSERT INTO first VALUES (1, 'beside')")
+            .unwrap();
+    });
+    check_over_reopens(db, |conn, when| {
+        assert_eq!(rows(conn, "first"), [(1, "beside".to_string())], "{when}");
+    });
+}
+
+/// The files as a crash leaves them between the checkpoint's commit and its publication: the root
+/// page of the id that the row beside it was logged under came with that commit.
+#[test]
+fn a_row_committed_beside_a_checkpoint_is_there_after_a_crash_before_the_publication() {
+    let db = database_with_pages();
+    let conn = connect(&db);
+    conn.execute("CREATE TABLE first (id INTEGER PRIMARY KEY, name TEXT)")
+        .unwrap();
+    let path = std::path::PathBuf::from(db.path());
+    let image = tempfile::TempDir::new().unwrap();
+    let copy_to = image.path().join(path.file_name().unwrap());
+    let into = image.path().to_path_buf();
+    let store = db.get_mvcc_store();
+    *store.publish_hook.lock().unwrap() = Some(PublishHook(Box::new(move |reached| {
+        if reached == PublishPoint::RootsBound {
+            for file in std::fs::read_dir(path.parent().unwrap()).unwrap() {
+                let file = file.unwrap();
+                std::fs::copy(file.path(), into.join(file.file_name())).unwrap();
+            }
+        }
+    })));
+    checkpoint_beside(&db, move || {
+        conn.execute("INSERT INTO first VALUES (1, 'beside')")
+            .unwrap();
+    });
+    *store.publish_hook.lock().unwrap() = None;
+    let crashed = open_file(copy_to.to_str().unwrap()).unwrap();
+    let conn = crashed
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(rows(&conn, "first"), [(1, "beside".to_string())]);
+    assert_integrity_ok(&conn);
 }
 
 /// A table altered beside the checkpoint that gives it its root page: the commit writes its
@@ -375,7 +589,8 @@ fn tables_of_an_attached_database_are_whole_after_a_reopen() {
 }
 
 /// The lowest id the log can name is given; the one after it is an error, not an id that wraps
-/// round, and the database goes on. A checkpoint and a reopen free the ids.
+/// round, and the database goes on. The checkpoint that gives `last` a page keeps its id for the
+/// log, and the one after the next commit forgets it. A reopen gives the ids again.
 #[test]
 fn a_table_is_refused_once_every_id_is_given() {
     let mut db = database_with_pages();
@@ -405,7 +620,14 @@ fn a_table_is_refused_once_every_id_is_given() {
     drop(conn);
     db.restart();
     let conn = connect(&db);
-    assert_eq!(rows(&conn, "last"), [(1, "one".to_string())]);
+    refused(&conn);
+    conn.execute("INSERT INTO last VALUES (2, 'two')").unwrap();
+    conn.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    drop(conn);
+    db.restart();
+    let conn = connect(&db);
+    let expected = [(1, "one".to_string()), (2, "two".to_string())];
+    assert_eq!(rows(&conn, "last"), expected);
     conn.execute("CREATE TABLE taken (id INTEGER PRIMARY KEY)")
         .unwrap();
 }
@@ -705,29 +927,6 @@ fn a_commit_that_makes_and_drops_tables_is_replayed() {
     });
 }
 
-/// `first` was altered beside the checkpoint that gave it its root page, by the version before: the
-/// log has the id it was made with again. It cannot be told from a table made anew in its place, so
-/// the log is refused. Read as a new table, it would have none of the rows of `first`.
-#[test]
-fn an_old_log_that_does_not_say_whether_a_table_is_a_new_one_is_refused() {
-    let mut db = database_with_pages();
-    db.get_mvcc_store().set_next_table_id_for_testing(-100);
-    let conn = connect(&db);
-    conn.execute("CREATE TABLE first (id INTEGER PRIMARY KEY, name TEXT)")
-        .unwrap();
-    conn.execute("INSERT INTO first VALUES (1, 'before')")
-        .unwrap();
-    checkpoint_beside(&db, move || {
-        conn.execute("ALTER TABLE first ADD COLUMN more TEXT")
-            .unwrap();
-    });
-    let error = db.restart_result().unwrap_err();
-    assert!(
-        matches!(&error, LimboError::Corrupt(why) if why.contains("does not say whether they are the same")),
-        "{error}"
-    );
-}
-
 /// A table dropped and made again by one transaction, in the same row of `sqlite_schema`, by the
 /// version before: the row it dropped came from the B-tree, so it is a new table.
 #[test]
@@ -759,4 +958,290 @@ fn an_old_log_that_drops_a_table_and_makes_it_again_opens() {
     check_over_reopens(db, |conn, when| {
         assert_eq!(rows(conn, "first"), [(2, "after".to_string())], "{when}");
     });
+}
+
+/// The ids that a checkpoint kept for the log are forgotten by the next one that covers the
+/// commits beside it.
+#[test]
+fn the_next_checkpoint_forgets_the_ids_logged_beside_the_last() {
+    let db = database_with_pages();
+    let conn = connect(&db);
+    conn.execute("CREATE TABLE first (id INTEGER PRIMARY KEY, name TEXT)")
+        .unwrap();
+    let id = root_page(&conn, "first") as i32;
+    let writer = connect(&db);
+    checkpoint_beside(&db, move || {
+        writer
+            .execute("INSERT INTO first VALUES (1, 'beside')")
+            .unwrap();
+    });
+    let kept = vec![(id, root_page(&conn, "first") as u32)];
+    assert_eq!(logged_roots(&conn), Some((replay_boundary(&conn), kept)));
+    conn.execute("INSERT INTO first VALUES (2, 'after')")
+        .unwrap();
+    conn.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    assert_eq!(logged_roots(&conn), Some((replay_boundary(&conn), vec![])));
+    drop(conn);
+    check_over_reopens(db, |conn, when| {
+        let expected = [(1, "beside".to_string()), (2, "after".to_string())];
+        assert_eq!(rows(conn, "first"), expected, "{when}");
+    });
+}
+
+/// A commit that is still in flight as the next checkpoint begins holds its snapshot back, below
+/// the publication that the commit did not see: that checkpoint keeps the id the commit logged.
+#[test]
+fn a_checkpoint_below_a_commit_in_flight_keeps_the_id_the_commit_logged() {
+    let db = database_with_pages();
+    let conn = connect(&db);
+    conn.execute("CREATE TABLE first (id INTEGER PRIMARY KEY, name TEXT)")
+        .unwrap();
+    let writer = connect(&db);
+    let in_flight = Arc::new(Mutex::new(None));
+    let parked = in_flight.clone();
+    checkpoint_beside(&db, move || {
+        conn.execute("INSERT INTO first VALUES (1, 'beside')")
+            .unwrap();
+        writer.execute("BEGIN CONCURRENT").unwrap();
+        writer
+            .execute("INSERT INTO first VALUES (2, 'in flight')")
+            .unwrap();
+        writer.set_yield_injector(Some(Arc::new(ParkOnceAt(
+            CommitYieldPoint::LogRecordPrepared,
+            AtomicBool::new(false),
+        ))));
+        let mut commit = writer.prepare("COMMIT").unwrap();
+        assert!(matches!(commit.step(), Ok(StepResult::Yield)));
+        *parked.lock().unwrap() = Some(commit);
+    });
+    let conn = connect(&db);
+    let (cutoff, kept) = logged_roots(&conn).unwrap();
+    assert_eq!(kept.len(), 1);
+    conn.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    let next = replay_boundary(&conn);
+    assert!(next > cutoff, "{next} is not above {cutoff}");
+    assert_eq!(logged_roots(&conn), Some((next, kept)));
+    let mut commit = in_flight.lock().unwrap().take().unwrap();
+    commit.run_ignore_rows().unwrap();
+    drop((commit, conn));
+    check_over_reopens(db, |conn, when| {
+        let expected = [(1, "beside".to_string()), (2, "in flight".to_string())];
+        assert_eq!(rows(conn, "first"), expected, "{when}");
+    });
+}
+
+/// `first` is written and dropped beside the checkpoint that gives it a root page, and `second`
+/// made. The next checkpoint, still below the publication, destroys the one's B-tree and makes the
+/// other's: what it keeps names `second` alone, which may have the page of `first`.
+#[test]
+fn a_checkpoint_that_destroys_a_table_forgets_the_id_it_was_logged_by() {
+    let db = database_with_pages();
+    let conn = connect(&db);
+    let create = |name| format!("CREATE TABLE {name} (id INTEGER PRIMARY KEY, name TEXT)");
+    conn.execute(create("first")).unwrap();
+    let id_of_second = root_page(&conn, "first") as i32 - 1;
+    let second = create("second");
+    checkpoint_beside(&db, move || {
+        conn.execute("INSERT INTO first VALUES (1, 'first')")
+            .unwrap();
+        conn.execute("DROP TABLE first").unwrap();
+        conn.execute(second).unwrap();
+        assert_eq!(root_page(&conn, "second"), i64::from(id_of_second));
+    });
+    let conn = connect(&db);
+    let writer = connect(&db);
+    checkpoint_beside(&db, move || {
+        writer
+            .execute("INSERT INTO second VALUES (2, 'second')")
+            .unwrap();
+    });
+    let kept = vec![(id_of_second, root_page(&conn, "second") as u32)];
+    assert_eq!(logged_roots(&conn), Some((replay_boundary(&conn), kept)));
+    drop(conn);
+    check_over_reopens(db, |conn, when| {
+        assert!(conn.prepare("SELECT * FROM first").is_err(), "{when}");
+        assert_eq!(rows(conn, "second"), [(2, "second".to_string())], "{when}");
+    });
+}
+
+/// The file still has the id of `first` for a log that has no entry left. A table made after the
+/// reopen does not get that id: its entries would be read as those of `first`.
+#[test]
+fn an_id_kept_for_the_log_is_not_given_to_another_table_after_a_reopen() {
+    let mut db = database_with_pages();
+    let conn = connect(&db);
+    conn.execute("CREATE TABLE first (id INTEGER PRIMARY KEY, name TEXT)")
+        .unwrap();
+    conn.execute("INSERT INTO first VALUES (1, 'first')")
+        .unwrap();
+    conn.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    assert_eq!(logged_roots(&conn).unwrap().1.len(), 1);
+    drop(conn);
+    db.restart();
+    let conn = connect(&db);
+    conn.execute("CREATE TABLE second (id INTEGER PRIMARY KEY, name TEXT)")
+        .unwrap();
+    conn.execute("INSERT INTO second VALUES (2, 'second')")
+        .unwrap();
+    drop(conn);
+    check_over_reopens(db, |conn, when| {
+        assert_eq!(rows(conn, "first"), [(1, "first".to_string())], "{when}");
+        assert_eq!(rows(conn, "second"), [(2, "second".to_string())], "{when}");
+    });
+}
+
+/// VACUUM gives the tables other root pages, and leaves the row with the old ones behind.
+#[test]
+fn a_vacuum_does_not_copy_the_root_pages_kept_for_the_log() {
+    let db = MvccTestDbNoConn::new_with_random_db_with_opts(
+        DatabaseOpts::new()
+            .with_experimental_mvcc_passive_checkpoint(true)
+            .with_vacuum(true),
+    );
+    let conn = connect(&db);
+    for name in ["first", "second"] {
+        conn.execute(format!(
+            "CREATE TABLE {name} (id INTEGER PRIMARY KEY, name TEXT)"
+        ))
+        .unwrap();
+        conn.execute(format!("INSERT INTO {name} VALUES (1, '{name}')"))
+            .unwrap();
+    }
+    conn.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    assert_eq!(logged_roots(&conn).unwrap().1.len(), 2);
+    conn.execute("DROP TABLE first").unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    conn.execute("VACUUM").unwrap();
+    assert_eq!(logged_roots(&conn), None);
+    conn.execute("INSERT INTO second VALUES (2, 'more')")
+        .unwrap();
+    drop(conn);
+    check_over_reopens(db, |conn, when| {
+        assert!(conn.prepare("SELECT * FROM first").is_err(), "{when}");
+        let expected = [(1, "second".to_string()), (2, "more".to_string())];
+        assert_eq!(rows(conn, "second"), expected, "{when}");
+    });
+}
+
+/// A commit takes its timestamp under the clock's lock. The publication holds it in every mode, as
+/// commits run beside a TRUNCATE too: one with a timestamp above it has seen the root pages.
+#[test]
+fn a_checkpoint_of_every_mode_publishes_under_the_clocks_lock() {
+    for mode in ["PASSIVE", "TRUNCATE", "RESTART"] {
+        let db = database_with_pages();
+        let conn = connect(&db);
+        conn.execute("CREATE TABLE first (id INTEGER PRIMARY KEY, name TEXT)")
+            .unwrap();
+        let store = db.get_mvcc_store();
+        let reached = Arc::new(Mutex::new(Vec::new()));
+        let (at, of) = (reached.clone(), Arc::downgrade(&store));
+        *store.publish_hook.lock().unwrap() = Some(PublishHook(Box::new(move |point| {
+            let locked = of.upgrade().unwrap().clock_is_locked_for_testing();
+            at.lock().unwrap().push((point, locked));
+        })));
+        conn.execute(format!("PRAGMA wal_checkpoint({mode})"))
+            .unwrap();
+        *store.publish_hook.lock().unwrap() = None;
+        let expected =
+            [PublishPoint::RootsBound, PublishPoint::SchemaRowsPatched].map(|point| (point, true));
+        assert_eq!(*reached.lock().unwrap(), expected, "{mode}");
+    }
+}
+
+/// Appends a frame to the log of `db`, which is closed and opened again: as `ops` say, each with
+/// the table's id, the rowid, the row and whether it deletes it.
+fn reopen_with_frame(
+    db: &mut MvccTestDbNoConn,
+    ops: &[(i64, i64, ImmutableRecord, bool)],
+) -> turso_core::Result<()> {
+    let store = db.get_mvcc_store();
+    let io = db.get_db().io.clone();
+    let file = store.get_logical_log_file();
+    let c = file.truncate(0, Completion::new_trunc(|_| {})).unwrap();
+    io.wait_for_completion(c).unwrap();
+    let commit_ts = 1u64 << 40;
+    let at = Some(TxTimestampOrID::Timestamp(commit_ts));
+    let versions: Vec<_> = ops
+        .iter()
+        .map(|(table_id, rowid, record, deletes)| {
+            let id = RowID::new(MVTableId::from(*table_id), RowKey::Int(*rowid));
+            let row = Row::new_table_row(id.clone(), record.as_blob()).unwrap();
+            let (begin, end) = if *deletes { (None, at) } else { (at, None) };
+            (id, RowVersion::new(1, begin, end, row.data, false))
+        })
+        .collect();
+    let mut log = LogicalLog::new(file.clone(), io.clone(), None);
+    let c = log
+        .log_tx(LogRecord::for_test(commit_ts, &versions, None))
+        .unwrap();
+    io.wait_for_completion(c).unwrap();
+    drop((log, file, store));
+    db.restart_result()
+}
+
+fn text_record(text: &str) -> ImmutableRecord {
+    ImmutableRecord::from_values(&[Value::Text(Text::new(text.to_string()))], 1).unwrap()
+}
+
+/// `first` was altered beside the checkpoint that gave it its root page, by the version before: the
+/// log has the id it was made with again. It cannot be told from a table made anew in its place, so
+/// the log is refused. Read as a new table, it would have none of the rows of `first`.
+#[test]
+fn an_old_log_that_does_not_say_whether_a_table_is_a_new_one_is_refused() {
+    let mut db = database_with_pages();
+    let conn = connect(&db);
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let rowid: Vec<(i64,)> =
+        conn.exec_rows("SELECT rowid FROM sqlite_schema WHERE name = 'filler'");
+    drop(conn);
+    let sql = "CREATE TABLE filler (id INTEGER PRIMARY KEY, text TEXT, more TEXT)";
+    let text = |text: &str| Value::Text(Text::new(text.to_string()));
+    let row = [
+        text("table"),
+        text("filler"),
+        text("filler"),
+        Value::from_i64(-100),
+        text(sql),
+    ];
+    let row = ImmutableRecord::from_values(&row, row.len()).unwrap();
+    let error = reopen_with_frame(&mut db, &[(-1, rowid[0].0, row, false)]).unwrap_err();
+    assert!(
+        matches!(&error, LimboError::Corrupt(why) if why.contains("does not say whether they are the same")),
+        "{error}"
+    );
+}
+
+/// An entry whose id neither the log nor the file says anything of is an error: replayed, its row
+/// would be in no table, and the next checkpoint would find no root page for it.
+#[test]
+fn a_log_entry_of_no_table_is_refused() {
+    for id in [FIRST_TABLE_ID - 500, -500] {
+        let mut db = database_with_pages();
+        connect(&db)
+            .execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+        let error = reopen_with_frame(&mut db, &[(id, 1, text_record("lost"), false)]).unwrap_err();
+        assert!(
+            matches!(&error, LimboError::Corrupt(why) if why.contains("of which table or index")),
+            "{error}"
+        );
+    }
+}
+
+/// Versions that wrote the rows of a frame in the order of their tables also logged those of a
+/// table that the frame makes and drops, with the delete of its row in `sqlite_schema` alone.
+/// Those rows are of no table, and the database opens.
+#[test]
+fn an_old_log_with_rows_of_a_table_its_commit_dropped_opens() {
+    let mut db = database_with_pages();
+    connect(&db)
+        .execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    let ops = [
+        (-500, 1, text_record("dropped"), false),
+        (-1, 700, text_record(""), true),
+    ];
+    reopen_with_frame(&mut db, &ops).unwrap();
+    let count: Vec<(i64,)> = connect(&db).exec_rows("SELECT count(*) FROM filler");
+    assert_eq!(count, [(60,)]);
 }

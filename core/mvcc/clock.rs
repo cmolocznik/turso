@@ -13,6 +13,10 @@ pub trait LogicalClock: Send + Sync {
     /// Spec helper: the timestamp that the next `get_timestamp` call returns.
     #[cfg(anodized_panic)]
     fn peek(&self) -> u64;
+
+    /// Whether some thread is in [`Self::get_timestamp`].
+    #[cfg(any(test, feature = "test_helper"))]
+    fn is_locked(&self) -> bool;
 }
 
 /// A mutex-guarded clock for concurrent MVCC use.
@@ -113,5 +117,10 @@ impl LogicalClock for MvccClock {
     #[cfg(anodized_panic)]
     fn peek(&self) -> u64 {
         *self.inner.lock()
+    }
+
+    #[cfg(any(test, feature = "test_helper"))]
+    fn is_locked(&self) -> bool {
+        self.inner.try_lock().is_none()
     }
 }

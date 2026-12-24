@@ -5,7 +5,7 @@ use std::sync::{atomic::Ordering, Arc};
 use crate::connection::extend_symbol_map;
 use crate::error::LimboError;
 use crate::io::{Buffer, Completion, CompletionGroup, WriteBatch as IOWriteBatch};
-use crate::mvcc::database::checked_root_pages;
+use crate::mvcc::database::{checked_root_pages, MVCC_META_KEY_LOGGED_ROOTS, MVCC_META_TABLE_NAME};
 use crate::schema::{BTreeTable, Schema, SequencesByNamespace};
 use crate::security::roles::SessionRole;
 use crate::storage::pager::{AutoVacuumMode, Page, PageRef, Pager};
@@ -886,12 +886,16 @@ pub(super) fn vacuum_target_build_step(
                 };
                 let escaped_table_name = bare_name.replace('"', "\"\"");
 
-                let (select_sql, insert_sql) = build_copy_sql(
+                let (mut select_sql, insert_sql) = build_copy_sql(
                     &escaped_schema_name,
                     &escaped_table_name,
                     (!namespace.is_root()).then_some(escaped_schema_name.as_str()),
                     source_btree_table.as_deref(),
                 )?;
+                if table_name == MVCC_META_TABLE_NAME {
+                    // Its root pages are pages of the source.
+                    select_sql.push_str(&format!(" WHERE k <> '{MVCC_META_KEY_LOGGED_ROOTS}'"));
+                }
 
                 // SELECT from source, INSERT into the target.
                 let select_stmt = config.source_conn.prepare_internal(&select_sql)?;

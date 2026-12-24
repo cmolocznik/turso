@@ -7,7 +7,7 @@ use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::Result;
 
-use crate::{auth_members, catalog_table, classes, roles};
+use crate::{auth_members, catalog_table, classes, function_catalog, oids, roles};
 
 /// The statements that create `table`. They run when the database has no
 /// such table.
@@ -18,10 +18,12 @@ pub(crate) struct TableInit {
 
 /// Every table of the frontend, in the order in which they are created.
 /// The stored tables of the catalog tables come after them.
-static TABLE_INITS: [TableInit; 3] = [
-    classes::TABLE_INIT,
+static TABLE_INITS: [TableInit; 5] = [
+    oids::TABLE_INIT,
     roles::TABLE_INIT,
     auth_members::TABLE_INIT,
+    function_catalog::TABLE_INIT,
+    catalog_table::TABLE_INIT,
 ];
 
 /// The statements that create the frontend's tables that `schema` lacks.
@@ -53,8 +55,9 @@ pub(crate) fn initialize_statements(
 }
 
 /// Whether `name` in the root namespace is the stored table of a catalog
-/// table of [`catalog_table`]. Such a table has no class row: every role
-/// reads it, through its overlay, and no user statement writes it.
+/// table of [`catalog_table`]. Such a table has no class row of its own:
+/// every role reads it, through its overlay, and no user statement writes
+/// it.
 pub(crate) fn is_stored_catalog_table(namespace: NamespaceId, name: &str) -> bool {
     namespace.is_root() && catalog_table::is_catalog_table(name)
 }

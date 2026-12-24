@@ -39,6 +39,7 @@ pub struct LogicalLogHold {
     pub roll_pending: bool,
 }
 
+#[turso_macros::delegatable(module = crate::mvcc::persistent_storage)]
 pub trait DurableStorage: Send + Sync + Debug {
     /// Append one row-version op to `log_record`'s payload buffer, in the
     /// on-disk wire format used by the logical log. Updates `op_count`.
@@ -91,8 +92,9 @@ pub trait DurableStorage: Send + Sync + Debug {
         self.sync(sync_type)
     }
 
-    /// Test seam: park the next [`Self::sync_beside_appends`] at its fsyncs.
-    #[cfg(any(test, feature = "test_helper"))]
+    /// Test seam: park the next [`Self::sync_beside_appends`] at its fsyncs. It has no `cfg`,
+    /// because a decorator in another crate forwards every method of the trait.
+    #[doc(hidden)]
     fn park_next_sync_beside_appends(&self, _hook: Box<dyn FnOnce() + Send>) {
         unimplemented!("this storage has no sync seam")
     }
@@ -227,7 +229,7 @@ pub trait DurableStorage: Send + Sync + Debug {
 }
 
 pub struct Storage {
-    pub logical_log: RwLock<LogicalLog>,
+    logical_log: RwLock<LogicalLog>,
     /// Shadowed from LogicalLog::offset for lock-free should_checkpoint() reads.
     log_offset: AtomicU64,
     /// The offset the last checkpoint covered; zero once the log is truncated.

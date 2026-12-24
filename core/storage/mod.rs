@@ -21,6 +21,7 @@ pub mod frame_index;
 pub mod shared_page_cache;
 pub(crate) mod checksum;
 pub mod commit_replicator;
+pub(crate) mod cursor_registry;
 pub mod database;
 pub(crate) mod encryption;
 pub(crate) mod journal_mode;

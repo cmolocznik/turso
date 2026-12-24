@@ -481,7 +481,7 @@ impl Walk<'_> {
             let list = &self.lists[self.essential];
             sum += list.of.top * list.of.places.len() as f64;
             // Only a sum known to be below the floor: one that is no number is not.
-            if !(sum * MARGIN < floor) {
+            if (sum * MARGIN).partial_cmp(&floor) != Some(std::cmp::Ordering::Less) {
                 break;
             }
             self.essential += 1;

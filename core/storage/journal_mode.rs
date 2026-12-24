@@ -31,13 +31,13 @@ pub enum JournalMode {
 impl JournalMode {
     /// Modes that are supported
     #[inline]
-    pub fn supported(&self) -> bool {
+    pub(crate) fn supported(&self) -> bool {
         matches!(self, JournalMode::Wal | JournalMode::Mvcc)
     }
 
     /// As the header file version
     #[inline]
-    pub fn as_version(&self) -> Option<Version> {
+    pub(crate) fn as_version(&self) -> Option<Version> {
         match self {
             JournalMode::Wal => Some(Version::Wal),
             JournalMode::Mvcc => Some(Version::Mvcc),
@@ -57,7 +57,7 @@ impl From<Version> for JournalMode {
 }
 
 /// Whether the database has a logical log holding anything, in any of the files it rolls through.
-pub fn logical_log_exists(db_path: impl AsRef<std::path::Path>) -> bool {
+pub(crate) fn logical_log_exists(db_path: impl AsRef<std::path::Path>) -> bool {
     use crate::mvcc::persistent_storage::logical_log::{segment_path, LOG_SEGMENT_FILES};
     let log_path = db_path.as_ref().with_extension("db-log");
     let base = log_path.to_string_lossy();
@@ -66,7 +66,7 @@ pub fn logical_log_exists(db_path: impl AsRef<std::path::Path>) -> bool {
     })
 }
 
-pub fn open_mv_store(
+pub(crate) fn open_mv_store(
     io: Arc<dyn IO>,
     db_path: impl AsRef<std::path::Path>,
     flags: OpenFlags,

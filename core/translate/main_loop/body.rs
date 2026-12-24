@@ -22,7 +22,7 @@ enum LoopEmitTarget {
 }
 
 /// Emits the select-loop body.
-pub struct LoopBodyEmitter;
+pub(crate) struct LoopBodyEmitter;
 
 /// Internal state for loop-body emission.
 ///
@@ -37,7 +37,7 @@ struct LoopBody<'prog, 'ctx, 'plan> {
 }
 
 impl LoopBodyEmitter {
-    pub fn emit<'a>(
+    pub(in crate::translate) fn emit<'a>(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx<'a>,
         plan: &'a SelectPlan,
@@ -141,7 +141,7 @@ fn emit_loop_source<'a>(
                 row_source,
                 registers,
                 ..
-            } = t_ctx.meta_group_by.as_ref().unwrap();
+            } = t_ctx.meta_group_by.as_deref().unwrap();
 
             let start_reg = registers.reg_group_by_source_cols_start;
             let mut cur_reg = start_reg;
@@ -374,7 +374,7 @@ fn emit_loop_source<'a>(
                 )?;
                 t_ctx
                     .resolver
-                    .cache_expr_reg(Cow::Owned(column.clone()), *reg, false);
+                    .cache_expr_reg(Cow::Owned(column.clone()), *reg);
             }
 
             if let Some(label) = label_emit_nonagg_only_once {
@@ -488,7 +488,7 @@ fn condition_operands_are_available(
         };
         if resolver
             .resolve_cached_expr_reg(e)
-            .is_some_and(|(reg, ..)| payload_regs.contains(&reg))
+            .is_some_and(|reg| payload_regs.contains(&reg))
         {
             return Ok(WalkControl::SkipChildren);
         }
@@ -513,7 +513,7 @@ fn condition_operands_are_available(
 /// Filters applicable WHERE terms (non-ON, non-consumed), optionally restricted to
 /// the ones whose columns are readable here when a Gosub wraps inner tables. Then
 /// either enters the inner-loop subroutine via Gosub or calls `emit_loop` directly.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_unmatched_row_conditions_and_loop<'a>(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx<'a>,
@@ -629,6 +629,7 @@ pub(super) fn emit_unmatched_row_conditions_and_loop<'a>(
             &plan.table_references,
             cond,
             skip_label,
+            true,
             &t_ctx.resolver,
         )?;
     }

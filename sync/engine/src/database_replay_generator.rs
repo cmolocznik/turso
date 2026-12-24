@@ -21,12 +21,12 @@ pub struct DatabaseReplayGenerator {
 /// SQL and ancillary info required to replay a change type (insert, update, delete) on a given table.
 #[derive(Debug)]
 pub struct ReplayInfo {
-    pub change_type: DatabaseChangeType,
+    pub(crate) change_type: DatabaseChangeType,
     pub query: String,
-    pub pk_column_indices: Option<Vec<usize>>,
-    pub rowid_alias_pk_column_index: Option<usize>,
-    pub column_names: Vec<String>,
-    pub is_ddl_replay: bool,
+    pk_column_indices: Option<Vec<usize>>,
+    rowid_alias_pk_column_index: Option<usize>,
+    column_names: Vec<String>,
+    pub(crate) is_ddl_replay: bool,
 }
 
 const SQLITE_SCHEMA_TABLE: &str = "sqlite_schema";
@@ -81,7 +81,7 @@ impl DatabaseReplayGenerator {
     pub fn new(conn: Arc<turso_core::Connection>, opts: DatabaseReplaySessionOpts) -> Self {
         Self { conn, opts }
     }
-    pub fn create_mutation(
+    pub(crate) fn create_mutation(
         &self,
         info: &ReplayInfo,
         change: &DatabaseTapeRowChange,
@@ -166,7 +166,7 @@ impl DatabaseReplayGenerator {
     /// it had *before* the change, so an update that moves a key still finds its
     /// row. Binding the after image there makes a key-changing UPDATE match zero
     /// rows — silently, since affecting no rows is not an error.
-    pub fn replay_values(
+    pub(crate) fn replay_values(
         &self,
         info: &ReplayInfo,
         change: DatabaseChangeType,
@@ -243,7 +243,7 @@ impl DatabaseReplayGenerator {
         }
     }
 
-    pub fn replay_delete_values(
+    pub(crate) fn replay_delete_values(
         &self,
         info: &ReplayInfo,
         id: i64,
@@ -338,7 +338,7 @@ impl DatabaseReplayGenerator {
         ))
     }
 
-    pub async fn replay_info<Ctx>(
+    pub(crate) async fn replay_info<Ctx>(
         &self,
         coro: &Coro<Ctx>,
         change: &DatabaseTapeRowChange,
@@ -680,7 +680,7 @@ impl DatabaseReplayGenerator {
         })
     }
 
-    pub async fn rename_and_drop_local_columns_to_match_remote<Ctx>(
+    pub(crate) async fn rename_and_drop_local_columns_to_match_remote<Ctx>(
         &self,
         coro: &Coro<Ctx>,
         create_table: &str,
@@ -731,11 +731,21 @@ impl DatabaseReplayGenerator {
     }
 
     /// Execute a DDL statement idempotently: CREATE TABLE for an existing table
-    /// drops the generated columns that it removes or changes and adds the
+    /// drops the generated columns that it removes or changes, and adds the
     /// columns that are missing, named schema objects are skipped when already
     /// present, and `ALTER TABLE ADD COLUMN` only adds missing columns. Falls
     /// back to direct execution for other DDL.
-    pub async fn execute_ddl_idempotent<Ctx>(&self, coro: &Coro<Ctx>, ddl: &str) -> Result<()> {
+    ///
+    /// With `alter_columns`, CREATE TABLE also changes the existing regular
+    /// columns to its definitions, if core can. Use it only for a CREATE TABLE
+    /// from the remote: a local CREATE TABLE must not change the columns of a
+    /// table that the remote has.
+    pub(crate) async fn execute_ddl_idempotent<Ctx>(
+        &self,
+        coro: &Coro<Ctx>,
+        ddl: &str,
+        alter_columns: bool,
+    ) -> Result<()> {
         let mut parser = Parser::new(ddl.as_bytes());
         let Some(Ok(turso_core::ast::Cmd::Stmt(mut stmt))) = parser.next() else {
             self.execute_ddl(ddl)?;
@@ -779,6 +789,32 @@ impl DatabaseReplayGenerator {
                         changed_columns,
                         remote_columns,
                     )?;
+                    // give the regular columns the definition of the remote column
+                    for local_column in &local_columns {
+                        let Some(remote_column) = remote_columns.iter().find(|column| {
+                            column
+                                .col_name
+                                .as_str()
+                                .eq_ignore_ascii_case(local_column.col_name.as_str())
+                        }) else {
+                            continue;
+                        };
+                        // A changed generated column was dropped above and is added
+                        // again from the remote definition, so this changes only
+                        // regular columns.
+                        if !alter_columns
+                            || is_generated(local_column)
+                            || is_generated(remote_column)
+                            || local_column.to_string() == remote_column.to_string()
+                        {
+                            continue;
+                        }
+                        let alter_column = format!(
+                            "ALTER TABLE {tbl_name} ALTER COLUMN {} TO {remote_column}",
+                            local_column.col_name
+                        );
+                        self.execute_ddl_if_core_accepts(&alter_column)?;
+                    }
                     // add the missing remote columns
                     for column in remote_columns {
                         if has_column(&local_columns, column.col_name.as_str()) {
@@ -892,10 +928,12 @@ impl DatabaseReplayGenerator {
             // matches the values of a row with the columns by position, so the
             // columns that stay must be the first columns of the remote table.
             // A column that stays and is generated on one side only also comes
-            // from a wrong match of the columns. So does a regular column that
-            // stays with another type than the remote column at its place, for
-            // example after the remote dropped a column and gave its name to
-            // another column.
+            // from a wrong match of the columns. A regular column that stays
+            // with another type than the remote column at its place is not an
+            // error: the remote can have changed the type with ALTER COLUMN,
+            // or dropped the column and renamed a new column to its name. The
+            // refresh then changes the column to the remote definition, and the
+            // rows of the transaction give it the remote values.
             let Some(staying_columns) =
                 staying_columns_with_remote(local_columns, &names, remote_columns)
             else {
@@ -910,17 +948,6 @@ impl DatabaseReplayGenerator {
             {
                 return Err(Error::DatabaseTapeError(format!(
                     "the generated columns {} of table {tbl_name} use a dropped column, but the column {} is generated on one side only",
-                    users.join(", "),
-                    column.col_name
-                )));
-            }
-            if let Some((column, _)) = staying_columns.iter().find(|(column, remote_column)| {
-                !is_generated(column)
-                    && !is_generated(remote_column)
-                    && !same_type(column, remote_column)
-            }) {
-                return Err(Error::DatabaseTapeError(format!(
-                    "the generated columns {} of table {tbl_name} use a dropped column, but the column {} has another type in the remote table",
                     users.join(", "),
                     column.col_name
                 )));
@@ -970,6 +997,42 @@ impl DatabaseReplayGenerator {
         self.conn.execute(ddl).map_err(|error| {
             Error::DatabaseTapeError(format!("failed to execute DDL `{ddl}`: {error}"))
         })
+    }
+
+    /// Executes the DDL, or skips it if core refuses it. Core refuses an ALTER COLUMN of a
+    /// PRIMARY KEY, UNIQUE or indexed (in MVCC) column at compile time. It refuses an ALTER
+    /// COLUMN at run time if a row breaks the new definition, for example a NULL value for
+    /// NOT NULL. Other errors, for example I/O errors, are returned.
+    fn execute_ddl_if_core_accepts(&self, ddl: &str) -> Result<()> {
+        let mut statement = match self.conn.prepare(ddl) {
+            Ok(statement) => statement,
+            Err(error)
+                if error.is_parse_error()
+                    || matches!(error, turso_core::LimboError::LexerError(_)) =>
+            {
+                tracing::warn!("skip DDL `{ddl}` that core refuses: {error}");
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(Error::DatabaseTapeError(format!(
+                    "failed to prepare DDL `{ddl}`: {error}"
+                )))
+            }
+        };
+        match statement.run_ignore_rows() {
+            Ok(()) => Ok(()),
+            Err(
+                error @ (turso_core::LimboError::SqlError(_)
+                | turso_core::LimboError::Constraint(_)
+                | turso_core::LimboError::ConstraintViolation(_)),
+            ) => {
+                tracing::warn!("skip DDL `{ddl}` that core refuses for the rows: {error}");
+                Ok(())
+            }
+            Err(error) => Err(Error::DatabaseTapeError(format!(
+                "failed to execute DDL `{ddl}`: {error}"
+            ))),
+        }
     }
 
     async fn schema_object_exists<Ctx>(
@@ -1216,22 +1279,6 @@ fn staying_columns_with_remote<'a>(
         .collect()
 }
 
-/// Returns whether the local column `local` has the declared type of the
-/// remote column `remote`. It ignores ASCII case. It does not compare the
-/// constraints, because core writes them in another form when it writes the
-/// table text again after ALTER TABLE, for example a REFERENCES clause as a
-/// table FOREIGN KEY.
-fn same_type(
-    local: &turso_core::ast::ColumnDefinition,
-    remote: &turso_core::ast::ColumnDefinition,
-) -> bool {
-    match (&local.col_type, &remote.col_type) {
-        (None, None) => true,
-        (Some(local), Some(remote)) => local.to_string().eq_ignore_ascii_case(&remote.to_string()),
-        _ => false,
-    }
-}
-
 /// Returns the index in `columns` of the next column of `names` to drop: the
 /// last one that no other column of `columns` uses. If each of them is in
 /// use, it returns the last one, and core then refuses the drop with an error.
@@ -1272,7 +1319,12 @@ fn columns_read_by(column: &turso_core::ast::ColumnDefinition) -> Vec<String> {
             turso_core::ast::ColumnConstraint::Generated { expr, .. } => Some(expr),
             _ => None,
         })
-        .flat_map(|expr| turso_core::schema::collect_column_dependencies_of_expr(expr))
+        .flat_map(|expr| {
+            turso_core::schema::collect_column_dependencies_of_expr(
+                turso_core::schema::ident::SqliteIdentRules::get(),
+                expr,
+            )
+        })
         .collect()
 }
 

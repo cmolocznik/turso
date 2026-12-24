@@ -721,7 +721,7 @@ fn clone_user_data(key: u64) -> Completion {
     }
 }
 
-pub struct UringFile {
+struct UringFile {
     ring: Arc<io_uring::IoUring>,
     state: Arc<Mutex<RingState>>,
     caps: Arc<UringCapabilities>,

@@ -8,7 +8,7 @@ upstream: the fork keeps up with upstream and keeps its own changes.
   (`git log --no-merges main..workreef`). The forge and WorkReef cognition both build from it;
   the forge's former branch, `commit-replicator`, is folded into it.
 - Upstream is merged into `workreef` by hand, by the fork's agent sessions, not by a job: nothing
-  merges automatically. `workreef` holds upstream through `ae5a785a0` (2026-12-04), merged
+  merges automatically. `workreef` holds upstream through `8f48234ef` (2026-12-24), merged
   that day; `main` was moved to the same commit. A merge is committed and pushed only
   once the merged tree compiles with its tests, passes the core and FTS suites, the integration
   suite, the bindings' (with the features `fts`, `conn_raw_api` and `statement_metrics` too), the
@@ -536,7 +536,10 @@ A log that rolls now starts as version 2 again, unless a replicator takes its fr
 frame carries portable changes, and upgrades as before. The sync engine reads a version 2 log as the
 plain log it is: a pull of it fails with the same "no portable changes" error as a version 3 log of
 plain frames.
-Also in the merge: a log read with the wrong key is refused, as upstream's encrypted frames refuse
+Since 2026-12-04 (`39c29b098`) upstream also gives an empty log a version 3 header at its first frame and
+at a truncate; a log with segments to roll through keeps its version there, until a frame with portable
+changes upgrades it.
+Also in the merge of 2026-11-28: a log read with the wrong key is refused, as upstream's encrypted frames refuse
 it, where our reader used to end the log at the first frame it could not authenticate.
 Tests: `persistent_storage::rolling_tests` (ten, among them `an_encrypted_log_rolls_and_recovery_decrypts_every_segment`,
 which also checks the wrong key), `mvcc::rolling_log` in `tests/integration`, and
@@ -617,8 +620,9 @@ checksum: the marker never lands beside a checksum that holds for the chain as i
 frames were written over, so a crash that lands that frame before theirs cannot commit a stale page
 (the auditor's A-511). The rewrite's checksum is kept for `commit_prepared_frames`, and the
 connection's chain is untouched until then, so a commit whose sync failed can be retried (A-512).
-The pages written over are submitted before the appended frames. Raw frames cannot follow a
-transaction that wrote frames over (A-514). A frame written over, and every frame appended after
+The pages written over are submitted before the appended frames. A raw frame after frames written
+over first has the chain rewritten, which it then continues (A-514; refused until the merge of
+2026-12-24, whose upstream tests ask for it). A frame written over, and every frame appended after
 the first one was, is built without a checksum (zeroed until the rewrite gives it one): the
 checksum is computed over a page body that a thrashing cache often writes over again before the
 commit, and the rewrite recomputes it anyway. That is about 0.5 s of the 11 s of user time of the
@@ -635,6 +639,13 @@ A rollback to a savepoint keeps the rewrite owed by frames written over before i
 already restores such a page as dirty (`rollback_to_snapshot`, as SQLite's `pager_playback_one_page`
 does), so the commit writes it again. The commit replicator still receives every page of the
 commit, now in page order. A commit with no spill and no repeated page is what it was.
+
+Upstream has built the same since (2026-12-14, `9e9e3ca7a` to `d623f63ae`), for spills alone: its commit
+still appends a frame for each page the transaction spilled, which it reads back for it. Ours covers the
+commit too, so the merge of 2026-12-24 kept ours and took upstream's series out of `wal.rs` and
+`pager.rs` (`Wal::write_frames_before_commit`, `rewrite_stale_checksums`, `TxChecksumChain`). Upstream's
+integration tests of it are kept and run on ours, among them the power loss at each WAL write of a
+transaction that wrote frames over (`wal::test_wal::test_power_loss_at_each_wal_write_…`).
 
 What proves it: WorkReef's repro at 32,768 rows and a 2,000-page cache writes 28,153 frames for
 28,184 pages in 19 s, and at 2,000 rows and a 200-page cache 1,878 frames for 1,908 pages (179,266
@@ -2485,14 +2496,6 @@ Tests: `mvcc_log_replicator::a_blocking_commit_that_waits_parks_its_thread` (Lin
 takes under 30 CPU ticks; stepping in a loop took 100. Likewise for the reset, the completion waits and the
 blocking `sdk-kit` step (see the tests named in this commit).
 
-### A COMMIT or ROLLBACK ended on its instruction's re-entry lets its transaction go
-2026-11-28. `core/vdbe/execute.rs`. `op_auto_commit` let a transaction go in two places, and the re-entry
-after a yield kept the CDC transaction id (and cleared the deferred foreign-key violations after a COMMIT
-only), so the next transaction's changes were captured under the last one's id. Both call one tail.
-Upstream has the same code.
-Test: `functions::test_cdc::a_commit_that_waits_lets_its_cdc_transaction_id_go` (`io_memory_yield`): it
-failed with the id kept.
-
 ### A future takes its statement without waiting
 2026-11-28. `bindings/rust/src/lib.rs`, `connection.rs`, `rows.rs`. A future of the binding locked its
 statement's mutex in its poll, so a statement used from two places at once held an executor thread until
@@ -2823,6 +2826,14 @@ one completion, wakers let go when it wakes), are kept in that file and pass on 
 ### An index method's LIMIT applied before an aggregate or DISTINCT
 Ours 2026-10-28 `e6fd95447`; upstream took it the same day as `ad8e4895f`, the same patch.
 `index_method::fts::tests::fts_limit_applies_after_aggregates_and_distinct` came with it.
+
+### A COMMIT or ROLLBACK ended on its instruction's re-entry lets its transaction go
+Ours 2026-11-28; upstream fixed it on 2026-12-08 as `bdd6062af` ("finish a COMMIT that waits for IO like
+one that does not"), through one method of the connection, `Connection::finish_transaction`, which the
+rollbacks use too. The merge of 2026-12-24 took upstream's and dropped our `transaction_ended`. Our
+test, `functions::test_cdc::a_commit_that_waits_lets_its_cdc_transaction_id_go` (`io_memory_yield`), is
+kept: a COMMIT's re-entry after a yield kept the CDC transaction id, so the next transaction's changes
+were captured under the last one's.
 
 ### A value an index method provides failed the collation lookup
 Ours 2026-10-28 `917f0acbd`; upstream took it the same day as `c6f1cafdd`, the same patch.

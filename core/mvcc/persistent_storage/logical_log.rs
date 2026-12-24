@@ -306,7 +306,7 @@ pub(crate) use serializer::{
 
 /// Logical log size in bytes at which a committing transaction will trigger a checkpoint.
 /// Default to the size of 1000 SQLite WAL frames; disable by setting a negative value.
-pub const DEFAULT_LOG_CHECKPOINT_THRESHOLD: i64 = 4120 * 1000;
+pub(super) const DEFAULT_LOG_CHECKPOINT_THRESHOLD: i64 = 4120 * 1000;
 
 /// Chain state of a serialized logical-log frame, delivered to
 /// [`OnSerializationComplete`] observers.
@@ -320,11 +320,11 @@ pub const DEFAULT_LOG_CHECKPOINT_THRESHOLD: i64 = 4120 * 1000;
 pub struct LogTxFrameInfo {
     /// Writer offset of the frame's first byte (the log's `offset` before this
     /// write; includes the 56-byte log-header region for the first write).
-    pub logical_start_offset: u64,
+    logical_start_offset: u64,
     /// Committed running CRC immediately before this frame.
-    pub start_crc32c: u32,
+    pub(crate) start_crc32c: u32,
     /// Running CRC after this frame (equals the frame's trailer CRC).
-    pub end_crc32c: u32,
+    end_crc32c: u32,
 }
 
 /// Optional callback invoked after serialization with shared ownership of the
@@ -390,7 +390,7 @@ const TX_HEADER_SIZE: usize = TX_HEADER_SIZE_V2;
 // LML3 extension frames keep the recovery fields first, then append portable
 // metadata. Compact frames use the 24-byte recovery header and normal
 // FRAME_MAGIC; extension frames use EXT_FRAME_MAGIC and this 40-byte header.
-pub(crate) const TX_EXT_HEADER_SIZE: usize =
+const TX_EXT_HEADER_SIZE: usize =
     TX_HEADER_SIZE + 8 /* extension_size */ + 4 /* extension_record_count */ + 4 /* frame_flags */;
 const TX_TRAILER_SIZE: usize = 8; // crc32c(4) + END_MAGIC(4)
 const TX_MIN_FRAME_SIZE: usize = TX_HEADER_SIZE + TX_TRAILER_SIZE; // 32
@@ -399,7 +399,7 @@ const EXTENSION_RECORD_HEADER_SIZE: usize = 8; // type(u16) + flags(u16) + len(u
 const EXTENSION_TYPE_PORTABLE_CHANGES: u16 = 1;
 
 /// Total bytes pre-reserved at the front of a `LogRecord::buf`.
-pub(crate) const LOG_RECORD_PREFIX_SIZE: usize = LOG_HDR_SIZE + TX_HEADER_SIZE;
+pub(in crate::mvcc) const LOG_RECORD_PREFIX_SIZE: usize = LOG_HDR_SIZE + TX_HEADER_SIZE;
 
 fn encrypted_payload_chunk_count(payload_size: usize, chunk_size: usize) -> usize {
     if payload_size == 0 {
@@ -496,7 +496,7 @@ pub struct LogHeader {
     version: u8,
     flags: u8,
     hdr_len: u16,
-    pub(crate) salt: u64,
+    salt: u64,
     hdr_crc32c: u32,
     reserved: [u8; LOG_HDR_RESERVED_SIZE],
     /// The segment the file holds, in a log that has rolled.
@@ -728,7 +728,7 @@ pub struct LogicalLog {
     /// Running CRC state for chained checksums. Seeded from the header salt;
     /// updated after each committed frame. The next frame's CRC is computed as
     /// `crc32c_append(running_crc, frame_bytes)`.
-    pub running_crc: u32,
+    pub(super) running_crc: u32,
     /// Pending CRC from a deferred-offset write. Applied by
     /// `advance_offset_after_success` so that an abandoned write
     /// doesn't corrupt the chain.
@@ -1194,13 +1194,13 @@ impl LogicalLog {
         Self::new_internal(file, io, encryption_ctx, encrypted_payload_chunk_size)
     }
 
-    pub(crate) fn set_header(&mut self, header: LogHeader) {
+    pub(super) fn set_header(&mut self, header: LogHeader) {
         self.finish_pending_header_change();
         self.running_crc = header.chain_seed();
         self.header = Some(header);
     }
 
-    pub(crate) fn encryption_ctx(&self) -> Option<&EncryptionContext> {
+    pub(super) fn encryption_ctx(&self) -> Option<&EncryptionContext> {
         self.encryption_ctx.as_ref()
     }
 
@@ -1270,27 +1270,30 @@ impl LogicalLog {
         let has_portable_changes = portable_changes_enabled;
 
         // 1. Ensure we have a log header object (created lazily on first write).
-        // New logs are always LML3, so a later portable frame never needs the
-        // header rewritten in place.
+        // The first frame of an empty log is written under an LML3 header, so a
+        // later portable frame never needs the header rewritten, but for a log
+        // that rolls (see `Self::new_header`).
         let is_first_write = self.offset == 0;
+        let may_stay_v2 = self.ring.is_some() && !portable_changes_enabled;
         if is_first_write && self.header.is_none() {
             let header = self.new_header(portable_changes_enabled);
             self.running_crc = header.chain_seed();
             self.header = Some(header);
         }
-        if portable_changes_enabled {
-            let header = self
-                .header
-                .as_mut()
-                .expect("log header must be set before writing");
-            if header.version == LOG_VERSION_V2 {
-                if !is_first_write {
-                    return Err(LimboError::InternalError(
-                        "portable logical changes require logical log header upgrade before append"
-                            .to_string(),
-                    ));
+        let header = self
+            .header
+            .as_mut()
+            .expect("log header must be set before writing");
+        if header.version == LOG_VERSION_V2 {
+            if is_first_write {
+                if !may_stay_v2 {
+                    header.version = LOG_VERSION;
                 }
-                header.version = LOG_VERSION;
+            } else if portable_changes_enabled {
+                return Err(LimboError::InternalError(
+                    "portable logical changes require logical log header upgrade before append"
+                        .to_string(),
+                ));
             }
         }
         if has_portable_changes {
@@ -1535,7 +1538,10 @@ impl LogicalLog {
         Ok(c)
     }
 
-    pub fn upgrade_header_for_log_tx(&mut self, tx: &LogRecord) -> Result<Option<Completion>> {
+    pub(super) fn upgrade_header_for_log_tx(
+        &mut self,
+        tx: &LogRecord,
+    ) -> Result<Option<Completion>> {
         #[cfg(feature = "conn_raw_api")]
         let portable_changes_enabled = tx.portable_changes_enabled
             || tx.portable_changes_required
@@ -1580,7 +1586,7 @@ impl LogicalLog {
     /// If `on_serialization_complete` is provided, it is called with shared
     /// ownership of the framed bytes and the frame's [`LogTxFrameInfo`] chain
     /// state after framing but before the disk write.
-    pub fn log_tx_deferred_offset(
+    pub(super) fn log_tx_deferred_offset(
         &mut self,
         tx: LogRecord,
         on_serialization_complete: OnSerializationComplete<'_>,
@@ -1589,7 +1595,7 @@ impl LogicalLog {
     }
 
     #[aristo::intent("the in-memory log offset advances only after the corresponding frame pwrite has completed durably", id = "aristos:logical_log_inmemory_offset_advances_after_durable_write", verify = "full")]
-    pub fn advance_offset_after_success(&mut self, bytes: u64) {
+    pub(super) fn advance_offset_after_success(&mut self, bytes: u64) {
         self.offset = self
             .offset
             .checked_add(bytes)
@@ -1606,7 +1612,7 @@ impl LogicalLog {
     ///
     /// This must be called on the abort path so no later write chains its
     /// running CRC from a value staged for a write that never confirmed.
-    pub fn discard_pending_write(&mut self) {
+    pub(super) fn discard_pending_write(&mut self) {
         self.pending_running_crc = None;
         self.roll_if_pending();
     }
@@ -1738,7 +1744,7 @@ impl LogicalLog {
         Ok((header, c))
     }
 
-    pub fn update_header(&mut self) -> Result<Completion> {
+    pub(super) fn update_header(&mut self) -> Result<Completion> {
         self.finish_pending_header_change();
         let header = self.current_or_new_header()?;
         self.write_header_and_publish_on_success(header, None)
@@ -1752,6 +1758,9 @@ impl LogicalLog {
         // Regenerate salt so stale frames (from before truncation) cannot validate
         // against the new CRC chain.
         header.salt = self.io.generate_random_number() as u64;
+        if self.ring.is_none() {
+            header.version = LOG_VERSION;
+        }
         if let Some(segment) = header.segment {
             let prior_max_ts = segment.prior_max_ts.max(self.max_appended_commit_ts);
             header.segment = Some(LogSegment::reset(
@@ -1839,7 +1848,7 @@ impl LogicalLog {
     /// write and truncate can run as a group without an ordering dependency.
     /// Either completion order leaves a header-sized file with the fresh header
     /// bytes at offset zero.
-    pub fn reset_to_fresh_header(&mut self) -> Result<Completion> {
+    pub(super) fn reset_to_fresh_header(&mut self) -> Result<Completion> {
         // Regenerate salt so stale frames from before the reset cannot validate
         // against this new CRC chain.
         self.finish_pending_header_change();
@@ -1859,6 +1868,9 @@ impl LogicalLog {
         self.pending_running_crc = None;
         self.running_crc = header.chain_seed();
         header.salt = self.io.generate_random_number() as u64;
+        if self.ring.is_none() {
+            header.version = LOG_VERSION;
+        }
         if header.segment.is_some() {
             header.segment = Some(LogSegment::reset(self.take_seq(), header.salt, 0));
         }
@@ -1893,7 +1905,7 @@ impl LogicalLog {
     /// against a header or offset the file does not have. An operation still
     /// in flight stays pending.
     #[aristo::intent("the in-memory log header is published only after the on-disk header pwrite has completed durably", id = "aristos:logical_log_header_publish_after_fsync", verify = "full")]
-    pub fn publish_finished_header_change(&mut self) {
+    pub(super) fn publish_finished_header_change(&mut self) {
         let Some(pending) = self.pending_header_change.take() else {
             return;
         };
@@ -2097,7 +2109,7 @@ fn find_extension_payload(
 
 /// Parse all ops from a decrypted plaintext buffer.
 /// Validates that `plaintext.len() == payload_size` and that every byte is consumed.
-pub(crate) fn parse_ops_from_plaintext(
+pub(in crate::mvcc) fn parse_ops_from_plaintext(
     plaintext: &[u8],
     payload_size: usize,
     op_count: u32,
@@ -2573,7 +2585,7 @@ impl StreamingLogicalLogReader {
 
     /// Returns the running CRC state after all validated frames. Used during recovery
     /// to hand off the chain state to the writer so it can continue appending.
-    pub fn running_crc(&self) -> u32 {
+    pub(in crate::mvcc) fn running_crc(&self) -> u32 {
         self.running_crc
     }
 
@@ -2594,12 +2606,12 @@ impl StreamingLogicalLogReader {
     /// IOResult. The open state machine prefers
     /// [`StreamingLogicalLogReader::try_read_header_nonblock`] so the
     /// MVCC log-header read on open does not block.
-    pub(crate) fn try_read_header(&mut self, io: &Arc<dyn crate::IO>) -> Result<HeaderReadResult> {
+    fn try_read_header(&mut self, io: &Arc<dyn crate::IO>) -> Result<HeaderReadResult> {
         let io = io.clone();
         io.block(|| self.try_read_header_nonblock())
     }
 
-    pub(crate) fn try_read_header_nonblock(&mut self) -> IOResultOr<HeaderReadResult> {
+    pub(in crate::mvcc) fn try_read_header_nonblock(&mut self) -> IOResultOr<HeaderReadResult> {
         self.file_size = self.file.size()? as usize;
         if self.file_size < LOG_HDR_SIZE {
             return Ok(IOResult::Done(HeaderReadResult::NoLog));
@@ -2647,10 +2659,7 @@ impl StreamingLogicalLogReader {
     }
 
     #[cfg(test)]
-    pub(crate) fn next_frame_blocking(
-        &mut self,
-        io: &Arc<dyn crate::IO>,
-    ) -> Result<Option<Vec<ParsedOp>>> {
+    fn next_frame_blocking(&mut self, io: &Arc<dyn crate::IO>) -> Result<Option<Vec<ParsedOp>>> {
         let io = io.clone();
         io.block(|| self.next_frame())
     }
@@ -2697,7 +2706,7 @@ impl StreamingLogicalLogReader {
             _ => true,
         },
     )]
-    pub(crate) fn next_frame(&mut self) -> IOResultOr<Option<Vec<ParsedOp>>> {
+    pub(in crate::mvcc) fn next_frame(&mut self) -> IOResultOr<Option<Vec<ParsedOp>>> {
         loop {
             // EOF fast-path, only meaningful when starting a fresh frame.
             // When a frame is in progress we must resume it regardless of
@@ -3590,7 +3599,7 @@ impl StreamingLogicalLogReader {
         Ok(on_disk_size)
     }
 
-    pub(crate) fn parsed_op_to_streaming_in<A: ConcurrentAllocator>(
+    pub(in crate::mvcc) fn parsed_op_to_streaming_in<A: ConcurrentAllocator>(
         &self,
         parsed_op: ParsedOp,
         get_index_info: &mut impl FnMut(MVTableId, IndexOpKind) -> Result<Arc<IndexInfo>>,
@@ -3848,7 +3857,7 @@ impl StreamingLogicalLogReader {
                 }
                 None
             });
-            let c = Completion::new_read(header_buf, completion);
+            let c = Completion::new_read_boxed(header_buf, completion);
             let c = self.file.pread(pos, c)?;
             self.in_flight_read = Some(InFlightRead::Exact {
                 completion: c,
@@ -3867,7 +3876,12 @@ impl StreamingLogicalLogReader {
     /// Non-blocking: a pread in flight is tracked in `self.in_flight_read`
     /// and the method yields its completion until done. Re-entry picks up
     /// where it left off without re-issuing the read.
-    pub fn read_more_data(&mut self, need: usize) -> IOResultOr<()> {
+    #[spec(
+        maintains: self.frame_anchor <= self.buffer_offset,
+        ensures: |out| !matches!(out, Ok(IOResult::Done(())))
+            || self.buffer.read().len() - self.buffer_offset >= need,
+    )]
+    fn read_more_data(&mut self, need: usize) -> IOResultOr<()> {
         loop {
             // Resume hook: a pread that was issued by a previous call to
             // this method completed; observe its result and advance.
@@ -3961,7 +3975,7 @@ impl StreamingLogicalLogReader {
                 }
                 Err(err) => Some(err),
             });
-            let c = Completion::new_read(header_buf, completion);
+            let c = Completion::new_read_boxed(header_buf, completion);
             let c = self.file.pread(self.offset as u64, c)?;
             self.in_flight_read = Some(InFlightRead::Chunk {
                 completion: c,
@@ -4274,7 +4288,7 @@ impl LogChainReader {
 
     /// Turns a replayed op into the row or index change it makes; see
     /// [`StreamingLogicalLogReader::parsed_op_to_streaming_in`].
-    pub(crate) fn parsed_op_to_streaming_in<A: ConcurrentAllocator>(
+    pub(in crate::mvcc) fn parsed_op_to_streaming_in<A: ConcurrentAllocator>(
         &self,
         parsed_op: ParsedOp,
         get_index_info: &mut impl FnMut(MVTableId, IndexOpKind) -> Result<Arc<IndexInfo>>,
@@ -4335,22 +4349,8 @@ pub enum LogOpForTesting {
     Other,
 }
 
-impl ParsedOp {
-    /// Spec helper: the commit timestamp of the transaction that wrote this op.
-    #[cfg(anodized_panic)]
-    pub(crate) fn commit_ts(&self) -> u64 {
-        match self {
-            ParsedOp::UpsertTable { commit_ts, .. }
-            | ParsedOp::DeleteTable { commit_ts, .. }
-            | ParsedOp::UpsertIndex { commit_ts, .. }
-            | ParsedOp::DeleteIndex { commit_ts, .. }
-            | ParsedOp::UpdateHeader { commit_ts, .. } => *commit_ts,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum IndexOpKind {
+pub(in crate::mvcc) enum IndexOpKind {
     Upsert,
     Delete,
 }
@@ -4533,7 +4533,7 @@ mod tests {
         buf.as_slice().to_vec()
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn append_single_table_op_tx(
         log: &mut LogicalLog,
         io: &Arc<dyn crate::IO>,
@@ -7855,15 +7855,118 @@ mod tests {
         );
     }
 
-    /// A log whose first write will use a version 2 (LML2) header, as logs
-    /// created by older versions do.
-    #[cfg(feature = "conn_raw_api")]
+    /// An empty log whose in-memory header is version 2 (LML2).
     fn lml2_logical_log(file: Arc<dyn crate::File>, io: &Arc<dyn crate::IO>) -> LogicalLog {
         let mut log = LogicalLog::new(file, io.clone(), None);
         let header = LogHeader::new_with_version(io, LOG_VERSION_V2);
         log.running_crc = derive_initial_crc(header.salt);
         log.header = Some(header);
         log
+    }
+
+    /// A log that holds `tx` under a version 2 (LML2) header, as logs created
+    /// by older versions do. The header keeps the salt that chains the frame.
+    fn non_empty_lml2_logical_log(
+        file: Arc<dyn crate::File>,
+        io: &Arc<dyn crate::IO>,
+        tx: crate::mvcc::database::LogRecord,
+    ) -> LogicalLog {
+        let mut log = LogicalLog::new(file, io.clone(), None);
+        let c = log.log_tx(tx).unwrap();
+        io.wait_for_completion(c).unwrap();
+        let mut header = log.header.clone().unwrap();
+        header.version = LOG_VERSION_V2;
+        let (header, c) = log.write_header(header, None).unwrap();
+        io.wait_for_completion(c).unwrap();
+        log.header = Some(header);
+        log
+    }
+
+    fn file_header_version(file: Arc<dyn crate::File>, io: &Arc<dyn crate::IO>) -> u8 {
+        let bytes = read_file_bytes(file, io);
+        LogHeader::decode(&bytes[..LOG_HDR_SIZE]).unwrap().version
+    }
+
+    fn test_tx(ts: u64, rowid: i64) -> crate::mvcc::database::LogRecord {
+        crate::mvcc::database::LogRecord::for_test(
+            ts,
+            &[make_test_row_version((-2).into(), rowid, "visible", ts)],
+            None,
+        )
+    }
+
+    /// What this test checks: the first frame of an empty log with an LML2
+    /// in-memory header is written under an LML3 header, even when it is not
+    /// portable.
+    #[test]
+    fn test_first_non_portable_write_upgrades_empty_lml2_log() {
+        init_tracing();
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let file = open_test_file(&io, "empty-lml2-first-write.db-log");
+        let mut log = lml2_logical_log(file.clone(), &io);
+        let c = log.log_tx(test_tx(10, 1)).unwrap();
+        io.wait_for_completion(c).unwrap();
+        assert_eq!(file_header_version(file, &io), LOG_VERSION);
+        assert_eq!(log.header.as_ref().unwrap().version, LOG_VERSION);
+    }
+
+    /// What this test checks: a non-portable append to a non-empty LML2 log
+    /// keeps the LML2 header.
+    #[test]
+    fn test_non_portable_append_keeps_non_empty_lml2_header() {
+        init_tracing();
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let file = open_test_file(&io, "non-empty-lml2-append.db-log");
+        let mut log = non_empty_lml2_logical_log(file.clone(), &io, test_tx(10, 1));
+        assert_eq!(file_header_version(file.clone(), &io), LOG_VERSION_V2);
+        let c = log.log_tx(test_tx(20, 2)).unwrap();
+        io.wait_for_completion(c).unwrap();
+        assert_eq!(file_header_version(file, &io), LOG_VERSION_V2);
+        assert_eq!(log.header.as_ref().unwrap().version, LOG_VERSION_V2);
+    }
+
+    /// What this test checks: after a truncate empties an LML2 log, the next
+    /// frame is written under an LML3 header, so a later portable frame
+    /// appends without a header rewrite.
+    #[cfg(feature = "conn_raw_api")]
+    #[test]
+    fn test_truncated_lml2_log_restarts_as_lml3() {
+        init_tracing();
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let file = open_test_file(&io, "truncated-lml2.db-log");
+        let mut log = non_empty_lml2_logical_log(file.clone(), &io, test_tx(10, 1));
+        let (c, _) = log.truncate(u64::MAX).unwrap();
+        io.wait_for_completion(c).unwrap();
+
+        let c = log.log_tx(test_tx(20, 2)).unwrap();
+        io.wait_for_completion(c).unwrap();
+        assert_eq!(file_header_version(file.clone(), &io), LOG_VERSION);
+
+        let mut portable_tx = test_tx(30, 3);
+        portable_tx.portable_changes_enabled = true;
+        portable_tx.portable_changes = crate::alloc::vec![0x1a, 0x00];
+        assert!(log
+            .upgrade_header_for_log_tx(&portable_tx)
+            .unwrap()
+            .is_none());
+        let c = log.log_tx(portable_tx).unwrap();
+        io.wait_for_completion(c).unwrap();
+        assert_eq!(file_header_version(file, &io), LOG_VERSION);
+    }
+
+    /// What this test checks: a fresh-header reset of an LML2 log leaves a
+    /// header-only file with an LML3 header.
+    #[test]
+    fn test_fresh_header_reset_of_lml2_log_writes_lml3_header() {
+        init_tracing();
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let file = open_test_file(&io, "reset-lml2.db-log");
+        let mut log = non_empty_lml2_logical_log(file.clone(), &io, test_tx(10, 1));
+        let c = log.reset_to_fresh_header().unwrap();
+        io.wait_for_completion(c).unwrap();
+        assert_eq!(file.size().unwrap(), LOG_HDR_SIZE as u64);
+        assert_eq!(file_header_version(file, &io), LOG_VERSION);
+        assert_eq!(log.header.as_ref().unwrap().version, LOG_VERSION);
     }
 
     #[cfg(feature = "conn_raw_api")]
@@ -7878,15 +7981,12 @@ mod tests {
                 false,
             )
             .unwrap();
-        let mut log = lml2_logical_log(file.clone(), &io);
-
         let tx = crate::mvcc::database::LogRecord::for_test(
             10,
             &[make_test_row_version((-2).into(), 1, "visible", 10)],
             None,
         );
-        let c = log.log_tx(tx).unwrap();
-        io.wait_for_completion(c).unwrap();
+        let mut log = non_empty_lml2_logical_log(file.clone(), &io, tx);
 
         let mut portable_tx = crate::mvcc::database::LogRecord::for_test(
             20,
@@ -7941,15 +8041,12 @@ mod tests {
             inner: inner.clone(),
             fail_header_write: std::sync::atomic::AtomicBool::new(false),
         });
-        let mut log = lml2_logical_log(file.clone(), &io);
-
         let tx = crate::mvcc::database::LogRecord::for_test(
             10,
             &[make_test_row_version((-2).into(), 1, "visible", 10)],
             None,
         );
-        let c = log.log_tx(tx).unwrap();
-        io.wait_for_completion(c).unwrap();
+        let mut log = non_empty_lml2_logical_log(file.clone(), &io, tx);
 
         let mut portable_tx = crate::mvcc::database::LogRecord::for_test(
             20,

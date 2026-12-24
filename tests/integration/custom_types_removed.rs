@@ -1,55 +1,10 @@
 use std::sync::Arc;
 use tempfile::TempDir;
-use turso_core::dialect::{Dialect, DialectChecks};
+use turso_core::dialect::Dialect;
 use turso_core::{
     ConnectOpts, Database, DatabaseOpts, MemoryIO, OpenFlags, PlatformIO, SessionRole, IO,
 };
 use turso_sqlite::SqliteDialect;
-
-struct CustomTypesDialect;
-
-impl Dialect for CustomTypesDialect {
-    fn name(&self) -> &'static str {
-        "custom-types"
-    }
-
-    fn parse_internal(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
-        SqliteDialect.parse_internal(sql)
-    }
-
-    fn parse_internal_column_definition(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
-        SqliteDialect.parse_internal_column_definition(sql)
-    }
-
-    fn parameter_marker_ranges(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
-        SqliteDialect.parameter_marker_ranges(sql)
-    }
-
-    fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
-        Arc::new(SqliteDialect)
-    }
-
-    fn checks(&self) -> &dyn DialectChecks {
-        &SqliteDialect
-    }
-
-    fn parse(&self, sql: &str) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
-        SqliteDialect.parse_internal(sql)
-    }
-
-    fn requires_custom_types(&self) -> bool {
-        true
-    }
-}
 
 fn open(
     path: &str,
@@ -84,60 +39,61 @@ fn custom_type_features_are_refused() {
     let conn = db
         .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
-    for sql in [
-        "CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100",
-        "CREATE TYPE mood AS ENUM ('sad', 'ok')",
-        "CREATE TYPE point AS STRUCT(x INT, y INT)",
-        "CREATE TYPE id AS UNION(a INT, b TEXT)",
-        "CREATE DOMAIN positive AS integer CHECK (value > 0)",
-        "DROP TYPE cents",
-        "DROP DOMAIN positive",
-        "CREATE TABLE t(a INTEGER[]) STRICT",
-        "SELECT ARRAY[1, 2]",
-        "SELECT array_length(ARRAY[1, 2])",
-    ] {
-        let error = error_of(conn.execute(sql));
-        assert!(
-            error.contains("not supported in SQLite mode"),
-            "{sql}: {error}"
-        );
-    }
     let statement = conn.prepare("SELECT 1").unwrap();
     let error = error_of(statement.get_column_type_info(0));
     assert!(error.contains("not supported in SQLite mode"), "{error}");
 }
 
+/// As in sqlite3, the statements of custom types are syntax errors.
+#[test]
+fn the_statements_of_custom_types_are_syntax_errors() {
+    let db = open(":memory:", DatabaseOpts::new(), Arc::new(SqliteDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    for (sql, word) in [
+        ("CREATE TYPE mood AS ENUM ('sad', 'ok')", "TYPE"),
+        ("CREATE TYPE point AS STRUCT(x INT, y INT)", "TYPE"),
+        ("CREATE TYPE id AS UNION(a INT, b TEXT)", "TYPE"),
+        ("CREATE TYPE cents BASE integer ENCODE value * 100", "TYPE"),
+        (
+            "CREATE DOMAIN positive AS integer CHECK (value > 0)",
+            "DOMAIN",
+        ),
+        ("ALTER TYPE mood ADD VALUE 'meh'", "TYPE"),
+        ("DROP TYPE mood", "TYPE"),
+        ("DROP DOMAIN positive", "DOMAIN"),
+    ] {
+        let error = error_of(conn.execute(sql));
+        assert!(
+            error.contains(&format!("near \"{word}\": syntax error")),
+            "{sql}: {error}"
+        );
+    }
+}
+
+/// A database with custom types from an older Turso is refused at open. Turso
+/// 0.9.0-pre.10 wrote the fixtures: `array` has an `integer[]` column, and
+/// `created_type` has `CREATE TYPE mood AS ENUM ('sad', 'ok')`.
 #[test]
 fn a_database_with_custom_types_is_refused() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("integration/custom_types_compat/fixtures");
     let temp_dir = TempDir::new().unwrap();
     let cases = [
         (
-            "builtin_type.db",
-            "CREATE TABLE t(id INTEGER PRIMARY KEY, n smallint) STRICT",
-            "column t.n has a custom type",
-        ),
-        (
-            "array.db",
-            "CREATE TABLE t(id INTEGER PRIMARY KEY, a integer[]) STRICT",
+            "custom_types_array_v0.9.0-pre.10.db",
             "column t.a has a custom type",
         ),
         (
-            "created_type.db",
-            "CREATE TYPE neg BASE integer ENCODE -value DECODE -value",
+            "custom_types_created_type_v0.9.0-pre.10.db",
             "the database has a table of custom types",
         ),
     ];
-    for (file, sql, expected_error) in cases {
+    for (file, expected_error) in cases {
         let path = temp_dir.path().join(file);
+        std::fs::copy(fixtures.join(file), &path).unwrap();
         let path = path.to_str().unwrap();
-        {
-            let db = open(path, DatabaseOpts::new(), Arc::new(CustomTypesDialect)).unwrap();
-            let conn = db
-                .connect(ConnectOpts::new(SessionRole::Superuser))
-                .unwrap();
-            conn.execute(sql).unwrap();
-            conn.close().unwrap();
-        }
         let error = error_of(
             open(path, DatabaseOpts::new(), Arc::new(SqliteDialect))
                 .and_then(|db| db.connect(ConnectOpts::new(SessionRole::Superuser)))

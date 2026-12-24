@@ -5,7 +5,7 @@ use crate::translate::emitter::emit_jump_if_other_spelling;
 
 use crate::ast;
 use crate::{
-    bail_parse_error,
+    bail_error, bail_parse_error,
     function::{Func, FuncCtx, ScalarFunc},
     schema::{BTreeTable, Index, RESERVED_TABLE_PREFIXES},
     storage::pager::CreateBTreeFlags,
@@ -40,18 +40,24 @@ fn resolve_analyze_targets(
 ) -> Result<(NamespaceRef, Vec<AnalyzeTarget>)> {
     match target_opt {
         Some(target) => {
-            let normalized = normalize_ident(target.name.as_str());
+            let normalized = normalize_ident(resolver.schema().ident_rules(), target.name.as_str());
 
             // If db_name is specified, resolve to that database
             if let Some(db_name) = &target.namespace {
                 let namespace = resolver.resolve_namespace(target)?;
-                let db_normalized = normalize_ident(db_name.as_str());
+                let db_normalized =
+                    normalize_ident(resolver.schema().ident_rules(), db_name.as_str());
 
                 // "ANALYZE db.table" — the name part is the table/index
                 // But first check if the name is actually a database name too (shouldn't be with db_name set)
                 let targets = resolve_targets_in_db(&normalized, namespace, resolver)?;
                 if targets.is_empty() {
-                    bail_parse_error!("no such table or index: {}.{}", db_normalized, normalized);
+                    bail_error!(
+                        UndefinedTable,
+                        "no such table or index: {}.{}",
+                        db_normalized,
+                        normalized
+                    );
                 }
                 return Ok((namespace, targets));
             }
@@ -86,7 +92,7 @@ fn resolve_analyze_targets(
                 .unwrap_or(NamespaceRef::root_of(crate::MAIN_DB_ID));
             let targets = resolve_targets_in_db(&normalized, table_namespace, resolver)?;
             if targets.is_empty() {
-                bail_parse_error!("no such table or index: {}", target.name);
+                bail_error!(UndefinedTable, "no such table or index: {}", target.name);
             }
             Ok((table_namespace, targets))
         }
@@ -148,17 +154,13 @@ fn find_index_target(
     resolver: &CatalogContext,
 ) -> Option<AnalyzeTarget> {
     resolver.with_schema(namespace.database_id, |schema| {
-        schema.indexes(namespace.id).find_map(|index| {
-            if !index.name.eq_ignore_ascii_case(name) {
-                return None;
-            }
-            let table = schema.get_btree_table(namespace.id, &index.table_name)?;
-            Some((table, Some(index.clone())))
-        })
+        let index = schema.get_index_by_name(namespace.id, name)?;
+        let table = schema.get_btree_table(namespace.id, &index.table_name)?;
+        Some((table, Some(index.clone())))
     })
 }
 
-pub fn translate_analyze(
+pub(super) fn translate_analyze(
     target_opt: Option<ast::QualifiedName>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
@@ -170,8 +172,7 @@ pub fn translate_analyze(
     // Register a write transaction for the target database so that the
     // epilogue emits a Transaction instruction (which starts the MVCC
     // exclusive transaction required by OpenWrite on sqlite_schema).
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
     program.begin_write_operation()?;
 
     // This is emitted early because SQLite does, and thus generated VDBE matches a bit closer.
@@ -217,12 +218,9 @@ pub fn translate_analyze(
         let sql = "CREATE TABLE sqlite_stat1(tbl,idx,stat)";
         // The root_page==0 is false, but we don't rely on it, and there's no
         // way to initialize it with a correct value.
-        sqlite_stat1_btreetable = Arc::new(BTreeTable::from_stored_sql(
-            resolver.catalog.dialect.as_ref(),
-            sql,
-            0,
-            false,
-        )?);
+        sqlite_stat1_btreetable = Arc::new(resolver.with_schema(database_id, |schema| {
+            resolver.catalog.dialect.parse_table_sql(schema, sql, 0)
+        })?);
         sqlite_stat1_source = RegisterOrLiteral::Register(table_root_reg);
 
         let sqlite_schema_cursor_id = open_sqlite_schema_for_write(program, resolver, database_id);
@@ -293,8 +291,7 @@ pub fn translate_analyze(
         // older Turso version wrote has the normalized names, so the deletes
         // find the rows of both spellings.
         let mangled_table_name = resolver.mangle_name(namespace, target_table.name.as_str());
-        let normalized_table_name =
-            resolver.mangle_name(namespace, &target_table.name.to_ascii_lowercase());
+        let normalized_table_name = resolver.mangle_name(namespace, &target_table.name.key());
         let target_tbl_reg = program.alloc_register();
         program.emit_insn(Insn::String8 {
             value: normalized_table_name.clone(),
@@ -328,7 +325,7 @@ pub fn translate_analyze(
                 dest: idx_col_reg,
                 default: None,
             });
-            let normalized_index_name = idx.name.to_ascii_lowercase();
+            let normalized_index_name = idx.name.key();
             let target_idx_reg = program.alloc_register();
             program.emit_insn(Insn::String8 {
                 value: normalized_index_name.clone(),
@@ -358,7 +355,7 @@ pub fn translate_analyze(
             });
             program.emit_insn(Insn::Delete {
                 cursor_id: stat_cursor,
-                table_name: "sqlite_stat1".to_string(),
+                table_name: "sqlite_stat1".into(),
                 is_part_of_update: false,
             });
             program.emit_insn(Insn::Next {
@@ -375,7 +372,7 @@ pub fn translate_analyze(
             });
             program.emit_insn(Insn::Delete {
                 cursor_id: stat_cursor,
-                table_name: "sqlite_stat1".to_string(),
+                table_name: "sqlite_stat1".into(),
                 is_part_of_update: false,
             });
             program.emit_insn(Insn::Next {
@@ -472,7 +469,7 @@ pub fn translate_analyze(
                 key_reg: rowid_reg,
                 record_reg,
                 flag: Default::default(),
-                table_name: "sqlite_stat1".to_string(),
+                table_name: "sqlite_stat1".into(),
             });
             program.preassign_label_to_next_insn(after_insert);
         }
@@ -688,7 +685,7 @@ fn emit_index_stats(
         key_reg: idx_rowid_reg,
         record_reg: idx_record_reg,
         flag: Default::default(),
-        table_name: "sqlite_stat1".to_string(),
+        table_name: "sqlite_stat1".into(),
     });
 
     // Label for empty index case, just skip the insert

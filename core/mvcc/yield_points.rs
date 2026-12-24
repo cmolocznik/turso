@@ -56,7 +56,7 @@ pub trait FailureInjector: Debug + Send + Sync {
 macro_rules! inject_transition_yield {
     ($state_machine:expr, $point:expr) => {{
         #[cfg(any(test, injected_yields))]
-        {
+        if $crate::mvcc::yield_hooks::injectors_installed() {
             use $crate::mvcc::yield_hooks::ProvidesYieldContext;
             let yield_context = $state_machine.yield_context();
             if let Some(result) = crate::mvcc::yield_hooks::maybe_inject_transition_yield(
@@ -78,7 +78,7 @@ pub(crate) use inject_transition_yield;
 macro_rules! inject_io_yield {
     ($state_machine:expr, $point:expr) => {{
         #[cfg(any(test, injected_yields))]
-        {
+        if $crate::mvcc::yield_hooks::injectors_installed() {
             use $crate::mvcc::yield_hooks::ProvidesYieldContext;
             let yield_context = $state_machine.yield_context();
             if let Some(result) = crate::mvcc::yield_hooks::maybe_inject_io_yield(
@@ -101,7 +101,7 @@ pub(crate) use inject_io_yield;
 macro_rules! inject_transition_failure {
     ($state_machine:expr, $point:expr) => {{
         #[cfg(any(test, injected_yields))]
-        {
+        if $crate::mvcc::yield_hooks::injectors_installed() {
             use $crate::mvcc::yield_hooks::ProvidesYieldContext;
             let yield_context = $state_machine.yield_context();
             if let Some(err) = crate::mvcc::yield_hooks::maybe_inject_transition_failure(

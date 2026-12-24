@@ -2,7 +2,9 @@
 //! `sqlite_schema`, and the rows of engine tables that name a user table.
 
 use crate::ast;
-use crate::dialect::{AddColumn, AlterColumn, CmdContext, DropColumn, RenameColumn, RenameTable};
+use crate::dialect::{
+    AddColumn, AddConstraint, AlterColumn, CmdContext, DropColumn, RenameColumn, RenameTable,
+};
 use crate::function::{AlterTableFunc, Func, FuncCtx};
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::BTreeTable;
@@ -10,13 +12,16 @@ use crate::sync::Arc;
 use crate::translate::alter::database_uses_mvcc;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::Resolver;
-use crate::translate::schema::sqlite_schema_rows::open_sqlite_schema_for_write;
+use crate::translate::schema::sqlite_schema_rows::{
+    emit_automatic_index_rows, open_sqlite_schema_for_write,
+};
 use crate::translate::schema::SQLITE_TABLEID;
 use crate::translate::update::translate_update_for_schema_change;
 use crate::util::escape_sql_string_literal;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::{to_u32, CmpInsFlags, InsertFlags, Insn, RegisterOrLiteral};
 use crate::{LimboError, Result, TEMP_DB_ID};
+use compact_str::CompactString;
 
 /// Renames a table in every row of `sqlite_schema` of its database, in its
 /// row of `sqlite_sequence`, in the row of its AUTOINCREMENT backing table,
@@ -235,6 +240,40 @@ pub(super) fn emit_drop_column_rows(
     Ok(())
 }
 
+/// Stores the `CREATE TABLE` text of a table with its new constraint, and
+/// the row of the automatic index of a new UNIQUE constraint.
+pub(super) fn emit_add_constraint_rows(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    constraint: &AddConstraint<'_>,
+) -> Result<()> {
+    emit_update_of_table_sql(
+        program,
+        ctx,
+        constraint.namespace,
+        constraint.name,
+        constraint.table,
+        constraint.statement,
+    )?;
+    let Some(index) = constraint.automatic_index else {
+        return Ok(());
+    };
+    let resolver = ctx.resolver;
+    let namespace = NamespaceRef {
+        database_id: ctx.database_id,
+        id: constraint.namespace,
+    };
+    let sqlite_schema_cursor_id = ctx.sqlite_schema_cursor(program);
+    emit_automatic_index_rows(
+        program,
+        resolver,
+        sqlite_schema_cursor_id,
+        &resolver.mangle_name(namespace, constraint.table.name.as_str()),
+        &resolver.mangle_name(namespace, constraint.name),
+        std::slice::from_ref(index),
+    )
+}
+
 /// Emits a loop over every row of `sqlite_schema` of the database the
 /// statement changes. `func` gets the five columns of a row and then
 /// `arguments`, and gives the five columns to store in place of the row.
@@ -283,7 +322,7 @@ fn emit_rewrite_of_every_row(
         if database_uses_mvcc(ctx.connection, ctx.database_id) {
             program.emit_insn(Insn::Delete {
                 cursor_id,
-                table_name: SQLITE_TABLEID.to_string(),
+                table_name: SQLITE_TABLEID.into(),
                 is_part_of_update: true,
             });
         }
@@ -293,7 +332,7 @@ fn emit_rewrite_of_every_row(
             key_reg: rowid,
             record_reg: record,
             flag: InsertFlags(0),
-            table_name: written_table_name.to_string(),
+            table_name: written_table_name.into(),
         });
     });
 }
@@ -392,7 +431,7 @@ fn emit_rename_autoincrement_backing_table_entry(
         if database_uses_mvcc(connection, database_id) {
             program.emit_insn(Insn::Delete {
                 cursor_id,
-                table_name: SQLITE_TABLEID.to_string(),
+                table_name: SQLITE_TABLEID.into(),
                 is_part_of_update: true,
             });
         }
@@ -402,7 +441,7 @@ fn emit_rename_autoincrement_backing_table_entry(
             key_reg: rowid,
             record_reg,
             flag: crate::vdbe::insn::InsertFlags(0),
-            table_name: SQLITE_TABLEID.to_string(),
+            table_name: SQLITE_TABLEID.into(),
         });
 
         program.preassign_label_to_next_insn(continue_label);
@@ -436,7 +475,7 @@ fn emit_rename_sqlite_sequence_entry(
         .columns()
         .iter()
         .map(|col| col.affinity().aff_mask())
-        .collect::<String>();
+        .collect::<CompactString>();
 
     program.emit_insn(Insn::OpenWrite {
         cursor_id: seq_cursor_id,
@@ -493,7 +532,7 @@ fn emit_rename_sqlite_sequence_entry(
         if database_uses_mvcc(connection, database_id) {
             program.emit_insn(Insn::Delete {
                 cursor_id: seq_cursor_id,
-                table_name: crate::schema::SQLITE_SEQUENCE_TABLE_NAME.to_string(),
+                table_name: crate::schema::SQLITE_SEQUENCE_TABLE_NAME.into(),
                 is_part_of_update: true,
             });
         }
@@ -503,7 +542,7 @@ fn emit_rename_sqlite_sequence_entry(
             key_reg: rowid,
             record_reg,
             flag: crate::translate::insert::autoincrement_bookkeeping_insert_flags(),
-            table_name: crate::schema::SQLITE_SEQUENCE_TABLE_NAME.to_string(),
+            table_name: crate::schema::SQLITE_SEQUENCE_TABLE_NAME.into(),
         });
 
         program.preassign_label_to_next_insn(continue_loop_label);
@@ -526,7 +565,7 @@ fn emit_update_of_table_sql(
         id: namespace,
     };
     let stored_name = resolver.mangle_name(namespace, name);
-    let sql = table.to_sql_as(&resolver.mangle_name(namespace, table.name.as_str()));
+    let sql = table.stored_sql_as(&resolver.mangle_name(namespace, table.name.as_str()));
     emit_update_of_stored_sql(
         program,
         ctx,
@@ -560,11 +599,12 @@ fn emit_update_of_stored_sql(
         Some(tbl_name) => format!(", tbl_name = '{}'", escape_sql_string_literal(tbl_name)),
         None => String::new(),
     };
+    let name_collation = ctx.resolver.schema().ident_rules().collation().name();
     let update_stmt = format!(
         r#"
             UPDATE {schema_table}
             SET sql = '{escaped_sql}'{tbl_name_update}
-            WHERE name = '{escaped_name}' COLLATE NOCASE AND type = '{object_type}'
+            WHERE name = '{escaped_name}' COLLATE {name_collation} AND type = '{object_type}'
         "#,
     );
 
@@ -582,7 +622,7 @@ fn emit_update_of_stored_sql(
 
     translate_update_for_schema_change(
         update_ast,
-        ctx.resolver,
+        &ctx.resolver.fork_for_internal_statement(),
         program,
         ctx.connection,
         update.statement,

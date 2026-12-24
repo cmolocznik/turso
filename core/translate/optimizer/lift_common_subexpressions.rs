@@ -3,7 +3,7 @@ use crate::{turso_assert, turso_assert_greater_than};
 
 use crate::{
     translate::{
-        expr::{unwrap_parens, unwrap_parens_owned},
+        expr::{as_comparison, unwrap_parens, unwrap_parens_owned},
         plan::WhereTerm,
     },
     util::exprs_are_equivalent,
@@ -17,7 +17,7 @@ use super::AvailableIndexes;
 /// For `(a.x = 1 AND b.y = 2) OR (a.x = 2 AND b.y = 1)`, the planner
 /// can use `a.x IN (1, 2)` and `b.y IN (1, 2)` to search each table.
 /// The original `OR` remains because the new filters also accept `(1, 1)`.
-pub(crate) fn rewrite_or_terms(
+pub(super) fn rewrite_or_terms(
     where_clause: &mut Vec<WhereTerm>,
     available_indexes: &AvailableIndexes,
 ) -> Result<()> {
@@ -238,7 +238,7 @@ fn sole_indexed_column(
 /// The column can be on either side of `=`.
 /// The value must be a numeric, text, BLOB, or Boolean literal.
 fn column_literal_equality(expr: &Expr) -> Option<(&Expr, &Expr)> {
-    let Expr::Binary(lhs, Operator::Equals, rhs) = unwrap_parens(expr).ok()? else {
+    let (lhs, Operator::Equals, rhs) = as_comparison(unwrap_parens(expr).ok()?)? else {
         return None;
     };
 

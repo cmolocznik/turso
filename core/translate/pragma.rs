@@ -13,6 +13,7 @@ use super::foreign_key_check::translate_foreign_key_check;
 use super::integrity_check::{
     translate_integrity_check, translate_quick_check, MAX_INTEGRITY_CHECK_ERRORS,
 };
+use crate::connection::CompiledSetting;
 use crate::function::Func;
 use crate::namespace::{mangle_name, NamespaceId, NamespaceRef};
 use crate::pragma::pragma_for;
@@ -81,8 +82,12 @@ fn display_table_list_name(database_id: usize, name: &str) -> String {
     }
 }
 
-fn normalize_table_pragma_lookup_name(database_id: usize, name: &str) -> String {
-    let normalized = normalize_ident(name);
+fn normalize_table_pragma_lookup_name(
+    rules: &dyn crate::schema::ident::IdentRules,
+    database_id: usize,
+    name: &str,
+) -> String {
+    let normalized = normalize_ident(rules, name);
     if (database_id == crate::TEMP_DB_ID
         && (normalized.eq_ignore_ascii_case(crate::schema::TEMP_SCHEMA_TABLE_NAME)
             || normalized.eq_ignore_ascii_case(crate::schema::TEMP_SCHEMA_TABLE_NAME_ALT)))
@@ -123,7 +128,8 @@ fn resolve_index_pragma_namespace(
     }
 
     let has_index = |schema: &Schema, namespace: NamespaceId, name: &str| {
-        !matches!(find_index_by_name(schema, namespace, name), Ok(None))
+        let typer = resolver.catalog.typer_if_any();
+        !matches!(find_index_by_name(schema, namespace, name, typer), Ok(None))
     };
     let namespace = resolver.resolve_unqualified_existing(index_name, has_index)?;
     if resolver.with_schema(namespace.database_id, |schema| {
@@ -176,7 +182,8 @@ fn emit_table_list_rows_for_schema(
     };
 
     if let Some(filter_name) = filter_name {
-        let lookup_name = normalize_table_pragma_lookup_name(database_id, filter_name);
+        let lookup_name =
+            normalize_table_pragma_lookup_name(schema.ident_rules(), database_id, filter_name);
         if let Some(table) = schema.get_table(namespace, &lookup_name) {
             let (wr, strict) = match table.btree() {
                 Some(bt) => (!bt.has_rowid, bt.is_strict),
@@ -239,7 +246,7 @@ fn parse_pragma_name(name: &str) -> Option<PragmaName> {
     None
 }
 
-pub fn translate_pragma(
+pub(super) fn translate_pragma(
     resolver: &Resolver,
     name: &ast::QualifiedName,
     body: Option<ast::PragmaBody>,
@@ -264,7 +271,6 @@ pub fn translate_pragma(
     };
 
     let schema_was_explicit = name.namespace.is_some();
-    let query_only = connection.get_query_only();
 
     let mode = match body {
         None => query_pragma(
@@ -314,16 +320,11 @@ pub fn translate_pragma(
     match mode {
         TransactionMode::None => {}
         TransactionMode::Read => {
-            let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-            program.begin_read_on_database(database_id, schema_cookie)?;
+            program.begin_read_on_database(database_id, resolver)?;
             program.begin_read_operation()?;
         }
         TransactionMode::Write => {
-            if query_only {
-                bail_parse_error!("Cannot execute write statement in query_only mode")
-            }
-            let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-            program.begin_write_on_database(database_id, schema_cookie)?;
+            program.begin_write_on_database(database_id, resolver)?;
             program.begin_write_operation()?;
         }
         TransactionMode::Concurrent => {
@@ -334,7 +335,7 @@ pub fn translate_pragma(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn update_pragma(
     pragma: PragmaName,
     resolver: &Resolver,
@@ -346,26 +347,9 @@ fn update_pragma(
     program: &mut ProgramBuilder,
 ) -> crate::Result<TransactionMode> {
     let database_id = namespace.database_id;
-    let parse_pragma_enabled = |expr: &ast::Expr| -> bool {
-        if let Expr::Literal(Literal::Numeric(n)) = expr {
-            return !matches!(n.as_str(), "0");
-        };
-        let name_bytes = match expr {
-            Expr::Literal(Literal::Keyword(name)) => name.as_bytes(),
-            Expr::Name(name) | Expr::Id(name) => name.as_str().as_bytes(),
-            _ => "".as_bytes(),
-        };
-        match_ignore_ascii_case!(match name_bytes {
-            b"ON" | b"TRUE" | b"YES" | b"1" => true,
-            _ => false,
-        })
-    };
     match pragma {
         PragmaName::ApplicationId => {
-            let data = parse_signed_number(&value)?;
-            let Some(app_id_value) = pragma_int_value(&value, &data) else {
-                bail_parse_error!("expected integer, got {:?}", data);
-            };
+            let app_id_value = pragma_int_value(&value);
 
             program.emit_insn(Insn::SetCookie {
                 db: database_id,
@@ -376,10 +360,7 @@ fn update_pragma(
             Ok(TransactionMode::Write)
         }
         PragmaName::BusyTimeout => {
-            let data = parse_signed_number(&value)?;
-            let Some(busy_timeout_ms) = pragma_int_value(&value, &data) else {
-                bail_parse_error!("expected integer, got {:?}", data);
-            };
+            let busy_timeout_ms = pragma_int_value(&value);
             let busy_timeout_ms = busy_timeout_ms.max(0);
             connection.set_busy_timeout(std::time::Duration::from_millis(busy_timeout_ms as u64));
             // Like SQLite, the setter also returns the new busy timeout.
@@ -395,15 +376,16 @@ fn update_pragma(
             )
         }
         PragmaName::CacheSize => {
-            let data = parse_signed_number(&value)?;
-            let Some(cache_size) = pragma_int_value(&value, &data) else {
-                bail_parse_error!("Invalid value for cache size pragma");
-            };
+            let cache_size = pragma_int_value(&value);
             update_cache_size(i64::from(cache_size), pager, connection)?;
             Ok(TransactionMode::None)
         }
         PragmaName::CacheSpill => {
-            let enabled = parse_pragma_enabled(&value);
+            // In SQLite the value can also be a size. A text that is not a
+            // boolean word and does not start with a digit enables the spill,
+            // except a size of zero.
+            let text = pragma_value_text(&value);
+            let enabled = pragma_boolean(&text, pragma_int32(&text) != Some(0));
             connection.get_pager().set_spill_enabled(enabled);
             connection.bump_prepare_context_generation();
             Ok(TransactionMode::None)
@@ -456,22 +438,19 @@ fn update_pragma(
         }
         PragmaName::FullColumnNames => {
             let enabled = parse_pragma_enabled(&value);
-            connection.set_full_column_names(enabled);
+            connection.set_pragma_flag(program, CompiledSetting::FullColumnNames, enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::ShortColumnNames => {
             let enabled = parse_pragma_enabled(&value);
-            connection.set_short_column_names(enabled);
+            connection.set_pragma_flag(program, CompiledSetting::ShortColumnNames, enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::LegacyFileFormat | PragmaName::EmptyResultCallbacks => {
             Ok(TransactionMode::None)
         }
         PragmaName::WalAutocheckpoint => {
-            let data = parse_signed_number(&value)?;
-            let Some(frames) = pragma_int_value(&value, &data) else {
-                bail_parse_error!("expected integer, got {:?}", data);
-            };
+            let frames = pragma_int_value(&value);
             let frames = u32::try_from(frames).unwrap_or(0);
             connection.set_wal_autocheckpoint(frames);
             query_pragma(
@@ -525,10 +504,7 @@ fn update_pragma(
             Ok(TransactionMode::Read)
         }
         PragmaName::UserVersion => {
-            let data = parse_signed_number(&value)?;
-            let Some(version_value) = pragma_int_value(&value, &data) else {
-                bail_parse_error!("expected integer, got {:?}", data);
-            };
+            let version_value = pragma_int_value(&value);
 
             program.emit_insn(Insn::SetCookie {
                 db: database_id,
@@ -557,10 +533,7 @@ fn update_pragma(
             unreachable!();
         }
         PragmaName::PageSize => {
-            let data = parse_signed_number(&value)?;
-            let Some(page_size) = pragma_int_value(&value, &data) else {
-                bail_parse_error!("Invalid value for page size pragma");
-            };
+            let page_size = pragma_int_value(&value);
             // A negative size is invalid, so it reads as 0 like an out-of-range one.
             update_page_size(
                 connection,
@@ -797,33 +770,33 @@ fn update_pragma(
         PragmaName::ForeignKeys => {
             if connection.get_auto_commit() {
                 let enabled = parse_pragma_enabled(&value);
-                connection.set_foreign_keys_enabled(enabled);
+                connection.set_pragma_flag(program, CompiledSetting::ForeignKeys, enabled);
             }
             Ok(TransactionMode::None)
         }
         PragmaName::IAmADummy | PragmaName::RequireWhere => {
             let enabled = parse_pragma_enabled(&value);
-            connection.set_dml_require_where(enabled);
+            connection.set_pragma_flag(program, CompiledSetting::RequireWhere, enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::CountChanges => {
             let enabled = parse_pragma_enabled(&value);
-            connection.set_count_changes(enabled);
+            connection.set_pragma_flag(program, CompiledSetting::CountChanges, enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::DeferForeignKeys => {
             let enabled = parse_pragma_enabled(&value);
-            connection.set_defer_foreign_keys(enabled);
+            connection.set_pragma_flag(program, CompiledSetting::DeferForeignKeys, enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::IgnoreCheckConstraints => {
             let enabled = parse_pragma_enabled(&value);
-            connection.set_check_constraints_ignored(enabled);
+            connection.set_pragma_flag(program, CompiledSetting::IgnoreCheckConstraints, enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::AutomaticIndex => {
             let enabled = parse_pragma_enabled(&value);
-            connection.set_automatic_index(enabled);
+            connection.set_pragma_flag(program, CompiledSetting::AutomaticIndex, enabled);
             Ok(TransactionMode::None)
         }
         #[cfg(target_vendor = "apple")]
@@ -908,7 +881,7 @@ fn update_pragma(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn query_pragma(
     pragma: PragmaName,
     resolver: &Resolver,
@@ -920,7 +893,6 @@ fn query_pragma(
     program: &mut ProgramBuilder,
 ) -> crate::Result<TransactionMode> {
     let database_id = namespace.database_id;
-    let schema = resolver.schema();
     let register = program.alloc_register();
     match pragma {
         PragmaName::ApplicationId => {
@@ -1038,7 +1010,7 @@ fn query_pragma(
                 .is_none_or(|mv_store| mv_store.uses_passive_checkpoint());
             let mode = match value {
                 Some(ast::Expr::Name(name)) => {
-                    let mode_name = normalize_ident(name.as_str());
+                    let mode_name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
                     let mode = CheckpointMode::from_str(&mode_name).map_err(|e| {
                         LimboError::ParseError(format!("Unknown Checkpoint Mode: {e}"))
                     })?;
@@ -1171,7 +1143,10 @@ fn query_pragma(
         }
         PragmaName::IndexInfo => {
             let index_name = match value {
-                Some(ast::Expr::Name(name)) => Some(normalize_ident(name.as_str())),
+                Some(ast::Expr::Name(name)) => Some(normalize_ident(
+                    resolver.schema().ident_rules(),
+                    name.as_str(),
+                )),
                 _ => None,
             };
 
@@ -1191,6 +1166,7 @@ fn query_pragma(
                         schema,
                         index_namespace.id,
                         &index_name,
+                        resolver.catalog.typer_if_any(),
                     )? {
                         for (seqno, col) in index.columns.iter().enumerate() {
                             program.emit_int(seqno as i64, base_reg);
@@ -1210,7 +1186,10 @@ fn query_pragma(
         }
         PragmaName::IndexXinfo => {
             let index_name = match value {
-                Some(ast::Expr::Name(name)) => Some(normalize_ident(name.as_str())),
+                Some(ast::Expr::Name(name)) => Some(normalize_ident(
+                    resolver.schema().ident_rules(),
+                    name.as_str(),
+                )),
                 _ => None,
             };
 
@@ -1230,6 +1209,7 @@ fn query_pragma(
                         schema,
                         index_namespace.id,
                         &index_name,
+                        resolver.catalog.typer_if_any(),
                     )? {
                         for (seqno, col) in index.columns.iter().enumerate() {
                             let desc = matches!(col.order, ast::SortOrder::Desc);
@@ -1265,10 +1245,7 @@ fn query_pragma(
                             for (seqno, (pos, col)) in (index.columns.len()..).zip(other_columns) {
                                 program.emit_int(seqno as i64, base_reg);
                                 program.emit_int(pos as i64, base_reg + 1);
-                                program.emit_string8(
-                                    col.name.clone().unwrap_or_default(),
-                                    base_reg + 2,
-                                );
+                                program.emit_string8(col.name.clone(), base_reg + 2);
                                 program.emit_int(0, base_reg + 3);
                                 program.emit_string8("BINARY".to_string(), base_reg + 4);
                                 program.emit_int(0, base_reg + 5);
@@ -1288,7 +1265,10 @@ fn query_pragma(
         }
         PragmaName::IndexList => {
             let table_name = match value {
-                Some(ast::Expr::Name(name)) => Some(normalize_ident(name.as_str())),
+                Some(ast::Expr::Name(name)) => Some(normalize_ident(
+                    resolver.schema().ident_rules(),
+                    name.as_str(),
+                )),
                 _ => None,
             };
 
@@ -1307,7 +1287,10 @@ fn query_pragma(
                     if let Some(table) = schema.get_table(table_namespace.id, &table_name) {
                         let btree = table.btree();
                         let without_rowid_pk_index = match &btree {
-                            Some(bt) => without_rowid_primary_key_index(bt)?,
+                            Some(bt) => without_rowid_primary_key_index(
+                                bt,
+                                resolver.catalog.typer_if_any(),
+                            )?,
                             None => None,
                         };
 
@@ -1420,8 +1403,7 @@ fn query_pragma(
                             // name as the foreign key wrote it.
                             let from = table
                                 .get_column(child_column)
-                                .and_then(|(_, column)| column.name.as_deref())
-                                .unwrap_or(child_column);
+                                .map_or(child_column.as_str(), |(_, column)| column.name.as_str());
                             program.emit_string8(from.to_owned(), base_reg + 3);
                             // A foreign key that names no parent column refers to the
                             // primary key of the parent. SQLite reports NULL in "to" for it.
@@ -1454,7 +1436,10 @@ fn query_pragma(
         }
         PragmaName::TableList => {
             let name = match value {
-                Some(ast::Expr::Name(name)) => Some(normalize_ident(name.as_str())),
+                Some(ast::Expr::Name(name)) => Some(normalize_ident(
+                    resolver.schema().ident_rules(),
+                    name.as_str(),
+                )),
                 _ => None,
             };
 
@@ -1494,7 +1479,10 @@ fn query_pragma(
         }
         PragmaName::TableInfo => {
             let name = match value {
-                Some(ast::Expr::Name(name)) => Some(normalize_ident(name.as_str())),
+                Some(ast::Expr::Name(name)) => Some(normalize_ident(
+                    resolver.schema().ident_rules(),
+                    name.as_str(),
+                )),
                 _ => None,
             };
 
@@ -1508,8 +1496,11 @@ fn query_pragma(
                     schema_was_explicit,
                     &name,
                 )?;
-                let lookup_name =
-                    normalize_table_pragma_lookup_name(table_namespace.database_id, &name);
+                let lookup_name = normalize_table_pragma_lookup_name(
+                    resolver.schema().ident_rules(),
+                    table_namespace.database_id,
+                    &name,
+                );
                 resolver.with_schema(table_namespace.database_id, |db_schema| -> Result<()> {
                     if let Some(table) = db_schema.get_table(table_namespace.id, &lookup_name) {
                         let primary_key_columns = match table.as_ref() {
@@ -1559,7 +1550,10 @@ fn query_pragma(
         }
         PragmaName::TableXinfo => {
             let name = match value {
-                Some(ast::Expr::Name(name)) => Some(normalize_ident(name.as_str())),
+                Some(ast::Expr::Name(name)) => Some(normalize_ident(
+                    resolver.schema().ident_rules(),
+                    name.as_str(),
+                )),
                 _ => None,
             };
 
@@ -1573,8 +1567,11 @@ fn query_pragma(
                     schema_was_explicit,
                     &name,
                 )?;
-                let lookup_name =
-                    normalize_table_pragma_lookup_name(table_namespace.database_id, &name);
+                let lookup_name = normalize_table_pragma_lookup_name(
+                    resolver.schema().ident_rules(),
+                    table_namespace.database_id,
+                    &name,
+                );
                 resolver.with_schema(table_namespace.database_id, |db_schema| -> Result<()> {
                     if let Some(table) = db_schema.get_table(table_namespace.id, &lookup_name) {
                         let primary_key_columns = match table.as_ref() {
@@ -1729,34 +1726,8 @@ fn query_pragma(
         }
         PragmaName::QueryOnly => {
             if let Some(value_expr) = value {
-                let is_query_only = match value_expr {
-                    ast::Expr::Literal(Literal::Numeric(i)) => i
-                        .parse::<i64>()
-                        .map(|v| v != 0)
-                        .or_else(|_| i.parse::<f64>().map(|v| v != 0.0))
-                        .map_err(|_| {
-                            LimboError::ParseError(format!(
-                                "Invalid numeric value for PRAGMA query_only: {i}"
-                            ))
-                        })?,
-                    ast::Expr::Literal(Literal::String(..)) | ast::Expr::Name(..) => {
-                        let s = match &value_expr {
-                            ast::Expr::Literal(Literal::String(s)) => s.as_bytes(),
-                            ast::Expr::Name(n) => n.as_str().as_bytes(),
-                            _ => unreachable!(),
-                        };
-                        match_ignore_ascii_case!(match s {
-                            b"1" | b"on" | b"true" => true,
-                            _ => false,
-                        })
-                    }
-                    _ => {
-                        return Err(LimboError::ParseError(format!(
-                            "Invalid value for PRAGMA query_only: {value_expr:?}"
-                        )));
-                    }
-                };
-                connection.set_query_only(is_query_only);
+                let is_query_only = parse_pragma_enabled(&value_expr);
+                connection.set_pragma_flag(program, CompiledSetting::QueryOnly, is_query_only);
                 return Ok(TransactionMode::None);
             };
 
@@ -1942,70 +1913,14 @@ fn query_pragma(
         }
         PragmaName::ListTypes => {
             let base_reg = register;
-            program.alloc_registers(6); // 7 total (1 already allocated)
+            program.alloc_registers(5); // 6 total (1 already allocated)
 
-            // Built-in types: NULL parent, encode, coerce, decode, default, operators
+            // One row for each built-in STRICT type, with NULL in the parent, encode,
+            // coerce, default and operators columns.
             for builtin in &["INTEGER", "REAL", "TEXT", "BLOB", "ANY"] {
                 program.emit_string8(builtin.to_string(), base_reg);
-                program.emit_null(base_reg + 1, Some(base_reg + 6));
-                program.emit_result_row(base_reg, 7);
-            }
-
-            // Custom types from the type registry are only shown when strict mode is enabled
-            // Custom types are always shown since strict mode is always enabled
-            {
-                // Skip aliases where key != canonical name
-                let mut type_names: Vec<_> = schema
-                    .type_registry
-                    .iter()
-                    .filter(|(key, td)| *key == &td.name.to_lowercase())
-                    .map(|(key, _)| key)
-                    .collect();
-                type_names.sort();
-                for type_name in type_names {
-                    let type_def = &schema.type_registry[type_name];
-                    let display_name = if type_def.params().is_empty() {
-                        type_def.name.clone()
-                    } else {
-                        let params: Vec<String> = type_def
-                            .params()
-                            .iter()
-                            .map(|p| match &p.ty {
-                                Some(ty) => format!("{} {}", p.name, ty),
-                                None => p.name.clone(),
-                            })
-                            .collect();
-                        format!("{}({})", type_def.name, params.join(", "))
-                    };
-                    program.emit_string8(display_name, base_reg);
-                    program.emit_string8(type_def.base().to_string(), base_reg + 1);
-                    let clauses = [
-                        type_def.encode().map(ToString::to_string),
-                        type_def.coerce().map(ToString::to_string),
-                        type_def.decode().map(ToString::to_string),
-                        type_def.default_expr().map(ToString::to_string),
-                    ];
-                    for (i, clause) in clauses.into_iter().enumerate() {
-                        match clause {
-                            Some(text) => program.emit_string8(text, base_reg + 2 + i),
-                            None => program.emit_null(base_reg + 2 + i, None),
-                        }
-                    }
-                    if type_def.operators().is_empty() {
-                        program.emit_null(base_reg + 6, None);
-                    } else {
-                        let ops: Vec<String> = type_def
-                            .operators()
-                            .iter()
-                            .map(|op| match &op.func_name {
-                                Some(f) => format!("'{}' {}", op.op, f),
-                                None => format!("'{}'", op.op),
-                            })
-                            .collect();
-                        program.emit_string8(ops.join(", "), base_reg + 6);
-                    }
-                    program.emit_result_row(base_reg, 7);
-                }
+                program.emit_null(base_reg + 1, Some(base_reg + 5));
+                program.emit_result_row(base_reg, 6);
             }
 
             let pragma_meta = pragma_for(&pragma);
@@ -2017,29 +1932,98 @@ fn query_pragma(
     }
 }
 
+/// Reads the value of a flag pragma: on or off.
+fn parse_pragma_enabled(expr: &Expr) -> bool {
+    pragma_boolean(&pragma_value_text(expr), false)
+}
+
+/// Reads the value of an integer pragma as sqlite3Atoi() of SQLite does: a
+/// value that is not an integer of 32 bits reads as 0, also a word.
+fn pragma_int_value(expr: &Expr) -> i32 {
+    pragma_int32(&pragma_value_text(expr)).unwrap_or(0)
+}
+
+/// The text of a pragma value as SQLite passes it to a pragma: a plus sign is
+/// not part of it, and a minus sign is.
+fn pragma_value_text(expr: &Expr) -> std::borrow::Cow<'_, str> {
+    match expr {
+        Expr::Literal(Literal::Numeric(text) | Literal::Keyword(text)) => text.as_str().into(),
+        Expr::Name(name) | Expr::Id(name) => name.as_str().into(),
+        Expr::Unary(ast::UnaryOperator::Positive, operand) => pragma_value_text(operand),
+        Expr::Unary(ast::UnaryOperator::Negative, operand) => {
+            format!("-{}", pragma_value_text(operand)).into()
+        }
+        _ => unreachable!("the parser builds no such pragma value: {expr:?}"),
+    }
+}
+
+/// sqlite3GetBoolean() of SQLite. A text that starts with a digit is an
+/// integer, of which SQLite keeps the low 8 bits, so 256 is false; SQLite 3.54
+/// removed that step. Of the other texts on, yes and true are true, and off,
+/// no and false are false. Each other text has the value `default`.
+fn pragma_boolean(text: &str, default: bool) -> bool {
+    if text.starts_with(|c: char| c.is_ascii_digit()) {
+        return pragma_int32(text).unwrap_or(0) as u8 != 0;
+    }
+    match_ignore_ascii_case!(match text.as_bytes() {
+        b"on" | b"yes" | b"true" => true,
+        b"off" | b"no" | b"false" => false,
+        _ => default,
+    })
+}
+
+/// sqlite3GetInt32() of SQLite: the integer at the start of `text`, if there
+/// is one and it fits in 32 bits. The text after the integer is ignored, so
+/// `8.192e3` is 8, and `-0x10` is 0 because only a text without a sign can be
+/// hexadecimal.
+fn pragma_int32(text: &str) -> Option<i32> {
+    let leading = |digits: &str, radix: u32| -> usize {
+        digits
+            .find(|c: char| !c.is_digit(radix))
+            .unwrap_or(digits.len())
+    };
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    if digits.len() == text.len() {
+        let hex = text
+            .strip_prefix("0x")
+            .or_else(|| text.strip_prefix("0X"))
+            .filter(|hex| hex.starts_with(|c: char| c.is_ascii_hexdigit()));
+        if let Some(hex) = hex {
+            return i32::from_str_radix(&hex[..leading(hex, 16)], 16).ok();
+        }
+    }
+    if !digits.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let value: i64 = digits[..leading(digits, 10)].parse().ok()?;
+    i32::try_from(if negative { -value } else { value }).ok()
+}
+
 fn find_index_or_without_rowid_primary_key(
     schema: &Schema,
     namespace: NamespaceId,
     name: &str,
+    typer: Option<&dyn crate::dialect::DialectTyper>,
 ) -> Result<Option<Arc<Index>>> {
-    if let Some(index) = find_index_by_name(schema, namespace, name)? {
+    if let Some(index) = find_index_by_name(schema, namespace, name, typer)? {
         return Ok(Some(index));
     }
     let Some(table) = schema.get_btree_table(namespace, name) else {
         return Ok(None);
     };
-    Ok(without_rowid_primary_key_index(&table)?.map(Arc::new))
+    Ok(without_rowid_primary_key_index(&table, typer)?.map(Arc::new))
 }
 
 fn find_index_by_name(
     schema: &Schema,
     namespace: NamespaceId,
     index_name: &str,
+    typer: Option<&dyn crate::dialect::DialectTyper>,
 ) -> Result<Option<Arc<Index>>> {
-    if let Some(index) = schema
-        .indexes(namespace)
-        .find(|idx| idx.name.eq_ignore_ascii_case(index_name))
-    {
+    if let Some(index) = schema.get_index_by_name(namespace, index_name) {
         return Ok(Some(index.clone()));
     }
     let Some(table) = index_name
@@ -2049,10 +2033,13 @@ fn find_index_by_name(
     else {
         return Ok(None);
     };
-    Ok(without_rowid_primary_key_index(&table)?.map(Arc::new))
+    Ok(without_rowid_primary_key_index(&table, typer)?.map(Arc::new))
 }
 
-fn without_rowid_primary_key_index(table: &BTreeTable) -> Result<Option<Index>> {
+fn without_rowid_primary_key_index(
+    table: &BTreeTable,
+    typer: Option<&dyn crate::dialect::DialectTyper>,
+) -> Result<Option<Index>> {
     if table.has_rowid {
         return Ok(None);
     }
@@ -2062,7 +2049,7 @@ fn without_rowid_primary_key_index(table: &BTreeTable) -> Result<Option<Index>> 
         (
             format!(
                 "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{}_1",
-                table.name.to_ascii_lowercase()
+                table.name.key()
             ),
             table.root_page,
         ),
@@ -2070,6 +2057,7 @@ fn without_rowid_primary_key_index(table: &BTreeTable) -> Result<Option<Index>> 
         primary_key.and_then(|us| us.conflict_clause),
         primary_key.map_or(&[], |us| us.columns.as_slice()),
         primary_key.and_then(|us| us.constraint_name.clone()),
+        typer,
     )?;
     Ok(Some(index))
 }
@@ -2091,7 +2079,7 @@ fn column_pk_index(
     column: &crate::schema::Column,
     primary_key_columns: &[(String, crate::ast::SortOrder)],
 ) -> Option<usize> {
-    let name = column.name.as_deref()?;
+    let name = column.name.as_str();
     primary_key_columns
         .iter()
         .position(|(pk_name, _)| name.eq_ignore_ascii_case(pk_name))
@@ -2141,7 +2129,7 @@ fn emit_columns_for_table_info(
         cid += 1;
 
         // name
-        program.emit_string8(column.name.clone().unwrap_or_default(), base_reg + 1);
+        program.emit_string8(column.name.clone(), base_reg + 1);
 
         // type
         program.emit_string8(column.declared_type(), base_reg + 2);
@@ -2183,34 +2171,6 @@ fn emit_columns_for_table_info(
 
         program.emit_result_row(base_reg, 6 + if extended { 1 } else { 0 });
     }
-}
-
-/// Reads the value of an integer PRAGMA the way SQLite's `sqlite3Atoi` does:
-/// only the leading digits of a float literal count, so `8.192e3` is 8, and a
-/// value outside the 32-bit range reads as 0. Returns `None` for a value that
-/// is not a number.
-fn pragma_int_value(expr: &ast::Expr, data: &Value) -> Option<i32> {
-    let value = match data {
-        Value::Numeric(Numeric::Integer(i)) => *i,
-        Value::Numeric(Numeric::Float(_)) => {
-            let (negative, literal) = match expr {
-                Expr::Unary(ast::UnaryOperator::Negative, inner) => (true, inner.as_ref()),
-                Expr::Unary(_, inner) => (false, inner.as_ref()),
-                literal => (false, literal),
-            };
-            let Expr::Literal(Literal::Numeric(digits)) = literal else {
-                return None;
-            };
-            let leading = crate::numeric::str_to_i64(digits).unwrap_or(0);
-            if negative {
-                leading.checked_neg().unwrap_or(0)
-            } else {
-                leading
-            }
-        }
-        _ => return None,
-    };
-    Some(i32::try_from(value).unwrap_or(0))
 }
 
 fn update_cache_size(

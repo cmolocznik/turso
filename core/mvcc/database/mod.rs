@@ -5587,6 +5587,11 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     #[cfg(any(test, feature = "test_helper"))]
     #[doc(hidden)]
     pub before_cursor_write_hook: std::sync::Mutex<Option<CursorWriteHook>>,
+    /// Test seam: lets a passive GC drop an index's copies under open snapshots, as it does a
+    /// table's (see `gc_index_chain_now`).
+    #[cfg(any(test, feature = "test_helper"))]
+    #[doc(hidden)]
+    pub index_copies_drop_under_snapshots: AtomicBool,
     /// The timestamp of the last committed schema change.
     /// Schema changes always cause a [SchemaUpdated] error.
     last_committed_schema_change_ts: AtomicU64,
@@ -5787,6 +5792,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             publish_hook: std::sync::Mutex::new(None),
             #[cfg(any(test, feature = "test_helper"))]
             before_cursor_write_hook: std::sync::Mutex::new(None),
+            #[cfg(any(test, feature = "test_helper"))]
+            index_copies_drop_under_snapshots: AtomicBool::new(false),
             blocking_checkpoint_lock: Arc::new(TursoRwLock::new()),
             checkpoint_publish_in_progress: AtomicBool::new(false),
             schema_generation: AtomicU64::new(0),
@@ -9947,10 +9954,23 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     /// [`Self::gc_chain_now`] for an index chain. Its lone current copy is dropped only while no
-    /// snapshot is open, as Truncate does: an index read under an open snapshot has missed
-    /// entries whose copies were still present while the open-snapshot drop unlinked emptied index
-    /// slots beside it (vector staging, a covering-index count of 0 over 64 committed rows).
-    /// Containment only: the read path that misses them is not found yet.
+    /// snapshot is open, as Truncate does, because an index cursor reads that copy.
+    ///
+    /// A table cursor takes a row its B-tree covers from the B-tree (`ChainView::BtreeCovers`), so
+    /// it never stands on a copy the open-snapshot drop may take. `view_of_versions` gives that
+    /// answer for rowids alone: an index cursor stands on the copy itself. Dropped under it, the
+    /// entry has no record any more. `Column` then reads NULL, and `IdxGT` and its like take the
+    /// missing record for the end of the index and end the loop, so every entry after it is missed
+    /// though the copies of those are all there. A delete through the cursor finds no copy to end
+    /// and writes no tombstone, so the entry stays in the B-tree.
+    ///
+    /// `tests/integration/mvcc/passive_drop.rs` shows both with the drop put back. That this is
+    /// also what vector staging met on 2026-11-13, a covering-index count of 0 beside 64 entries
+    /// just committed, is inferred: the symptom is the same, but it takes an older covered entry
+    /// ahead of the 64, and the statement of that day is not known.
+    ///
+    /// Before an index's copies drop under open snapshots again, an index cursor has to take a
+    /// covered entry from the B-tree too.
     pub(crate) fn gc_index_chain_now(
         &self,
         versions: &mut RowVersionChain<A>,
@@ -9963,8 +9983,19 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             lwm,
             ckpt_max,
             min_reader_mark,
-            false,
+            self.index_copies_drop_under_snapshots(),
         )
+    }
+
+    #[cfg(any(test, feature = "test_helper"))]
+    fn index_copies_drop_under_snapshots(&self) -> bool {
+        self.index_copies_drop_under_snapshots
+            .load(Ordering::Relaxed)
+    }
+
+    #[cfg(not(any(test, feature = "test_helper")))]
+    fn index_copies_drop_under_snapshots(&self) -> bool {
+        false
     }
 
     fn gc_chain_at_floor(

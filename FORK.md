@@ -901,6 +901,26 @@ two transactions that write the row. Both seen failing without the change, with 
 the new version does not say that the B-tree has the row, an upsert followed by a DELETE brings the
 row back at the next checkpoint, and the first test fails.
 
+### Why an index's copies stay in the version store while a snapshot is open
+2026-12-24, on branch `missread-fix`, in the commit that adds this entry (audit A-1354). No
+behaviour changed. `core/mvcc/database/mod.rs` (`gc_index_chain_now`).
+Why: since `d25ad92b24` (2026-11-12) a passive GC drops the copies of rows that every open
+transaction has in its B-tree. `c42b086d87` (2026-11-13) took indexes out of that again, after
+vector staging's covering-index count had read 0 for 64 entries just committed, whose copies were
+all in the store; the read that missed them was not found.
+What was found: an index cursor stands on the copy of an entry that its B-tree covers too, where a
+table cursor takes the row from the B-tree. If the drop takes the copy between two instructions, the
+entry has no record, and `IdxGT` takes that for the end of the index: every entry after it is
+missed, with its copy still in the store. In the same way `Column` reads NULL, and a delete writes
+no tombstone, so the entry of a deleted row stays in the B-tree. The cause is shown by reproduction,
+on the parent of `c42b086d87` and with the drop put back on this tree, so upstream's rewrite of the
+cursor (`0d4c78b480`) did not end it. That it was the case of 2026-11-13 is inferred: the symptom is
+the same, but it takes an older covered entry ahead of the 64, and the statement of that day is not
+known. Until an index cursor takes covered entries from the B-tree, the copies have to stay.
+Tests: `tests/integration/mvcc/passive_drop.rs`, with a passive checkpoint before every instruction
+of the count: whole as it is, and 0 with the drop put back by a test seam, which only these tests
+set; and the entry that a delete leaves behind.
+
 ## Additions
 
 ### Background checkpoint (`PRAGMA mvcc_background_checkpoint`)

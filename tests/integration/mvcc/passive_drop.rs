@@ -205,3 +205,95 @@ fn one_of_two_writes_over_a_copy_dropped_meanwhile_wins() {
     }
     assert!(dropped > 0);
 }
+
+/// Sixty-four entries committed after the checkpoint, behind the covered ones with the same `p`.
+const NEW_ENTRIES: &[&str] =
+    &["INSERT INTO t SELECT value, 7, value, 'n' FROM generate_series(100, 163)"];
+
+/// Counts the entries with `p = 7` once for each instruction of the count, with the copies dropped
+/// before that instruction. Returns the counts, and how often the version store kept a copy of all
+/// 64 new entries while the count left out some of them.
+fn counts_with_a_drop_before_each_instruction(drop_index_copies: bool) -> (Vec<i64>, usize) {
+    let (mut counts, mut missed_beside_copies) = (Vec::new(), 0);
+    for at in 0.. {
+        let (db, conn) = covered_rows(NEW_ENTRIES);
+        let store = db.get_mvcc_store();
+        store
+            .index_copies_drop_under_snapshots
+            .store(drop_index_copies, Ordering::SeqCst);
+        let ran = Arc::new(AtomicUsize::new(0));
+        let handler = {
+            let (db, ran) = (Arc::downgrade(&db), ran.clone());
+            move || {
+                if ran.fetch_add(1, Ordering::SeqCst) == at {
+                    drop_copies(&db.upgrade().unwrap());
+                }
+                false
+            }
+        };
+        conn.set_progress_handler(1, Some(Box::new(handler)));
+        let count: Vec<(i64,)> = conn.exec_rows("SELECT count(*) FROM t INDEXED BY tp WHERE p = 7");
+        conn.set_progress_handler(0, None);
+        if ran.load(Ordering::SeqCst) <= at {
+            return (counts, missed_beside_copies);
+        }
+        let of_the_table: Vec<(i64,)> =
+            conn.exec_rows("SELECT count(*) FROM t NOT INDEXED WHERE p = 7");
+        assert_eq!(of_the_table, [(66,)], "the table has them all");
+        if count[0].0 < 64 && store.debug_gc_snapshot().index_versions >= 64 {
+            missed_beside_copies += 1;
+        }
+        counts.push(count[0].0);
+    }
+    unreachable!()
+}
+
+/// An index's copies stay under open snapshots, so no moment of a checkpoint changes a count.
+#[test]
+fn an_index_count_is_whole_whenever_a_passive_checkpoint_runs() {
+    let (counts, _) = counts_with_a_drop_before_each_instruction(false);
+    assert!(counts.len() > 64 * 2, "{} instructions", counts.len());
+    assert!(counts.iter().all(|count| *count == 66), "{counts:?}");
+}
+
+/// Why an index's copies stay (`MvStore::gc_index_chain_now`), with their drop put back: the
+/// cursor stands on the copy of the first covered entry, the drop takes it, and the next `IdxGT`
+/// finds no record and ends the loop. The count is 0, and all 64 new entries have their copies.
+///
+/// This shows a fault that only the test seam lets happen. An index cursor that takes covered
+/// entries from the B-tree turns it into the test above.
+#[test]
+fn an_index_count_ends_at_a_dropped_copy_if_index_copies_drop_under_snapshots() {
+    let (counts, missed_beside_copies) = counts_with_a_drop_before_each_instruction(true);
+    assert!(counts.contains(&0), "{counts:?}");
+    assert!(
+        missed_beside_copies > 0,
+        "the copies of the entries it missed were there: {counts:?}"
+    );
+}
+
+/// The same of a delete: it lands on the copy of an index entry, the drop takes it, and the delete
+/// ends no version and writes no tombstone. The row is gone and its entry stays.
+#[test]
+fn an_index_entry_outlives_its_row_if_index_copies_drop_under_snapshots() {
+    let left = |drop_index_copies: bool| {
+        let mut left = Vec::new();
+        for at in 0.. {
+            let (db, conn) = covered_rows(&[]);
+            db.get_mvcc_store()
+                .index_copies_drop_under_snapshots
+                .store(drop_index_copies, Ordering::SeqCst);
+            let (writes, _) = drop_copies_at_write(&db, Some(at));
+            conn.execute("DELETE FROM t WHERE id = 2").unwrap();
+            conn.execute("COMMIT").unwrap();
+            if writes.load(Ordering::SeqCst) <= at {
+                break;
+            }
+            assert_eq!(rows(&conn).len(), 2, "the row is gone");
+            left.extend(entries(&conn).into_iter().filter(|entry| entry.2 == 2));
+        }
+        left
+    };
+    assert_eq!(left(false), []);
+    assert_eq!(left(true), [(7, 2, 2)]);
+}

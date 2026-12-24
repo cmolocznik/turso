@@ -5,6 +5,7 @@ use std::sync::{atomic::Ordering, Arc};
 use crate::connection::extend_symbol_map;
 use crate::error::LimboError;
 use crate::io::{Buffer, Completion, CompletionGroup, WriteBatch as IOWriteBatch};
+use crate::mvcc::database::checked_root_pages;
 use crate::schema::{BTreeTable, Schema, SequencesByNamespace};
 use crate::security::roles::SessionRole;
 use crate::storage::pager::{AutoVacuumMode, Page, PageRef, Pager};
@@ -1960,7 +1961,12 @@ fn vacuum_in_place_step(
                     .as_ref()
                     .expect("VACUUM CaptureTargetMetadata phase requires temp db");
                 let source_sequences = connection.schema.read().sequences_by_namespace();
-                *committed_image = Some(capture_target_metadata(temp_db_ref, source_sequences)?);
+                let image = capture_target_metadata(temp_db_ref, source_sequences)?;
+                if connection.get_source_database(db).mvcc_enabled() {
+                    // After the commit it is too late to refuse a root page.
+                    checked_root_pages(&image.schema)?;
+                }
+                *committed_image = Some(image);
                 *phase = VacuumInPlacePhase::BeginTempReadTx;
                 continue;
             }

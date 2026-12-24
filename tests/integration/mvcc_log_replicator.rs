@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use turso_core::mvcc::database::{CommitYieldPoint, PublishHook, PublishPoint};
+use turso_core::mvcc::database::{CommitYieldPoint, PublishHook, PublishPoint, FIRST_TABLE_ID};
 use turso_core::mvcc::yield_hooks::YieldPointMarker;
 use turso_core::mvcc::yield_points::{YieldInjector, YieldPoint};
 use turso_core::{
@@ -1384,12 +1384,13 @@ fn a_commit_that_logs_a_table_as_two_ids_names_it_for_both() {
         "DELETE FROM things",
         2,
     ));
+    // The id a table is made with has more digits than a root page: four bytes more.
     assert!(
-        before.abs_diff(after) < 3,
+        before.abs_diff(after) < 7,
         "a frame of one id is {before} bytes, or {after}"
     );
     assert!(
-        across > after && across - after < 16,
+        across > after && across - after < 20,
         "a frame of both ids is {across} bytes, of one {after}"
     );
 }
@@ -1403,52 +1404,42 @@ fn root_page_the_checkpoint_gives_things(name: &str) -> i64 {
     root_page_of(&conn, "things")
 }
 
-/// `things` awaiting its root page, and a transaction that makes empty tables, up to the one whose
-/// id is `offset` from the negative of the root page the checkpoint will give `things`, and
-/// writes `things`; its commit parked after its end timestamp. An id and a root page of two tables
-/// can be the same number: ids are handed out before root pages are known, and a checkpoint moves
-/// the next id below a root page only when it publishes it. Returns the database, its replicator,
-/// the connection with the transaction open, the parked commit's statement and that root page.
-fn a_commit_that_made_tables_up_to_the_id_of_things_root(
+/// `things` awaiting its root page, and a transaction that makes as many tables as the number of
+/// the root page the checkpoint will give `things`, writes a row to each if `writes_them`, and
+/// writes `things`; its commit is parked after its end timestamp. Ids counted down among the
+/// negatives of the root pages gave one of those tables the negative of `things`' root page.
+/// Returns the database, its replicator, the parked commit's statement and the tables' names.
+fn a_commit_that_made_as_many_tables_as_things_root(
     name: &str,
-    writes_the_last_table: bool,
-) -> (TempDatabase, Arc<Recorder>, turso_core::Statement, i64) {
-    let offset = 0;
+    writes_them: bool,
+) -> (
+    TempDatabase,
+    Arc<Recorder>,
+    turso_core::Statement,
+    Vec<String>,
+) {
     let root = root_page_the_checkpoint_gives_things(&format!("{name}.probe"));
     let (db, recorder) = database_with_a_table_awaiting_its_root(name, 2);
     let writer = db.connect_limbo();
     writer.execute("BEGIN CONCURRENT").unwrap();
-    let mut made_up_to = None;
-    for made in 0..root {
-        let table = format!("made_{made}");
+    let tables: Vec<String> = (0..root).map(|n| format!("made_{n}_")).collect();
+    for table in &tables {
         writer
             .execute(format!(
                 "CREATE TABLE {table} (id INTEGER PRIMARY KEY, name TEXT)"
             ))
             .unwrap();
-        let id = root_page_of(&writer, &table);
-        assert!(id < 0, "a table made after the checkpoint has no root page");
-        assert!(
-            id >= -root + offset,
-            "no table was made with the id {}",
-            -root + offset
-        );
-        if id == -root + offset {
-            made_up_to = Some(table);
-            break;
+        if writes_them {
+            writer
+                .execute(format!("INSERT INTO {table} VALUES (1, 'row of {table}')"))
+                .unwrap();
         }
-    }
-    let last = made_up_to.unwrap_or_else(|| panic!("no table was made with the id {}", -root));
-    if writes_the_last_table {
-        writer
-            .execute(format!("INSERT INTO {last} VALUES (1, 'other')"))
-            .unwrap();
     }
     writer
         .execute("INSERT INTO things VALUES (100, 'one')")
         .unwrap();
     let commit = parked_commit(&writer);
-    (db, recorder, commit, root)
+    (db, recorder, commit, tables)
 }
 
 /// `conn`'s transaction's commit, parked after its end timestamp and before it builds its frame.
@@ -1464,54 +1455,50 @@ fn parked_commit(conn: &Arc<turso_core::Connection>) -> turso_core::Statement {
     commit
 }
 
-/// A table made by the commit with the id that is the negative of `things`' root page has a
-/// schema row of the frame that names that id, and so does `things`' data: the frame's object map
-/// cannot name both, so the commit is refused, and leaves nothing.
+/// A commit makes tables while a checkpoint gives `things`, which it writes, a root page. None of
+/// the tables has the log id of `things`, so the frame's object map names them all.
 #[test]
-fn a_commit_that_makes_a_table_with_the_log_id_of_another_is_refused() {
-    let (db, recorder, mut commit, root) =
-        a_commit_that_made_tables_up_to_the_id_of_things_root("table_id_race_made_table.db", false);
+fn a_commit_that_makes_tables_as_a_checkpoint_gives_another_its_root_names_them_all() {
+    let (db, recorder, mut commit, tables) =
+        a_commit_that_made_as_many_tables_as_things_root("table_id_race_made_table.db", false);
     db.connect_limbo()
         .execute("PRAGMA wal_checkpoint(PASSIVE)")
         .unwrap();
-    let refused = commit.run_ignore_rows();
-    assert!(
-        matches!(&refused, Err(LimboError::InternalError(why)) if why.contains("for both")),
-        "the table made with the id {} is not refused: {refused:?}",
-        -root
-    );
-    assert!(
-        recorder
-            .frames
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|frame| !contains(&frame.bytes, b"made_")),
-        "a refused commit has a frame"
-    );
+    commit.run_ignore_rows().unwrap();
+    let frame = recorder.frames.lock().unwrap().last().unwrap().clone();
+    assert!(contains(&frame.bytes, b"things"));
+    for table in &tables {
+        assert!(contains(&frame.bytes, table.as_bytes()), "{table}");
+    }
+    let conn = db.connect_limbo();
+    for table in &tables {
+        let id = root_page_of(&conn, table);
+        assert!(
+            id <= FIRST_TABLE_ID && id >= i32::MIN as i64,
+            "{table} was made with the id {id}, among the root pages or out of the log's range"
+        );
+    }
 }
 
-/// The same table, written: two tables of the commit's entries have the one log id.
+/// The same, with a row in each of the tables: no two tables of the commit's entries have one
+/// log id.
 #[test]
-fn a_commit_of_two_tables_with_one_log_id_is_refused() {
-    let (db, recorder, mut commit, root) =
-        a_commit_that_made_tables_up_to_the_id_of_things_root("table_id_race_two_tables.db", true);
+fn a_commit_of_tables_it_made_and_of_one_a_checkpoint_gave_a_root_is_taken() {
+    let (db, recorder, mut commit, tables) =
+        a_commit_that_made_as_many_tables_as_things_root("table_id_race_two_tables.db", true);
     db.connect_limbo()
         .execute("PRAGMA wal_checkpoint(PASSIVE)")
         .unwrap();
-    let refused = commit.run_ignore_rows();
-    assert!(
-        matches!(&refused, Err(LimboError::InternalError(why)) if why.contains("both logged as")),
-        "the table written with the id {} is not refused: {refused:?}",
-        -root
-    );
-    assert!(
-        recorder
-            .frames
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|frame| !contains(&frame.bytes, b"other")),
-        "a refused commit has a frame"
-    );
+    commit.run_ignore_rows().unwrap();
+    let frame = recorder.frames.lock().unwrap().last().unwrap().clone();
+    assert!(contains(&frame.bytes, b"things"));
+    let conn = db.connect_limbo();
+    for table in &tables {
+        assert!(contains(&frame.bytes, table.as_bytes()), "{table}");
+        let rows = limbo_exec_rows(&conn, &format!("SELECT name FROM {table}"));
+        assert_eq!(
+            rows,
+            [[rusqlite::types::Value::Text(format!("row of {table}"))]]
+        );
+    }
 }

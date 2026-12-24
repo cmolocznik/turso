@@ -823,32 +823,28 @@ fn test_sequence_watermark_function_returns_current_watermark_without_active_all
     assert_eq!(rows[0][0].as_int().unwrap(), 42);
 }
 
+/// The id of the table of [`write_synthetic_row`], as a table made by a statement has one.
+pub(super) const SYNTHETIC_TABLE_ID: i64 = FIRST_TABLE_ID - 100;
+
 /// Insert a synthetic table and a single row via the MVCC store, then commit.
 /// Used by restart / recovery tests to seed durable state before a restart cycle.
 pub(super) fn write_synthetic_row(db: &MvccTestDbNoConn, value: &str) {
     let conn = db.connect();
     let mvcc_store = db.get_mvcc_store();
-    let max_root_page = get_rows(
-        &conn,
-        "SELECT COALESCE(MAX(rootpage), 0) FROM sqlite_schema WHERE rootpage > 0",
-    )[0][0]
-        .as_int()
-        .unwrap();
     let next_schema_rowid = get_rows(
         &conn,
         "SELECT COALESCE(MAX(rowid), 0) + 1 FROM sqlite_schema",
     )[0][0]
         .as_int()
         .unwrap();
-    let synthetic_root = -(max_root_page + 100);
-    let synthetic_table_id = MVTableId::new(synthetic_root);
+    let synthetic_table_id = MVTableId::new(SYNTHETIC_TABLE_ID);
     let tx_id = mvcc_store.begin_tx(conn.get_pager()).unwrap();
     let data = ImmutableRecord::from_values(
         &[
             Value::Text(Text::new("table")),
             Value::Text(Text::new("test")),
             Value::Text(Text::new("test")),
-            Value::from_i64(synthetic_root),
+            Value::from_i64(SYNTHETIC_TABLE_ID),
             Value::Text(Text::new(
                 "CREATE TABLE test(id INTEGER PRIMARY KEY, data TEXT)",
             )),
@@ -883,13 +879,7 @@ fn test_restart() {
     {
         let conn = db.connect();
         let mvcc_store = db.get_mvcc_store();
-        let max_root_page = get_rows(
-            &conn,
-            "SELECT COALESCE(MAX(rootpage), 0) FROM sqlite_schema WHERE rootpage > 0",
-        )[0][0]
-            .as_int()
-            .unwrap();
-        let synthetic_table_id = MVTableId::new(-(max_root_page + 100));
+        let synthetic_table_id = MVTableId::new(SYNTHETIC_TABLE_ID);
         let tx_id = mvcc_store.begin_tx(conn.get_pager()).unwrap();
         let row = generate_simple_string_row(synthetic_table_id, 2, "bar");
 

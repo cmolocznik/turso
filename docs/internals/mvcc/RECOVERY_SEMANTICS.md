@@ -21,6 +21,28 @@ The salt is regenerated on each log truncation; frame CRCs are chained
 `persistent_tx_ts_max` in `__turso_internal_mvcc_meta`is the durable replay boundary, stored inside the main database file/WAL.
 Recovery replays logical-log frames only when `commit_ts > persistent_tx_ts_max`.
 
+## How the Log Names a B-tree
+
+A log entry names its table or index by a negative `i32`: the negative of its root page once a
+checkpoint has published one, before that the id it was made with (`sqlite_schema.rootpage` says
+the same). The two ranges never meet:
+
+| Numbers | What they name |
+|---|---|
+| `-1` | `sqlite_schema` |
+| `-(2^30 - 1) ..= -2` | the root page with that number (`MAX_ROOT_PAGE` is 2^30 - 1) |
+| `i32::MIN ..= -2^30` | a table or index by its id (`FIRST_TABLE_ID` is -2^30, counted down) |
+
+A root page past the one end and an id past the other are errors. After a reopen the ids go on
+below the lowest one in the log.
+
+Versions before counted the ids down from -2, among the negatives of the root pages. A log of theirs
+is read by the `sqlite_schema` rows in it: an id one of them says is moved down by 2^30. The log is
+`Corrupt` where it does not say which table is meant: such an id is also a root page of the file, so
+the next commit to the table with that page would be logged by the same number, or such a row takes
+the place of the row of a table with a root page and nothing in the frame says that table was
+dropped.
+
 ## Bootstrap Order
 
 `MvStore::bootstrap()` runs in this order:

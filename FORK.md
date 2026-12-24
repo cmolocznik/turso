@@ -700,7 +700,62 @@ after the map binds the root (it failed with `Corrupt(... MVTableId(-16))`) and 
 there (a frame 10,609 bytes long against 20,659 for one built after the checkpoint: the deletes had
 lost their keys); a commit that builds across a checkpoint logs one table as two ids and its frame
 names both; and the two refusals. Seen failing without the change: the first, the deletes and the
-two refusals.
+two refusals. The ids and root pages have a range each since 2026-12-24 (the entry below), so a
+commit can no longer meet a refusal; the tests of the two now hold that the same commits are taken.
+
+### A table's id could be the root page of another
+2026-12-24, on branch `table-ids`, in the commit that adds this entry (audit A-1345).
+`core/mvcc/database/mod.rs` (`FIRST_TABLE_ID`, `MAX_ROOT_PAGE`, `get_next_table_id`,
+`move_ids_among_root_pages`), `core/mvcc/database/checkpoint.rs`, `core/storage/pager.rs`,
+`core/vdbe/vacuum.rs`.
+Why: the logical log names a B-tree by one negative `i32`: the negative of its root page, or before
+it has one the id it was made with. Ids counted down from -2 (after a reopen from below the largest
+root page), so a table could be made with the id -16 and a checkpoint could then give page 16 to
+another. `bump_next_table_id_below` keeps only the ids that come after clear of a new page, not the
+ones given. From there: a commit that wrote both tables was refused if it carried portable changes,
+and taken if it did not; a database whose log makes the first and whose file has the second did not
+open again (a panic, `both a negative root page and a positive root page: -16 & 16`); and a row
+committed beside the checkpoint that gives its table a page, logged by the id, was put into the
+other table by the reopen, without an error, as the row of `sqlite_schema` that says the id was not
+replayed. One checkpoint with one commit beside it does the last.
+What: root pages are `1..=2^30 - 1` and ids go from -2^30 down to `i32::MIN`: both fit the log's
+`i32`, and the format is unchanged. `get_next_table_id` returns an error once the ids are used up,
+where the log's writer panicked. A root page past the border is an error wherever one comes in: a
+checkpoint's new B-tree (also from the freelist), a file as it becomes or opens as an MVCC database,
+a VACUUM before it commits, and a `sqlite_schema` row of the log. An MVCC database ends at 2^30 - 1
+pages (`PRAGMA max_page_count` says so; 4 TiB at 4 KiB a page), a WAL one where it did. A log of a
+version before opens: an id among the root pages that a `sqlite_schema` row of it says is moved 2^30
+down, the same at each replay, so a checkpoint after the reopen cannot give its number to another
+table either. Where such an id is a root page of the file too, the log is `Corrupt` (it was a
+panic), also if no other entry has the number yet: each commit to the table with that page adds one,
+which could be of either table at the next open. A checkpoint at the end of the open would be a safe
+way to take such a log, but only while neither table has another entry, and it would make each such
+open write. Refusing takes nothing away: the version before did not open one either. It is `Corrupt`
+too if such a row takes the place of the row of a table with a root page and the log does not show
+that this one was dropped: a table altered beside the checkpoint that gave it the page looks the
+same, and read as a new table it would lose its rows. That refuses one log too many, and has to: a
+table dropped and made again by one transaction in the same row of `sqlite_schema`, with no reopen
+since the checkpoint that gave it its page, as the log then does not say that the dropped row was in
+the file. The sync engine keys the tables of a frame by the number without its sign
+(`read_logical_replay_table_map`); the ranges keep those apart too. `TableOrigins` and its refusals
+stay as a guard.
+Not fixed by this commit: a row committed beside a checkpoint is no longer put into another table,
+but the reopen loses it (A-1346).
+Tests: `tests/integration/mvcc/table_ids.rs`, none by timing: the commits beside a checkpoint run
+inside it, from a yield point. Seen failing without the change: the reopen after tables made beside
+a checkpoint, the reopen after a commit of all of them (both the panic above), and the row in
+another table (`made_0` had the row of `made_12`, and so on). The rest hold both ends of the ranges,
+the ids after a reopen, logs with the old ids (those that open, and take commits to every page after
+that, and those that are refused), tables made and dropped by one commit, DROP and re-create with a
+trigram index, VACUUM and an attached database. In `tests/integration/mvcc_log_replicator.rs` the
+two tests of the refusals ("both logged as", "for both") hold that the commit is taken and its frame
+names every table. Tests that wrote a log by hand with an id of -100 or so write one of the range.
+`test_recovery_replays_schema_op_after_data_op_in_frame` (upstream's) had its new table in the
+`sqlite_schema` row of `t`, which no release wrote and the second refusal above is for; it is in the
+next row now. Unit tests in `core/mvcc/database/tests.rs`: the borders, the ids after a bump, and
+`TableOrigins`. Run `mvcc::table_ids` with `--cfg anodized_panic` too: the conditions of
+`recover_replay_frame` compare the entries of a frame with the store, so `recover_process_frame`
+gives them their ids before it.
 
 ## Additions
 

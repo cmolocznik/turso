@@ -13,6 +13,7 @@ mod logical_log;
 mod persistence;
 mod rolling_log;
 mod store;
+mod table_ids;
 mod test_db;
 mod transactions;
 

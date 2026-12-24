@@ -5,6 +5,7 @@ use crate::database::AuthenticatedHeader;
 use crate::io::AtomicFileSyncType;
 use crate::io::FileSyncType;
 use crate::io::WriteBatch;
+use crate::mvcc::database::MAX_ROOT_PAGE;
 use crate::storage::btree::PinGuard;
 use crate::storage::commit_replicator::{CommitReplicator, ReplicatedCommit, ReplicatedPage};
 use crate::storage::cursor_registry::CursorRegistry;
@@ -64,6 +65,10 @@ use crate::storage::encryption::{CipherMode, EncryptionContext, EncryptionKey, S
 /// SQLite's default maximum page count
 const DEFAULT_MAX_PAGE_COUNT: u32 = 0xfffffffe;
 const RESERVED_SPACE_NOT_SET: u16 = u16::MAX;
+
+fn is_mvcc_database(header: &DatabaseHeader) -> bool {
+    header.read_version == sqlite3_ondisk::RawVersion::from(sqlite3_ondisk::Version::Mvcc)
+}
 
 #[cfg(feature = "test_helper")]
 /// Used for testing purposes to change the position of the PENDING BYTE
@@ -3121,16 +3126,35 @@ impl Pager {
     }
 
     /// Get the maximum page count for this database
-    pub(crate) fn get_max_page_count(&self) -> u32 {
-        self.max_page_count.load(Ordering::SeqCst)
+    pub(crate) fn get_max_page_count(&self) -> IOResultOr<u32> {
+        let max = return_if_io!(self.with_header(|header| self.max_page_count_under(header)));
+        Ok(IOResult::Done(max))
+    }
+
+    /// The maximum page count, given the header: an MVCC database ends at the last page that its
+    /// B-trees can have their roots at.
+    fn max_page_count_under(&self, header: &DatabaseHeader) -> u32 {
+        let max = self.max_page_count.load(Ordering::SeqCst);
+        if is_mvcc_database(header) {
+            max.min(MAX_ROOT_PAGE as u32)
+        } else {
+            max
+        }
     }
 
     /// Set the maximum page count for this database
-    /// Returns the new maximum page count (may be clamped to current database size)
+    /// Returns the new maximum page count (may be clamped to current database size, and to what
+    /// an MVCC database can have)
     pub(crate) fn set_max_page_count(&self, new_max: u32) -> IOResultOr<u32> {
         // Get current database size
-        let current_page_count =
-            return_if_io!(self.with_header(|header| header.database_size.get()));
+        let (current_page_count, is_mvcc) = return_if_io!(
+            self.with_header(|header| (header.database_size.get(), is_mvcc_database(header)))
+        );
+        let new_max = if is_mvcc {
+            new_max.min(MAX_ROOT_PAGE as u32)
+        } else {
+            new_max
+        };
 
         // Clamp new_max to be at least the current database size
         let clamped_max = std::cmp::max(new_max, current_page_count);
@@ -7165,7 +7189,7 @@ impl Pager {
                     }
 
                     // Check if allocating a new page would exceed the maximum page count
-                    let max_page_count = self.get_max_page_count();
+                    let max_page_count = self.max_page_count_under(header);
                     if new_db_size > max_page_count {
                         return Err(LimboError::DatabaseFull.into());
                     }

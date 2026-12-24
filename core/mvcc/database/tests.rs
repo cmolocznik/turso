@@ -915,7 +915,7 @@ fn test_mvcc_cursor_next_yields_with_injected_yield() {
 /// no B-tree until a checkpoint gives it one, and its root page in
 /// sqlite_schema is the table id.
 fn new_uncheckpointed_table_id(db: &MvccTestDb) -> MVTableId {
-    MVTableId::from(db.mvcc_store.get_next_table_id())
+    MVTableId::from(db.mvcc_store.get_next_table_id().unwrap())
 }
 
 fn commit_tx(mv_store: Arc<crate::MvStore>, conn: &Arc<Connection>, tx_id: u64) -> Result<()> {
@@ -4326,6 +4326,53 @@ fn blob_keys_compare_without_the_general_path() {
     assert_eq!(text.cmp(&blob), std::cmp::Ordering::Less);
 }
 
+/// The two ranges of the numbers the log names B-trees by: every page that can be a root is above
+/// every id, both fit an `i32`, and the next page and the next id are errors.
+#[test]
+fn root_pages_and_table_ids_never_meet() {
+    let store = empty_mv_store();
+    let first = store.get_next_table_id().unwrap();
+    assert_eq!(first, -(1 << 30));
+    assert!(!MVTableId::from(first).is_root_page());
+    assert_eq!(MAX_ROOT_PAGE, (1 << 30) - 1);
+    assert_eq!(checked_root_page(MAX_ROOT_PAGE).unwrap(), MAX_ROOT_PAGE);
+    assert!(MVTableId::from(-MAX_ROOT_PAGE).is_root_page());
+    for page in [MAX_ROOT_PAGE + 1, u32::MAX.into()] {
+        let error = checked_root_page(page).unwrap_err().to_string();
+        assert!(error.contains(&format!("page {page} cannot be")), "{error}");
+    }
+
+    let last = i64::from(i32::MIN);
+    store.set_next_table_id_for_testing(last);
+    assert_eq!(store.get_next_table_id().unwrap(), last);
+    for _ in 0..2 {
+        let error = store.get_next_table_id().unwrap_err().to_string();
+        assert!(error.contains("no id is left"), "{error}");
+    }
+}
+
+/// A root page moves no id, and the id of a table found in the file or the log is not given again.
+#[test]
+fn a_table_id_is_given_below_those_in_use() {
+    let store = empty_mv_store();
+    store.insert_table_id_to_rootpage(MVTableId::from(-900), Some(900));
+    assert_eq!(store.get_next_table_id().unwrap(), FIRST_TABLE_ID);
+    store.insert_table_id_to_rootpage(MVTableId::from(FIRST_TABLE_ID - 50), None);
+    assert_eq!(store.get_next_table_id().unwrap(), FIRST_TABLE_ID - 51);
+}
+
+/// Two tables with one log id in a commit are an error, whatever gave them the id.
+#[test]
+fn table_origins_refuse_one_log_id_for_two_tables() {
+    let id = MVTableId::from;
+    let mut origins = TableOrigins::default();
+    for log_id in [-16, FIRST_TABLE_ID, -16] {
+        origins.note(id(log_id), id(FIRST_TABLE_ID)).unwrap();
+    }
+    let error = origins.note(id(-16), id(-16)).unwrap_err().to_string();
+    assert!(error.contains("are both logged as"), "{error}");
+}
+
 #[cfg(shuttle)]
 mod shuttle_tests {
     use super::*;
@@ -4339,20 +4386,22 @@ mod shuttle_tests {
         shuttle::check_random(
             || {
                 let store = Arc::new(empty_mv_store());
-                assert_eq!(store.next_table_id.load(Ordering::SeqCst), -2);
+                assert_eq!(store.next_table_id.load(Ordering::SeqCst), FIRST_TABLE_ID);
                 let checkpoint = {
                     let store = store.clone();
                     thread::spawn(move || {
-                        store.record_rootpage_alloc(MVTableId::from(-4), 4, 1, WalPos::ORIGIN);
+                        let table_id = MVTableId::from(FIRST_TABLE_ID - 2);
+                        store.record_rootpage_alloc(table_id, 4, 1, WalPos::ORIGIN);
                     })
                 };
                 let create_table = {
                     let store = store.clone();
-                    thread::spawn(move || (0..4).map(|_| store.get_next_table_id()).collect())
+                    let next = move |_| store.get_next_table_id().unwrap();
+                    thread::spawn(move || (0..4).map(next).collect())
                 };
                 checkpoint.join().unwrap();
                 let mut ids: Vec<i64> = create_table.join().unwrap();
-                ids.extend((0..3).map(|_| store.get_next_table_id()));
+                ids.extend((0..3).map(|_| store.get_next_table_id().unwrap()));
                 let mut sorted = ids.clone();
                 sorted.sort_unstable();
                 sorted.dedup();

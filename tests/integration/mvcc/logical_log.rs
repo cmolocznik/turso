@@ -13,6 +13,7 @@ use turso_core::mvcc::database::Row;
 use turso_core::mvcc::database::RowID;
 use turso_core::mvcc::database::RowKey;
 use turso_core::mvcc::database::SortableIndexKey;
+use turso_core::mvcc::database::FIRST_TABLE_ID;
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::Table;
 use turso_core::sync::Arc;
@@ -35,7 +36,7 @@ fn test_logical_log_read() {
         let conn = db.connect();
         let pager = conn.get_pager();
         let mvcc_store = db.get_mvcc_store();
-        let table_id: MVTableId = (-100).into();
+        let table_id: MVTableId = (FIRST_TABLE_ID - 100).into();
         let tx_id = mvcc_store.begin_tx(pager).unwrap();
         // insert table id -2 into sqlite_schema table (table_id -1)
         let data = ImmutableRecord::from_values(
@@ -73,7 +74,10 @@ fn test_logical_log_read() {
     let mvcc_store = db.get_mvcc_store();
     let tx = mvcc_store.begin_tx(pager).unwrap();
     let row = mvcc_store
-        .read(tx, &RowID::new((-100).into(), RowKey::Int(1)))
+        .read(
+            tx,
+            &RowID::new((FIRST_TABLE_ID - 100).into(), RowKey::Int(1)),
+        )
         .unwrap()
         .unwrap();
     let record = ImmutableRecordRef::from_bin_record(row.payload());
@@ -89,7 +93,7 @@ fn test_logical_log_read() {
 #[test]
 fn test_logical_log_read_multiple_transactions() {
     maybe_setup_tracing();
-    let table_id: MVTableId = (-100).into();
+    let table_id: MVTableId = (FIRST_TABLE_ID - 100).into();
     let values = (0..100)
         .map(|i| {
             (
@@ -163,7 +167,7 @@ fn test_logical_log_read_multiple_transactions() {
 #[test]
 fn test_logical_log_read_fuzz() {
     maybe_setup_tracing();
-    let table_id: MVTableId = (-100).into();
+    let table_id: MVTableId = (FIRST_TABLE_ID - 100).into();
     let seed = rng().random();
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let num_transactions = rng.next_u64() % 128;

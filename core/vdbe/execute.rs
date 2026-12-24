@@ -13376,7 +13376,7 @@ pub(super) fn op_create_btree(
     let mv_store = connection.mv_store_for_db(*db);
 
     if let Some(mv_store) = mv_store.as_ref() {
-        let root_page = mv_store.get_next_table_id();
+        let root_page = mv_store.get_next_table_id()?;
         if let Some(tx_id) = connection.get_mv_tx_id_for_db(*db) {
             mv_store.record_created_table_id(tx_id, root_page);
         }
@@ -19152,7 +19152,7 @@ pub(super) fn op_max_pgcnt(
     let pager = connection.get_pager_from_database_index(db)?;
     let result_value = if *new_max == 0 {
         // If new_max is 0, just return current maximum without changing it
-        pager.get_max_page_count()
+        return_if_io!(state, pager.get_max_page_count())
     } else {
         // Set new maximum page count (will be clamped to current database size)
         return_if_io!(state, pager.set_max_page_count(*new_max as u32))

@@ -106,7 +106,8 @@ MetaField {
 
 `mv_table_id` is the id used by recovery ops in the same frame. It may be
 negative because MVCC uses negative rootpages for objects that have not been
-checkpointed.
+checkpointed. An id of -2^30 or below is one an object was made with; one above
+is the negative of its root page.
 
 `name_ref` points into the frame string table. Row recovery ops keep the compact
 MVCC table id, and external readers resolve that id through the same-frame object

@@ -9,7 +9,9 @@ use super::checkpoint::{
     assert_integrity_ok, get_rows, wal_path_for_db, FixedFailureInjector, FixedYieldInjector,
 };
 use super::test_db::MvccTestDbNoConn;
-use super::transactions::{generate_simple_string_row, get_record_value, write_synthetic_row};
+use super::transactions::{
+    generate_simple_string_row, get_record_value, write_synthetic_row, SYNTHETIC_TABLE_ID,
+};
 use crate::unreliable_io::UnreliableIo;
 use rand::Rng;
 use rand::SeedableRng;
@@ -12634,7 +12636,9 @@ fn test_recovery_replays_schema_op_after_data_op_in_frame() {
     io.wait_for_completion(c).unwrap();
 
     // A CREATE TABLE t2 + INSERT INTO t2 transaction as serialized by a pre-#7218 writer:
-    // the data row comes before the sqlite_schema row that registers its table_id.
+    // the data row comes before the sqlite_schema row that registers its table_id. That row
+    // is 3, after those of the metadata table and `t`: every release took the number after
+    // the highest for a new row, so none wrote a new table into the row of one that stays.
     let table_id = MVTableId::from(-999);
     let commit_ts = 1u64 << 40;
     let data_version = RowVersion::new(
@@ -12660,7 +12664,7 @@ fn test_recovery_replays_schema_op_after_data_op_in_frame() {
         Some(TxTimestampOrID::Timestamp(commit_ts)),
         None,
         Row::new_table_row(
-            RowID::new(SQLITE_SCHEMA_MVCC_TABLE_ID, RowKey::Int(2)),
+            RowID::new(SQLITE_SCHEMA_MVCC_TABLE_ID, RowKey::Int(3)),
             schema_record.as_blob(),
         )
         .unwrap()
@@ -12672,7 +12676,7 @@ fn test_recovery_replays_schema_op_after_data_op_in_frame() {
         &[
             (RowID::new(table_id, RowKey::Int(1)), data_version),
             (
-                RowID::new(SQLITE_SCHEMA_MVCC_TABLE_ID, RowKey::Int(2)),
+                RowID::new(SQLITE_SCHEMA_MVCC_TABLE_ID, RowKey::Int(3)),
                 schema_version,
             ),
         ],
@@ -13474,13 +13478,7 @@ fn test_mvcc_encrypted_log_recovery_and_wrong_key() {
     {
         let conn = db.connect();
         let mvcc_store = db.get_mvcc_store();
-        let max_root_page = get_rows(
-            &conn,
-            "SELECT COALESCE(MAX(rootpage), 0) FROM sqlite_schema WHERE rootpage > 0",
-        )[0][0]
-            .as_int()
-            .unwrap();
-        let synthetic_table_id = MVTableId::new(-(max_root_page + 100));
+        let synthetic_table_id = MVTableId::new(SYNTHETIC_TABLE_ID);
         let tx_id = mvcc_store.begin_tx(conn.get_pager()).unwrap();
         let row = mvcc_store
             .read(tx_id, &RowID::new(synthetic_table_id, RowKey::Int(1)))

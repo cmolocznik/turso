@@ -4,10 +4,10 @@ use crate::alloc::{
 };
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::database::{
-    DeleteRowStateMachine, DialectStateRows, ExplicitCheckpointWait, IndexRowsEntry, MVTableId,
-    MvStore, RowID, RowKey, RowVersion, RowVersions, RunningCheckpoint, SortableIndexKey,
-    TxTimestampOrID, WalPos, WriteRowStateMachine, MVCC_META_KEY_PERSISTENT_TX_TS_MAX,
-    MVCC_META_TABLE_NAME, SQLITE_SCHEMA_MVCC_TABLE_ID,
+    checked_root_page, DeleteRowStateMachine, DialectStateRows, ExplicitCheckpointWait,
+    IndexRowsEntry, MVTableId, MvStore, RowID, RowKey, RowVersion, RowVersions, RunningCheckpoint,
+    SortableIndexKey, TxTimestampOrID, WalPos, WriteRowStateMachine,
+    MVCC_META_KEY_PERSISTENT_TX_TS_MAX, MVCC_META_TABLE_NAME, SQLITE_SCHEMA_MVCC_TABLE_ID,
 };
 use crate::mvcc::persistent_storage::LogicalLogHold;
 use crate::mvcc::sqlite_schema_row::{
@@ -1314,12 +1314,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
 
     /// Stage a newly-created root for deferred publication. The write phase resolves it via
     /// [`Self::resolve_checkpoint_root`]; it is inserted into the shared map only at commit.
-    fn ckpt_rootmap_alloc(&mut self, table_id: MVTableId, root_page: u64) {
+    /// Fails the checkpoint if no MVCC B-tree can have its root at that page.
+    fn ckpt_rootmap_alloc(&mut self, table_id: MVTableId, root_page: u64) -> Result<()> {
+        checked_root_page(root_page as i64)?;
         self.pending_alloc_roots.insert(table_id, root_page);
         self.pending_rootmap_ops.push(RootMapOp::Alloc {
             id: table_id,
             root: root_page,
         });
+        Ok(())
     }
 
     /// Stage a root-binding retirement for deferred application at commit.
@@ -3083,7 +3086,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                             // CommitPagerTxn, so it stays physically invisible to readers
                             // (visible_from = u64::MAX) until the post-commit publish window.
                             // Undo-logged: reverted if the checkpoint fails before commit.
-                            self.ckpt_rootmap_alloc(table_id, created_root_page as u64);
+                            self.ckpt_rootmap_alloc(table_id, created_root_page as u64)?;
                             self.staged_roots.push(table_id);
                         }
                         SpecialWrite::BTreeDestroy {
@@ -3134,7 +3137,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                             })?;
                             // Staged (see BTreeCreate); published in the post-commit window.
                             // Undo-logged: reverted if the checkpoint fails before commit.
-                            self.ckpt_rootmap_alloc(index_id, created_root_page as u64);
+                            self.ckpt_rootmap_alloc(index_id, created_root_page as u64)?;
                             self.staged_roots.push(index_id);
                             // Index struct should already be stored in index_id_to_index from collect_committed_versions
                             turso_assert!(

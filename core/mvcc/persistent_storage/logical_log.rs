@@ -91,7 +91,8 @@
 //!   entries serialized directly:
 //!   - `tag: u8` (`OP_*`)
 //!   - `flags: u8` (`OP_FLAG_BTREE_RESIDENT`, `OP_FLAG_PORTABLE_EXTENSION`)
-//!   - `table_id: i32` (must be negative)
+//!   - `table_id: i32` (must be negative: the negative of the root page, or an id from
+//!     `FIRST_TABLE_ID` down for a table or index that had no root page as its transaction committed)
 //!   - `payload_len: sqlite varint`
 //!   - `payload: [u8; payload_len]`
 //!   - if `OP_FLAG_PORTABLE_EXTENSION` is set:

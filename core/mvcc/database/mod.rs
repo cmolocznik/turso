@@ -138,10 +138,23 @@ pub(crate) fn first_unsafe_sequence_watermark(seq: &Sequence, value: i64, is_cal
 #[cfg(not(any(test, injected_yields)))]
 struct YieldContext;
 
+/// The id of the first table or index made in an MVCC database; the next ones count down from it.
+///
+/// The logical log names a B-tree by one negative `i32`: the negative of its root page or, before
+/// it has one, the id it was made with. The two never meet: root pages are
+/// `1..=`[`MAX_ROOT_PAGE`], and ids are `FIRST_TABLE_ID` down to `i32::MIN`. In one range, an id
+/// given to a table could be the negative of a page that a checkpoint later gave to another.
+pub const FIRST_TABLE_ID: i64 = -(1 << 30);
+
+/// The last page that can be the root of a B-tree of an MVCC database: 4 TiB into a file of 4 KiB
+/// pages.
+pub const MAX_ROOT_PAGE: i64 = -FIRST_TABLE_ID - 1;
+
 /// A table ID for MVCC.
 /// MVCC table IDs are always negative. Their corresponding rootpage entry in sqlite_schema
 /// is the same negative value if the table has not been checkpointed yet. Otherwise, the root page
-/// will be positive and corresponds to the actual physical page.
+/// will be positive and corresponds to the actual physical page. A table that had a root page when
+/// the database was opened has the negative of it as its ID (see [`FIRST_TABLE_ID`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct MVTableId(i64);
@@ -193,6 +206,41 @@ impl MVTableId {
         turso_assert_less_than!(value, 0, "MVCC table IDs are always negative");
         Self(value)
     }
+
+    /// Whether this is the negative of a root page, not an id that a table was made with.
+    fn is_root_page(self) -> bool {
+        self.0 > FIRST_TABLE_ID
+    }
+}
+
+/// `root_page`, or an error if it is past [`MAX_ROOT_PAGE`].
+pub(crate) fn checked_root_page(root_page: i64) -> Result<i64> {
+    turso_assert!(root_page > 0, "root_page={root_page} must be positive");
+    if root_page > MAX_ROOT_PAGE {
+        return Err(LimboError::InternalError(format!(
+            "page {root_page} cannot be the root of a table or index in MVCC mode: the last page that can is {MAX_ROOT_PAGE}"
+        )));
+    }
+    Ok(root_page)
+}
+
+/// The root pages of the B-trees of `schema`, whose tables and indexes all have one.
+pub(crate) fn checked_root_pages(schema: &Schema) -> Result<Vec<i64>> {
+    let mut root_pages = crate::alloc::vec![];
+    let tables = schema
+        .all_tables()
+        .filter_map(|table| match table.as_ref() {
+            Table::BTree(btree) => Some(btree.root_page),
+            _ => None,
+        });
+    let indexes = schema
+        .all_indexes()
+        .filter(|index| index.is_btree_backed())
+        .map(|index| index.root_page);
+    for root_page in tables.chain(indexes) {
+        root_pages.push(checked_root_page(root_page)?);
+    }
+    Ok(root_pages)
 }
 
 impl From<i64> for MVTableId {
@@ -3532,8 +3580,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
             // the table was made with, or the -(root_page) that `canonical_log_id` wrote once a
             // checkpoint had bound a root page, read from the map at whatever moment the entry
             // was built. A log id is not what a table is looked up by: a checkpoint publishes
-            // the root in the map before any schema shows it, and a log id can be the id another
-            // table was made with. Each table is named by the id it was made with (`origin`):
+            // the root in the map before any schema shows it. Each table is named by the id it
+            // was made with (`origin`):
             // by this frame's own schema rows, which are keyed by the id a table had when the
             // frame's transaction changed it; else by the stores (`table_name_for_mv_table_id`);
             // else, for a table this frame drops or alters, by the schema row of its root.
@@ -4904,6 +4952,9 @@ pub struct RecoverCtx {
     dropped_root_pages: HashSet<i64>,
     current_schema: Arc<Schema>,
     index_infos: HashMap<(MVTableId, IndexOpKind), Arc<IndexInfo>>,
+    /// Ids among the negatives of the root pages that the log's `sqlite_schema` rows name (see
+    /// [`MvStore::move_ids_among_root_pages`]).
+    old_ids: HashSet<MVTableId>,
 }
 
 /// An explicit checkpoint counted among those waiting for the running one, until it is dropped.
@@ -5632,7 +5683,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             logical_log_alloc,
             tx_ids: AtomicU64::new(1), // let's reserve transaction 0 for special purposes
             version_id_counter: AtomicU64::new(1), // Reserve 0 for special purposes
-            next_table_id: AtomicI64::new(-2), // table id -1 / root page 1 is always sqlite_schema.
+            next_table_id: AtomicI64::new(FIRST_TABLE_ID),
             clock,
             storage,
             exclusive_tx: AtomicU64::new(NO_EXCLUSIVE_TX),
@@ -5915,22 +5966,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         })
     }
 
-    /// Bump `next_table_id` below `table_id` (and below `-root_page` for a checkpointed root) so
-    /// recovery's `table_id = -root_page` assignment can never collide with an existing id.
-    #[spec(ensures: {
-        let next = self.next_table_id.load(Ordering::SeqCst);
-        next < i64::from(table_id) && root_page.is_none_or(|root_page| next < -(root_page as i64))
-    })]
-    fn bump_next_table_id_below(&self, table_id: MVTableId, root_page: Option<u64>) {
-        let minimum: i64 = if let Some(root_page) = root_page {
-            let root_page_as_table_id = MVTableId::from(-(root_page as i64));
-            table_id.min(root_page_as_table_id).into()
-        } else {
-            table_id.into()
-        };
+    /// Bump `next_table_id` below `table_id`, so that no table is made with that id again. An id
+    /// that is the negative of a root page moves nothing: the ids are below them all.
+    #[spec(ensures: self.next_table_id.load(Ordering::SeqCst) < i64::from(table_id))]
+    fn bump_next_table_id_below(&self, table_id: MVTableId) {
         // One atomic op: a passive checkpoint runs this while CREATE TABLE calls
         // `get_next_table_id`, and a load+store can move the counter up and give an id twice.
-        self.next_table_id.fetch_min(minimum - 1, Ordering::SeqCst);
+        self.next_table_id
+            .fetch_min(i64::from(table_id).saturating_sub(1), Ordering::SeqCst);
     }
 
     /// Insert a live `table_id -> root_page` binding (bootstrap/recovery, or an
@@ -5939,7 +5982,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     pub fn insert_table_id_to_rootpage(&self, table_id: MVTableId, root_page: Option<u64>) {
         self.table_id_to_rootpage
             .insert(table_id, RootEntry::live(root_page));
-        self.bump_next_table_id_below(table_id, root_page);
+        self.bump_next_table_id_below(table_id);
     }
 
     pub fn remove_table_id_to_rootpage(&self, table_id: &MVTableId) {
@@ -5994,7 +6037,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             entry.end = begin_ts;
             self.table_id_to_rootpage.insert(key, entry);
         }
-        self.bump_next_table_id_below(table_id, Some(root_page));
+        self.bump_next_table_id_below(table_id);
     }
 
     /// Publish a staged root-page binding: set its `materialized_at` from [`WalPos::STAGED`] to the
@@ -6127,25 +6170,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         self.index_rows.clear();
         self.checkpoint_dirty_table_keys.clear();
         self.checkpoint_dirty_index_keys.clear();
-        let root_pages = schema
-            .all_tables()
-            .filter_map(|table| match table.as_ref() {
-                Table::BTree(btree) => Some(btree.root_page),
-                _ => None,
-            })
-            .chain(
-                schema
-                    .all_indexes()
-                    .filter(|index| index.is_btree_backed())
-                    .map(|index| index.root_page),
-            )
-            .collect::<Vec<_>>();
-        for &root_page in &root_pages {
-            turso_assert!(
-                root_page > 0,
-                "post-VACUUM B-tree root page must be positive"
-            );
-        }
+        let root_pages = checked_root_pages(schema)
+            .expect("VACUUM checks the root pages before it commits them");
         // Clears live and retired bindings alike: both reference pre-VACUUM root pages that
         // would alias new objects after root-page reuse.
         self.table_id_to_rootpage.clear();
@@ -6523,26 +6549,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// the bootstrap state machine's `Recover` phase so it can yield IO.
     fn bootstrap_map_root_pages(&self, bootstrap_conn: &Arc<Connection>) -> Result<()> {
         let schema = bootstrap_conn.schema.read();
-        let sqlite_schema_root_pages = {
-            schema
-                .all_tables()
-                .filter_map(|t| {
-                    if let Table::BTree(btree) = t.as_ref() {
-                        Some(btree.root_page)
-                    } else {
-                        None
-                    }
-                })
-                .chain(
-                    schema
-                        .all_indexes()
-                        .filter(|index| index.is_btree_backed())
-                        .map(|index| index.root_page),
-                )
-        };
-        for root_page in sqlite_schema_root_pages {
-            turso_assert!(root_page > 0, "root_page={root_page} must be positive");
-            let root_page_as_table_id = MVTableId::from(-(root_page));
+        for root_page in checked_root_pages(&schema)? {
+            let root_page_as_table_id = MVTableId::from(-root_page);
             self.insert_table_id_to_rootpage(root_page_as_table_id, Some(root_page as u64));
         }
         Ok(())
@@ -6553,9 +6561,32 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// MVCC table ids are always negative. Their corresponding rootpage entry in sqlite_schema
     /// is the same negative value if the table has not been checkpointed yet. Otherwise, the root page
     /// will be positive and corresponds to the actual physical page.
-    #[spec(ensures: |out| *out < -1)]
-    pub fn get_next_table_id(&self) -> i64 {
-        self.next_table_id.fetch_sub(1, Ordering::SeqCst)
+    ///
+    /// The ids go from [`FIRST_TABLE_ID`] down to `i32::MIN`, the lowest the logical log can name:
+    /// over a billion, counted from the lowest one in the log each time the database opens.
+    ///
+    /// # Errors
+    ///
+    /// If every id is given.
+    #[spec(ensures: |out| !out.as_ref().is_ok_and(|id| *id >= -1))]
+    pub fn get_next_table_id(&self) -> Result<i64> {
+        self.next_table_id
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |next| {
+                (next >= i64::from(i32::MIN)).then_some(next - 1)
+            })
+            .map_err(|_| {
+                LimboError::InternalError(
+                    "no id is left for a new table or index: reopen the database after a checkpoint"
+                        .to_string(),
+                )
+            })
+    }
+
+    /// Makes the next table with the id `next`, as a version that began at -2 did.
+    #[cfg(any(test, feature = "test_helper"))]
+    #[doc(hidden)]
+    pub fn set_next_table_id_for_testing(&self, next: i64) {
+        self.next_table_id.store(next, Ordering::SeqCst);
     }
 
     /// Records that `tx_id` allocated `table_id` with `CreateBtree`, so rollback can drop
@@ -11224,6 +11255,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                             dropped_root_pages: HashSet::default(),
                             current_schema,
                             index_infos: HashMap::default(),
+                            old_ids: HashSet::default(),
                         }),
                     };
                 }
@@ -11264,6 +11296,125 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 }
             }
         }
+    }
+
+    /// Moves the ids that a version before gave to the tables and indexes of `frame` into the
+    /// range of the ids (see [`FIRST_TABLE_ID`]), before the frame is replayed.
+    ///
+    /// Such a version counted the ids down from -2, among the negatives of the root pages. A
+    /// `sqlite_schema` row of the log that says such an id is of a table made by it: the table
+    /// gets an id 2^30 lower, here and in the entries that follow, and so each time this log is
+    /// replayed.
+    ///
+    /// # Errors
+    ///
+    /// If the id is a root page of the file: an entry with that number can be of either table, and
+    /// each commit to the one with the page adds such an entry. The log has to be refused before it
+    /// takes one. Later no page can get such a number while the row is still replayed, because the
+    /// checkpoint that makes a root covers all that was committed before the open.
+    ///
+    /// If the row takes the place of the row, in `schema_rows`, of a table with a root page. Then
+    /// the table was dropped and another made in one transaction, or it was altered beside the
+    /// checkpoint that gave it the page and is the same table. The first is certain only if the row
+    /// that it dropped came from the B-tree.
+    fn move_ids_among_root_pages(
+        &self,
+        old_ids: &mut HashSet<MVTableId>,
+        schema_rows: &HashMap<i64, ImmutableRecord>,
+        frame: &mut [ParsedOp],
+    ) -> Result<()> {
+        let dropped_from_btree: Vec<i64> = frame
+            .iter()
+            .filter_map(|op| match op {
+                ParsedOp::DeleteTable {
+                    rowid,
+                    btree_resident: true,
+                    ..
+                } if rowid.table_id == SQLITE_SCHEMA_MVCC_TABLE_ID => {
+                    Some(rowid.row_id.to_int_or_panic())
+                }
+                _ => None,
+            })
+            .collect();
+        for op in frame.iter_mut() {
+            let ParsedOp::UpsertTable {
+                table_id: SQLITE_SCHEMA_MVCC_TABLE_ID,
+                rowid,
+                record_bytes,
+                ..
+            } = op
+            else {
+                continue;
+            };
+            let row = SqliteSchemaRow::from_record_bytes(record_bytes)?;
+            if row.root_page > 0 {
+                checked_root_page(row.root_page)?;
+            }
+            if row.root_page >= 0 || !MVTableId::from(row.root_page).is_root_page() {
+                continue;
+            }
+            let schema_rowid = rowid.row_id.to_int_or_panic();
+            if let Some(replaced) = schema_rows.get(&schema_rowid) {
+                let replaced = SqliteSchemaRow::from_record_bytes(replaced.get_payload())?;
+                if replaced.root_page > 0 && !dropped_from_btree.contains(&schema_rowid) {
+                    return Err(LimboError::Corrupt(format!(
+                        "the logical log gives {} {} the id {} in place of {} with the root page {}, and does not say whether they are the same: a version that gave ids among the root pages wrote it",
+                        row.row_type, row.name, row.root_page, replaced.name, replaced.root_page
+                    )));
+                }
+            }
+            let old_id = MVTableId::from(row.root_page);
+            if let Some(root_page) = self.current_root_page(&old_id) {
+                return Err(LimboError::Corrupt(format!(
+                    "the logical log gives {} {} the id {old_id}, which is also the root page {root_page} of another table or index: a version that gave ids among the root pages wrote it",
+                    row.row_type, row.name
+                )));
+            }
+            old_ids.insert(old_id);
+            let record = row
+                .with_root_page(row.root_page + FIRST_TABLE_ID)
+                .to_record()?;
+            *record_bytes = crate::types::value_blob_from_slice(record.get_payload())?;
+        }
+        if old_ids.is_empty() {
+            return Ok(());
+        }
+        for op in frame {
+            let table_id = match op {
+                ParsedOp::UpsertTable { table_id, .. }
+                | ParsedOp::UpsertIndex { table_id, .. }
+                | ParsedOp::DeleteIndex { table_id, .. } => table_id,
+                ParsedOp::DeleteTable { rowid, .. } => &mut rowid.table_id,
+                ParsedOp::UpdateHeader { .. } => continue,
+            };
+            if !old_ids.contains(table_id) {
+                continue;
+            }
+            *table_id = MVTableId::from(i64::from(*table_id) + FIRST_TABLE_ID);
+            let moved = *table_id;
+            if let ParsedOp::UpsertTable { rowid, .. } = op {
+                rowid.table_id = moved;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replays a frame of the log if the database file does not have it already, with its entries
+    /// under the ids of this store. That comes first, as the conditions of
+    /// [`Self::recover_replay_frame`] are about the entries that it replays.
+    fn recover_process_frame(
+        &self,
+        connection: &Arc<Connection>,
+        ctx: &mut RecoverCtx,
+        mut frame: Vec<ParsedOp>,
+    ) -> Result<()> {
+        if frame
+            .first()
+            .is_some_and(|op| op.commit_ts() > ctx.replay_cutoff_ts)
+        {
+            self.move_ids_among_root_pages(&mut ctx.old_ids, &ctx.schema_rows, &mut frame)?;
+        }
+        self.recover_replay_frame(connection, ctx, frame)
     }
 
     /// Replay a single committed logical-log transaction frame into the MVCC
@@ -11320,7 +11471,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 }),
         ],
     )]
-    fn recover_process_frame(
+    fn recover_replay_frame(
         &self,
         connection: &Arc<Connection>,
         ctx: &mut RecoverCtx,

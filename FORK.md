@@ -3,13 +3,14 @@
 Upstream Turso (`tursodatabase/turso`) with the changes below on top. Since 2026-10-29 nothing goes
 upstream: the fork keeps up with upstream and keeps its own changes.
 
-- `main` mirrors upstream `main`. It only fast-forwards and holds no commit of ours.
+- `main` mirrors upstream `main`. It only fast-forwards and holds no commit of ours. It is moved by
+  hand, and can be behind what `workreef` holds.
 - `workreef`, the fork's default branch, is upstream plus every change below
   (`git log --no-merges main..workreef`). The forge and WorkReef cognition both build from it;
   the forge's former branch, `commit-replicator`, is folded into it.
 - Upstream is merged into `workreef` by hand, by the fork's agent sessions, not by a job: nothing
   merges automatically. `workreef` holds upstream through `8f48234ef` (2026-12-24), merged
-  that day; `main` was moved to the same commit. A merge is committed and pushed only
+  that day. A merge is committed and pushed only
   once the merged tree compiles with its tests, passes the core and FTS suites, the integration
   suite, the bindings' (with the features `fts`, `conn_raw_api` and `statement_metrics` too), the
   sync engine's and the sdk-kit's, clippy with every feature, `ivf_crash`'s kill rounds under WAL,

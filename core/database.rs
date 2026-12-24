@@ -50,7 +50,7 @@ use crate::{
     SyscallIO, VirtualTable, Wal, WalFile, WalFileShared, IO,
 };
 use arc_swap::ArcSwapOption;
-use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::any::Any;
 #[cfg(host_shared_wal)]
 use std::path::Path;
@@ -4284,7 +4284,7 @@ impl Database {
                 schema.schema_version,
                 another.schema_version
             );
-            *schema = another;
+            *schema = self.with_published_roots(another, &schema);
         } else {
             tracing::debug!(
                 "DB schema is up to date: {} >= {}",
@@ -4292,6 +4292,55 @@ impl Database {
                 another.schema_version
             );
         }
+    }
+
+    /// `own`, the schema that a committed change shares in the place of `shared`, with what
+    /// checkpoints have published since the transaction took its copy: the root pages of tables and
+    /// indexes, and in `dropped_root_pages` those of dropped ones, without the pages freed since.
+    /// The caller holds the lock of `shared`. A publication binds the root pages before it takes
+    /// that lock, so what is not found here it puts into the schema that is shared now.
+    pub(crate) fn with_published_roots(
+        &self,
+        mut own: Arc<Schema>,
+        shared: &Schema,
+    ) -> Arc<Schema> {
+        let mv_store = self.get_mv_store();
+        let Some(mv_store) = mv_store.as_ref() else {
+            return own;
+        };
+        let mut lacks_roots = false;
+        let tables = own.all_tables().filter_map(|table| table.btree());
+        let live: HashSet<i64> = tables
+            .map(|btree| btree.root_page)
+            .chain(own.all_indexes().map(|index| index.root_page))
+            .map(|root_page| {
+                let published = mv_store.resolve_root_page(root_page);
+                lacks_roots |= published != root_page;
+                published
+            })
+            .collect();
+        // A page that was freed since has no owner, or another.
+        let is_dropped = |root_page: &i64| {
+            !live.contains(root_page)
+                && mv_store
+                    .try_get_table_id_from_root_page_at(*root_page, u64::MAX)
+                    .is_some()
+        };
+        let dropped: HashSet<i64> = own
+            .dropped_root_pages
+            .union(&shared.dropped_root_pages)
+            .copied()
+            .filter(is_dropped)
+            .collect();
+        if lacks_roots || dropped != own.dropped_root_pages {
+            // The commit is done and cannot fail for want of memory. As it is, the schema is valid
+            // too: a connection resolves the root pages when it adopts it.
+            if let Ok(schema) = Schema::try_make_mut(&mut own) {
+                mv_store.resolve_schema_negative_roots(schema);
+                schema.dropped_root_pages = dropped;
+            }
+        }
+        own
     }
 
     pub fn get_mv_store(&self) -> impl Deref<Target = Option<Arc<MvStore>>> {

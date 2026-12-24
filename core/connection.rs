@@ -3770,7 +3770,8 @@ impl Connection {
         if let Some(local_schema) = schemas.remove(&database_id) {
             let attached_dbs = self.attached_databases.read();
             if let Some(entry) = attached_dbs.index_to_data.get(&database_id) {
-                *entry.db.schema.lock() = local_schema;
+                let mut shared = entry.db.schema.lock();
+                *shared = entry.db.with_published_roots(local_schema, &shared);
             }
             self.bump_prepare_context_generation();
         }

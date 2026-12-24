@@ -826,6 +826,26 @@ patched; `a_commit_waits_for_the_publication_that_its_alter_table_ran_into` has 
 there: without the lock and the comparison in `BuildLogRecord` the reopen had no row of the table;
 either one alone keeps them.
 
+### `PRAGMA integrity_check` said "never used" of the page of a table dropped beside a checkpoint
+2026-12-24, on branch `table-ids`, in the commit that adds this entry.
+`core/database.rs` (`with_published_roots`), `core/connection.rs`, `core/vdbe/execute.rs`
+(`track_dropped_root_page`).
+Why: the page of a dropped table stays in the file until the next checkpoint, and
+`dropped_root_pages` of the schema says so to `integrity_check`. The page was missing there in two
+cases, and the check reported `Page 16: never used` of a sound file until the next checkpoint. A
+DROP whose schema still had the id of the table left the page out, although a checkpoint had made it
+meanwhile. And a transaction that changed the schema of any table beside a checkpoint put its older
+copy in the place of the shared schema as it committed, without the root pages and dropped pages the
+checkpoint had published there; a connection that began with that copy and dropped such a table left
+its page out too. No data was at risk.
+What: DROP asks the MVCC store for the root page, and a commit that shares its schema first takes
+over what was published since its copy was made, under the lock of the shared schema.
+Tests: `tests/integration/mvcc/table_ids.rs`, the last three, seen failing without the change: DROP
+TABLE with a checkpoint at every moment of its transaction, ALTER TABLE of another table with the
+DROP after it, and the same in an attached database.
+`portable_changes_name_a_renamed_table_after_a_schema_change_beside_a_checkpoint` in
+`tests/integration/mvcc/database.rs`: the names by root page go along with the pages.
+
 ## Additions
 
 ### Background checkpoint (`PRAGMA mvcc_background_checkpoint`)

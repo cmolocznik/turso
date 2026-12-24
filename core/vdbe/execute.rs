@@ -422,13 +422,13 @@ pub(super) fn op_drop_index(
         insn
     );
     let conn = connection.clone();
-    let is_mvcc = conn.mv_store_for_db(*db).is_some();
+    let mv_store = conn.mv_store_for_db(*db);
     conn.with_database_schema_mut(*db, |schema| {
         // In MVCC mode, track dropped index root pages so integrity_check knows about them.
         // The btree pages won't be freed until checkpoint, so integrity_check needs to
         // include them to avoid "page never used" false positives.
-        if is_mvcc && index.root_page > 0 {
-            schema.dropped_root_pages.insert(index.root_page);
+        if let Some(mv_store) = &mv_store {
+            track_dropped_root_page(schema, mv_store, index.root_page);
         }
         schema.remove_index(*namespace, index);
     })?;
@@ -13735,6 +13735,15 @@ pub(super) fn op_reset_sorter(
     Ok(InsnFunctionStepResult::Step)
 }
 
+/// Adds the B-tree of a dropped table or index to `dropped_root_pages`, if it has one: a checkpoint
+/// can have made it after `schema` was read. One that has no root page is not in the file.
+fn track_dropped_root_page(schema: &mut Schema, mv_store: &MvStore, root_page: i64) {
+    let root_page = mv_store.resolve_root_page(root_page);
+    if root_page > 0 {
+        schema.dropped_root_pages.insert(root_page);
+    }
+}
+
 pub(super) fn op_drop_table(
     _program: &Program,
     state: &mut ProgramState,
@@ -13752,22 +13761,18 @@ pub(super) fn op_drop_table(
         insn
     );
     let conn = connection.clone();
-    let is_mvcc = conn.mv_store_for_db(*db).is_some();
+    let mv_store = conn.mv_store_for_db(*db);
     {
         conn.with_database_schema_mut(*db, |schema| {
             // In MVCC mode, track dropped root pages so integrity_check knows about them.
             // The btree pages won't be freed until checkpoint, so integrity_check needs
             // to include them to avoid "page never used" false positives.
-            if is_mvcc {
+            if let Some(mv_store) = &mv_store {
                 let table = schema
                     .get_table(*namespace, table_name)
                     .expect("DROP TABLE: table must exist in schema");
                 if let Some(btree) = table.btree() {
-                    // Only track positive root pages (checkpointed tables).
-                    // Negative root pages are non-checkpointed and don't exist in btree file.
-                    if btree.root_page > 0 {
-                        schema.dropped_root_pages.insert(btree.root_page);
-                    }
+                    track_dropped_root_page(schema, mv_store, btree.root_page);
                 }
                 // Capture index root pages (table may not have indexes)
                 let index_root_pages: Vec<i64> = schema
@@ -13775,9 +13780,7 @@ pub(super) fn op_drop_table(
                     .map(|index| index.root_page)
                     .collect();
                 for root_page in index_root_pages {
-                    if root_page > 0 {
-                        schema.dropped_root_pages.insert(root_page);
-                    }
+                    track_dropped_root_page(schema, mv_store, root_page);
                 }
             }
             schema.remove_indices_for_table(*namespace, table_name);
@@ -13865,12 +13868,12 @@ pub(super) fn op_drop_sequence(
         insn
     );
     let conn = connection.clone();
-    let is_mvcc = conn.mv_store_for_db(*db).is_some();
+    let mv_store = conn.mv_store_for_db(*db);
     conn.with_database_schema_mut(*db, |schema| {
         // In MVCC mode, track the backing table's root page so integrity_check knows about it.
         // The btree pages won't be freed until checkpoint, so integrity_check needs
         // to include them to avoid "page never used" false positives.
-        if is_mvcc {
+        if let Some(mv_store) = &mv_store {
             let backing_table_name = crate::translate::sequence::sequence_backing_table_name(
                 &mangle_name(*namespace, seq_name),
             );
@@ -13878,9 +13881,7 @@ pub(super) fn op_drop_sequence(
                 .get_btree_table(NamespaceId::ROOT, &backing_table_name)
                 .expect("DROP SEQUENCE: backing table must exist in schema")
                 .root_page;
-            if root_page > 0 {
-                schema.dropped_root_pages.insert(root_page);
-            }
+            track_dropped_root_page(schema, mv_store, root_page);
         }
         schema.remove_sequence(*namespace, seq_name);
     })?;

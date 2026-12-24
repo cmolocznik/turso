@@ -13877,6 +13877,36 @@ fn test_mvcc_portable_changes_resolve_user_table_after_cross_connection_checkpoi
     );
 }
 
+/// The schema that a transaction shares has the root page that a checkpoint gave `items`
+/// meanwhile. The entry of `items` by its id goes with it: with that, the rows written after a
+/// RENAME would be logged for `items`.
+#[cfg(feature = "conn_raw_api")]
+#[test]
+fn portable_changes_name_a_renamed_table_after_a_schema_change_beside_a_checkpoint() {
+    let db = MvccTestDbNoConn::new_with_random_db_passive();
+    let conn = db.connect();
+    conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("CREATE TABLE other (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    db.connect()
+        .execute("PRAGMA wal_checkpoint(PASSIVE)")
+        .unwrap();
+    conn.execute("COMMIT").unwrap();
+
+    let writer = db.connect();
+    writer.set_portable_logical_changes_enabled(true);
+    writer
+        .execute("ALTER TABLE items RENAME TO things")
+        .unwrap();
+    writer.execute("INSERT INTO things VALUES (1)").unwrap();
+    let txns = decode_portable_change_txns(&collect_mvcc_portable_change_bytes(&writer));
+    let inserted = decoded_object_maps(&txns[txns.len() - 1..]);
+    let names: Vec<_> = inserted.iter().map(|object| &object.name).collect();
+    assert_eq!(names, ["things"]);
+}
+
 /// The uniqueness check of `PRAGMA integrity_check` looks up each index entry (`Found`) and
 /// steps to the next entry (`Next`). Here the next entry of (-6, 13, 250) is (-4, 14, 17) in
 /// the MvStore, and the B-tree holds (-2, 1, 314). The step ended the bounded MvStore range

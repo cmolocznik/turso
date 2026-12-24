@@ -24,8 +24,8 @@ use turso_core::mvcc::yield_hooks::YieldPointMarker;
 use turso_core::mvcc::yield_points::{YieldInjector, YieldPoint};
 use turso_core::types::{ImmutableRecord, Text};
 use turso_core::{
-    Completion, ConnectOpts, Connection, Database, DatabaseOpts, LimboError, OpenFlags,
-    SessionRole, StepResult, Value,
+    Completion, ConnectOpts, Connection, Database, DatabaseOpts, LimboError, NamespaceId,
+    OpenFlags, SessionRole, StepResult, Value,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -1536,6 +1536,10 @@ fn a_table_altered_between_the_steps_of_a_publication_keeps_its_rows() {
             let is_listed = dropped.contains(&root_page(&conn, &name));
             assert!(step != PublishPoint::RootsBound || !is_listed, "{when}");
             conn.execute("COMMIT").unwrap();
+            // The checkpoint freed the page of the table of the last turn, and could take it for
+            // this one: what the schema of the transaction said of it is not true any more.
+            let dropped = db.get_db().clone_schema().dropped_root_pages.clone();
+            assert!(is_last || dropped.is_empty(), "{when}: {dropped:?}");
             conn.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
             assert_eq!(rows(&conn, &name), [(1, name.clone())], "{when}");
             assert_integrity_ok(&conn);
@@ -1618,4 +1622,121 @@ fn a_commit_waits_for_the_publication_that_its_alter_table_ran_into() {
         let expected = [(1, "first".to_string()), (2, "after".to_string())];
         assert_eq!(rows(conn, "first"), expected, "{when}");
     });
+}
+
+fn assert_integrity_ok_when(conn: &Arc<Connection>, database: &str, when: &str) {
+    let result: Vec<(String,)> = conn.exec_rows(&format!("PRAGMA {database}.integrity_check"));
+    assert_eq!(result, [("ok".to_string(),)], "{when}");
+}
+
+/// The shared schema of `db` has the root page of `table`, not the id it was made with.
+fn assert_shares_the_root_page(db: &Database, table: &str, when: &str) {
+    let schema = db.clone_schema();
+    let root_page = schema
+        .get_btree_table(NamespaceId::ROOT, table)
+        .unwrap()
+        .root_page;
+    assert!(root_page > 0, "{when}: {root_page}");
+}
+
+/// The page of a table dropped while a checkpoint gives it one is in the file until the next
+/// checkpoint frees it, and `PRAGMA integrity_check` knows that.
+#[test]
+fn the_page_of_a_table_dropped_as_a_checkpoint_gives_it_one_is_accounted_for() {
+    let db = database_with_pages();
+    let is_gone = |conn: &Arc<Connection>, name: &str, when: &str| {
+        let select = format!("SELECT * FROM {name}");
+        assert!(conn.prepare(select).is_err(), "{when}");
+    };
+    let last = checkpoint_at_every_moment(
+        &db,
+        |conn, name| {
+            make_table_with_a_row(conn, name);
+            conn.execute(format!("CREATE INDEX {name}_by_name ON {name} (name)"))
+                .unwrap();
+        },
+        |name| {
+            let insert = "INSERT INTO filler (text) VALUES ('beside')";
+            [format!("DROP TABLE {name}"), insert.to_string()]
+        },
+        |_, name, when| {
+            let conn = connect(&db);
+            is_gone(&conn, name, when);
+            assert_integrity_ok_when(&conn, "main", when);
+            conn.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+            assert_integrity_ok_when(&conn, "main", when);
+        },
+    );
+    check_over_reopens(db, |conn, when| is_gone(conn, &last, when));
+}
+
+/// The transaction changes another table. The schema that it shares when it commits has the root
+/// page the table got meanwhile, so the page is accounted for when the connection drops the table,
+/// or one that starts with that schema.
+#[test]
+fn a_schema_change_beside_a_checkpoint_does_not_take_back_a_root_page() {
+    let db = database_with_pages();
+    connect(&db)
+        .execute("CREATE TABLE other (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    checkpoint_at_every_moment(
+        &db,
+        |conn, name| {
+            // The statement is the same in each turn.
+            conn.execute("DROP TABLE other").unwrap();
+            conn.execute("CREATE TABLE other (id INTEGER PRIMARY KEY)")
+                .unwrap();
+            make_table_with_a_row(conn, name);
+            make_table_with_a_row(conn, &format!("{name}_2"));
+        },
+        |_| {
+            let change = "ALTER TABLE other ADD COLUMN more TEXT";
+            [change, "INSERT INTO other (more) VALUES ('')"].map(String::from)
+        },
+        |conn, name, when| {
+            assert_shares_the_root_page(&db.get_db(), name, when);
+            db.connect().execute(format!("DROP TABLE {name}")).unwrap();
+            assert_integrity_ok_when(&db.connect(), "main", when);
+            conn.execute(format!("DROP TABLE {name}_2")).unwrap();
+            assert_integrity_ok_when(conn, "main", when);
+        },
+    );
+}
+
+/// The same for an attached database, whose schema is shared on another path.
+#[test]
+fn a_schema_change_of_an_attached_database_does_not_take_back_a_root_page() {
+    let db = MvccTestDbNoConn::new_with_random_db_with_opts(
+        DatabaseOpts::new()
+            .with_experimental_mvcc_passive_checkpoint(true)
+            .with_attach(true),
+    );
+    let aux_dir = tempfile::TempDir::new().unwrap();
+    let path = aux_dir.path().join("aux.db");
+    // ATTACH takes this one, which has passive checkpoints.
+    let aux = open_file(path.to_str().unwrap()).unwrap();
+    let attached = || {
+        let conn = connect(&db);
+        conn.execute(format!("ATTACH '{}' AS aux", path.display()))
+            .unwrap();
+        conn
+    };
+    let conn = attached();
+    conn.execute("PRAGMA aux.journal_mode = 'mvcc'").unwrap();
+    for name in ["other", "first"] {
+        conn.execute(format!(
+            "CREATE TABLE aux.{name} (id INTEGER PRIMARY KEY, name TEXT)"
+        ))
+        .unwrap();
+    }
+    conn.execute("BEGIN").unwrap();
+    conn.execute("ALTER TABLE aux.other ADD COLUMN more TEXT")
+        .unwrap();
+    attached()
+        .execute("PRAGMA aux.wal_checkpoint(PASSIVE)")
+        .unwrap();
+    conn.execute("COMMIT").unwrap();
+    assert_shares_the_root_page(&aux, "first", "attached");
+    attached().execute("DROP TABLE aux.first").unwrap();
+    assert_integrity_ok_when(&attached(), "aux", "dropped after the commit");
 }

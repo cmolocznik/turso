@@ -33,19 +33,20 @@ incremental GC, and Finalize sweeps.
    - the version is stamped and reachable by every reader mark
      (`materialized_for_readers`),
    - Truncate also requires `b ≤ ckpt_max`,
-   - **and `lwm == u64::MAX`** (no open snapshot).
+   - **and `lwm == u64::MAX`** (no open snapshot). Passive drops a table row's
+     under open snapshots too, see "A table's sole current on Passive".
 
 There is no retirement / `RETIRED_TAG` / Rule 3b. Rule 3 drops the SkipMap
-copy outright. Last-current reclaim is **idle-only** on both Passive and
-Truncate. Under load, Rule 2 still reclaims superseded history; sole currents
-wait for quiescence.
+copy outright. Last-current reclaim is **idle-only** on Truncate, and on Passive
+for index chains. Under load, Rule 2 still reclaims superseded history; those
+sole currents wait for quiescence.
 
 ## Why Rule 3 is idle-only
 
 A dual-cursor scan reads the SkipMap and the B-tree at different moments.
 Emptying a sole current mid-scan can drop the row from both sides (B-tree
-already skipped it as shadowed; MVCC chain is gone). Passive never falls
-through to the B-tree for live readers. Truncate incremental GC runs under
+already skipped it as shadowed; MVCC chain is gone). On Passive an index read never
+falls through to the B-tree for live readers. Truncate incremental GC runs under
 the checkpoint *read* lock concurrent with readers, so the same hazard
 applies. `lwm == MAX` is the shared proof that no dual-cursor is in flight.
 
@@ -59,6 +60,28 @@ releases the lock. The recheck does not take the clock (see Lock order).
 
 Truncate Finalize still reclaims last currents: the blocking write lock waits
 out open MVCC txs, so LWM is `MAX` for that pass.
+
+## A table's sole current on Passive
+
+Passive drops the sole current of a table row under open snapshots once it is
+stamped and reachable by every reader mark, and `b` is at or below the
+`durable_at_begin` of every open transaction (`covered_through`). That is the
+newest durable bound whose rows the transaction's read mark reaches, fixed when
+it begins.
+
+A table reader takes such a row from the B-tree whether its copy is still there
+or not (`ChainView::BtreeCovers`): the answer turns on its snapshot and that
+bound, never on the chain's shape. So no table cursor stands on a copy that can
+go, and a scan sees the row once, from one side. A cursor's write looks for the
+version and supersedes it under one chain lock (`supersede_or_insert_row`); if
+the copy is gone, it writes over the row of the B-tree.
+
+An index's copies stay until the store is idle (`gc_index_chain_now`), because
+an index cursor stands on the copy itself. Dropped under it, the entry has no
+record, `IdxGT` takes that for the end of the index, and every entry after it is
+missed. With the drop put back, the test
+`an_index_count_ends_at_a_dropped_copy_if_index_copies_drop_under_snapshots` in
+`tests/integration/mvcc/passive_drop.rs` shows it.
 
 ## Materialization stamps
 
@@ -87,8 +110,8 @@ clock while holding a chain lock. Passive publish takes the clock then
 
 `chain_is_write_buffer_for` is false only for a sole stamped current inside
 the durable bound. Truncate may fall through to the B-tree for that shape
-when no checkpoint is in progress. Passive never falls through for live
-readers; it keeps SkipMap cover until idle Rule 3 clears the chain.
+when no checkpoint is in progress. On Passive an index read never falls through
+for live readers; it keeps SkipMap cover until idle Rule 3 clears the chain.
 
 Hazards still guarded by Rule 2:
 

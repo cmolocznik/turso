@@ -860,6 +860,20 @@ Tests: `the_gc_condition_refuses_a_current_version_that_a_reader_needs` in
 `core/mvcc/database/tests.rs`, built with that flag, and `mvcc::database` of the integration tests
 with it.
 
+### An open scan left out a row its own transaction had written with a refusing write
+2026-12-24, on branch `missread-fix`, in the commit that adds this entry.
+`core/mvcc/database/mod.rs` (`insert_version_refusing`).
+Why: a scan holds the next entry of the version store, and looks for it again if its transaction has
+written since. It learns that from `table_rows_epoch` first and asks the transaction only if that
+has risen. A refusing insert (`refuse_unseen`) did not raise it, since `858f2d5427` (2026-10-30)
+made it apart from the other. A scan before a row that only the B-tree held, which such a write then
+gave a new version, found the B-tree row superseded and never looked for the version: the row was
+missing from the answer. Only the cursors `ivf_rq` opens on its own tables write that way, and
+nothing is known to have read wrongly; any other write of a table row in between, by anyone, hid it.
+What: a refusing insert raises the epoch as every other does.
+Tests: `a_scan_sees_a_refusing_write_of_its_own_transaction` in `tests/integration/mvcc/database.rs`,
+seen failing without the change (`["a", "c"]` for three rows).
+
 ## Additions
 
 ### Background checkpoint (`PRAGMA mvcc_background_checkpoint`)

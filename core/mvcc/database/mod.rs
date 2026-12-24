@@ -10460,6 +10460,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             let row_version = self.with_published_root(&id, row_version)?;
             self.insert_version_raw(&mut versions, row_version)?;
             drop(versions);
+            self.bump_table_rows_epoch();
             return Ok((row_versions, chain_in_write_set));
         }
     }

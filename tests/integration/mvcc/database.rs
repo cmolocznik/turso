@@ -12,6 +12,7 @@ use super::test_db::MvccTestDbNoConn;
 use super::transactions::{
     generate_simple_string_row, get_record_value, write_synthetic_row, SYNTHETIC_TABLE_ID,
 };
+use crate::common::ExecRows;
 use crate::unreliable_io::UnreliableIo;
 use rand::Rng;
 use rand::SeedableRng;
@@ -15387,6 +15388,51 @@ fn test_refusing_writes_fail_at_the_write_over_unseen_writes() {
     assert!(store
         .delete_row(tx6, id(20), None, Some(&record), false)
         .unwrap());
+}
+
+/// An open scan reads what its own transaction writes ahead of it. It learns of the write from the
+/// epoch of the table rows, which a refusing write did not raise: the scan found the B-tree row
+/// superseded, did not look for the version that had taken its place, and left the row out.
+#[test]
+fn a_scan_sees_a_refusing_write_of_its_own_transaction() {
+    for refuse_unseen in [false, true] {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let conn = db.connect();
+        conn.execute("CREATE TABLE t(v TEXT)").unwrap();
+        conn.execute("INSERT INTO t VALUES ('a'), ('b'), ('c')")
+            .unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        let root_page: Vec<(i64,)> =
+            conn.exec_rows("SELECT rootpage FROM sqlite_schema WHERE name = 't'");
+
+        conn.execute("BEGIN CONCURRENT").unwrap();
+        let mut scan = conn.prepare("SELECT v FROM t").unwrap();
+        let mut rows = Vec::new();
+        loop {
+            match scan.step().unwrap() {
+                StepResult::Row => {
+                    rows.push(scan.row().unwrap().get_value(0).to_string());
+                    if rows.len() == 1 {
+                        let store = db.get_mvcc_store();
+                        let (tx_id, _) = conn.get_mv_tx().unwrap();
+                        let table_id = store.get_table_id_from_root_page(root_page[0].0);
+                        store
+                            .insert_btree_resident_row(
+                                tx_id,
+                                generate_simple_string_row(table_id, 2, "new"),
+                                None,
+                                refuse_unseen,
+                            )
+                            .unwrap();
+                    }
+                }
+                StepResult::IO | StepResult::Yield => scan._io().step().unwrap(),
+                StepResult::Done => break,
+                other => panic!("unexpected step {other:?}"),
+            }
+        }
+        assert_eq!(rows, ["a", "new", "c"], "refusing: {refuse_unseen}");
+    }
 }
 
 /// A TRUNCATE checkpoint empties the logical log before it truncates the WAL, so a crash between

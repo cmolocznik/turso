@@ -8953,6 +8953,65 @@ pub mod test {
         write_in_full(16)(Ok(9));
     }
 
+    /// The rewrite goes on from where it yielded, when the IO of each step finishes later.
+    #[cfg(feature = "io_memory_yield")]
+    #[test]
+    fn the_checksum_rewrite_goes_on_after_each_yield() {
+        let page_size = 512;
+        let (io, buffer_pool, wal) = make_initialized_memory_yield_wal(page_size);
+        wal.begin_read_tx().unwrap();
+        wal.begin_write_tx(WalAutoActions::empty()).unwrap();
+        let pages = CHECKSUM_REWRITE_FRAMES as i64 + 40;
+        let spilled = (2..2 + pages)
+            .map(|id| page_with_pattern(id, 0x10, &buffer_pool))
+            .collect();
+        spill_test_pages(&io, &wal, page_size, spilled);
+        let over = page_with_pattern(3, 0x20, &buffer_pool);
+        spill_test_pages(&io, &wal, page_size, vec![over]);
+        let last = wal.get_max_frame();
+        assert_eq!(last, pages as u64, "the second spill writes over a frame");
+
+        let mut yields = 0;
+        while let IOResult::IO(pending) = wal.checksum_rewrite_step(last, 0).unwrap() {
+            yields += 1;
+            io.wait_for_completion(pending.0).unwrap();
+        }
+        // The frame before the first, then a read and a write of each of the two batches.
+        assert_eq!(yields, 5);
+        wal.take_rewritten_checksum();
+        assert_eq!(first_broken_frame(&io, &wal, last), None);
+
+        let commit_page = page_with_pattern(9_000, 0x30, &buffer_pool);
+        commit_test_pages(&io, &wal, page_size, &[commit_page]);
+        assert_eq!(last_valid_commit_frame(&io, &wal, last + 1), Some(last + 1));
+    }
+
+    /// Where nothing was written over up to the savepoint, the checksum it saved holds after a
+    /// rollback to it: the commit goes on from there without a rewrite, also after more spills.
+    #[test]
+    fn a_savepoint_rollback_with_nothing_written_over_owes_no_rewrite() {
+        let page_size = 512;
+        let (io, buffer_pool, wal) = make_initialized_memory_wal(page_size);
+        let pages = |ids: std::ops::RangeInclusive<i64>, seed| {
+            ids.map(|id| page_with_pattern(id, seed, &buffer_pool))
+                .collect()
+        };
+        spill_test_pages(&io, &wal, page_size, pages(2..=5, 0x10));
+        let savepoint = RollbackTo {
+            frame: wal.get_max_frame(),
+            checksum: wal.get_last_checksum(),
+            checkpoint_seq: wal.get_checkpoint_seq(),
+        };
+        spill_test_pages(&io, &wal, page_size, pages(6..=6, 0x20));
+        wal.rollback(Some(savepoint));
+        spill_test_pages(&io, &wal, page_size, pages(6..=8, 0x30));
+        assert!(!wal.checksum_rewrite_needed());
+
+        let commit_page = page_with_pattern(9, 0x40, &buffer_pool);
+        commit_test_pages(&io, &wal, page_size, &[commit_page]);
+        assert_eq!(last_valid_commit_frame(&io, &wal, 8), Some(8));
+    }
+
     #[test]
     fn a_savepoint_rollback_drops_a_rewrite_owed_only_by_frames_it_removed() {
         let page_size = 512;

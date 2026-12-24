@@ -688,7 +688,8 @@ impl PageCache {
         captures: self.capacity as old_cap,
         ensures: [
             self.spec_cache_integrity_ok(),
-            |out| match out {
+            // Under a cache pool the capacity is no bound, and a resize changes nothing.
+            |out| self.charge.is_some() || match out {
                 CacheResizeResult::Done => self.capacity == new_cap && self.len() <= new_cap,
                 CacheResizeResult::PendingEvictions => self.capacity == old_cap,
             },
@@ -1320,13 +1321,17 @@ impl PageCache {
     }
 
     /// Returns true if `evictable_count` does not count more entries than are
-    /// evictable and `spill_threshold` matches `capacity`. It does not count
+    /// evictable and `spill_threshold` matches `capacity`, which is no bound
+    /// under a cache pool, and neither is the threshold. It does not count
     /// the evictable entries when `skips_spec_walk` says so.
     #[cfg(anodized_panic)]
     fn counters_ok(&self) -> bool {
         (self.skips_spec_walk() || self.evictable_count <= self.counted_as_evictable_len())
             && self.spill_threshold
-                == ((self.capacity * DEFAULT_SPILL_THRESHOLD_PERCENT) / 100).max(1)
+                == match self.capacity {
+                    usize::MAX => usize::MAX,
+                    capacity => ((capacity * DEFAULT_SPILL_THRESHOLD_PERCENT) / 100).max(1),
+                }
     }
 
     /// Number of entries that `evictable_count` must count.
@@ -2771,8 +2776,10 @@ mod pool_charge_tests {
                     let _ = cache.truncate(2 + next(200));
                 }
                 6 => {
+                    // As `Pager::add_dirty` does it: the cache is told first.
                     let page = cache.get(&key(id)).unwrap();
-                    if let Some(page) = page {
+                    if let Some(page) = page.filter(|page| !page.is_dirty()) {
+                        cache.notify_page_dirty(key(id));
                         page.set_dirty();
                     }
                 }

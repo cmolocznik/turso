@@ -1070,6 +1070,7 @@ impl TursoDatabase {
                             }
                             IOResult::Done(Some(db)) => {
                                 *inner_db = Some(db);
+                                state.open_db_state = None;
                                 state.phase = TursoDatabaseOpenPhase::Done;
                                 return Ok(IOResult::Done(()));
                             }

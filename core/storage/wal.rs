@@ -6039,6 +6039,8 @@ impl Wal for WalFile {
         // bytes are not on disk yet. On write failure `res` is `Err`, so we
         // publish nothing.
         let coordination = self.coordination.clone();
+        let appended: Arc<[PageRef]> = appended.into();
+        let published = appended.clone();
         let on_complete = move |res: Result<i32, CompletionError>| {
             let Ok(bytes_written) = res else {
                 return;
@@ -6049,7 +6051,7 @@ impl Wal for WalFile {
                 { "bytes_written": bytes_written, "expected": total_len }
             );
 
-            for (page, fid) in appended.iter().zip(first_frame_id..) {
+            for (page, fid) in published.iter().zip(first_frame_id..) {
                 page.set_wal_tag(fid, epoch);
                 coordination.cache_frame(page.get().id() as u64, fid);
             }
@@ -6070,6 +6072,8 @@ impl Wal for WalFile {
                     }
                 }
             });
+            // Whichever of them lands, the WAL owes an fsync before a commit is durable.
+            self.dirty.store(true, Ordering::Release);
             let start = || -> Result<()> {
                 if !iovecs.is_empty() {
                     let c = Completion::new_write(on_complete);
@@ -6090,10 +6094,14 @@ impl Wal for WalFile {
                 // not stop a write that started, and a later write of this transaction can go
                 // to the same frames.
                 self.io.drain_completions(group.completions())?;
+                // The WAL still ends before the appended frames: a page of theirs that landed is
+                // not to be found there.
+                self.coordination.rollback_cache(first_frame_id - 1);
+                for page in appended.iter() {
+                    page.clear_wal_tag();
+                }
                 return Err(err);
             }
-            // Written over, the WAL owes an fsync before a commit is durable.
-            self.dirty.store(true, Ordering::Release);
             group.build()
         };
 
@@ -7665,7 +7673,7 @@ pub mod test {
     };
     use crate::storage::sqlite3_ondisk::recompute_wal_frame_checksum;
     use crate::sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicU32, Ordering},
         Arc,
     };
     use crate::sync::{Mutex, RwLock};
@@ -8071,13 +8079,28 @@ pub mod test {
 
     /// A WAL file whose next write, or whose read after a number of reads, returns an error
     /// at once instead of completing with one: what `UnixFile` does for ENOSPC and EIO.
-    struct FailingFile {
+    pub(in crate::storage) struct FailingFile {
         inner: Arc<dyn File>,
-        fail_next_write: AtomicBool,
+        writes_allowed: AtomicU32,
         reads_allowed: AtomicU32,
     }
 
     impl FailingFile {
+        /// Whether the call that takes one of `allowed` is the one to fail.
+        fn fails(allowed: &AtomicU32) -> bool {
+            match allowed.load(Ordering::SeqCst) {
+                u32::MAX => false,
+                0 => {
+                    allowed.store(u32::MAX, Ordering::SeqCst);
+                    true
+                }
+                left => {
+                    allowed.store(left - 1, Ordering::SeqCst);
+                    false
+                }
+            }
+        }
+
         fn failure(what: &'static str) -> LimboError {
             LimboError::CompletionError(CompletionError::IOError(
                 std::io::ErrorKind::StorageFull,
@@ -8085,8 +8108,13 @@ pub mod test {
             ))
         }
 
-        fn fail_next_write(&self) {
-            self.fail_next_write.store(true, Ordering::SeqCst);
+        pub(in crate::storage) fn fail_next_write(&self) {
+            self.allow_writes(0);
+        }
+
+        /// Writes go through `count` times, and the one after fails.
+        fn allow_writes(&self, count: u32) {
+            self.writes_allowed.store(count, Ordering::SeqCst);
         }
 
         /// Reads go through `count` times, and the one after fails.
@@ -8105,13 +8133,8 @@ pub mod test {
         }
 
         fn pread(&self, pos: u64, c: Completion) -> crate::Result<Completion> {
-            let allowed = self.reads_allowed.load(Ordering::SeqCst);
-            if allowed != u32::MAX {
-                if allowed == 0 {
-                    self.reads_allowed.store(u32::MAX, Ordering::SeqCst);
-                    return Err(Self::failure("pread"));
-                }
-                self.reads_allowed.store(allowed - 1, Ordering::SeqCst);
+            if Self::fails(&self.reads_allowed) {
+                return Err(Self::failure("pread"));
             }
             self.inner.pread(pos, c)
         }
@@ -8122,7 +8145,7 @@ pub mod test {
             buffer: Arc<Buffer>,
             c: Completion,
         ) -> crate::Result<Completion> {
-            if self.fail_next_write.swap(false, Ordering::SeqCst) {
+            if Self::fails(&self.writes_allowed) {
                 return Err(Self::failure("pwrite"));
             }
             self.inner.pwrite(pos, buffer, c)
@@ -8134,7 +8157,7 @@ pub mod test {
             buffers: Vec<Arc<Buffer>>,
             c: Completion,
         ) -> crate::Result<Completion> {
-            if self.fail_next_write.swap(false, Ordering::SeqCst) {
+            if Self::fails(&self.writes_allowed) {
                 return Err(Self::failure("pwritev"));
             }
             self.inner.pwritev(pos, buffers, c)
@@ -8161,7 +8184,13 @@ pub mod test {
     fn make_initialized_failing_wal(
         page_size: u32,
     ) -> (Arc<dyn IO>, Arc<BufferPool>, WalFile, Arc<FailingFile>) {
-        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        make_initialized_failing_wal_on(Arc::new(MemoryIO::new()), page_size)
+    }
+
+    pub(in crate::storage) fn make_initialized_failing_wal_on(
+        io: Arc<dyn IO>,
+        page_size: u32,
+    ) -> (Arc<dyn IO>, Arc<BufferPool>, WalFile, Arc<FailingFile>) {
         let buffer_pool = BufferPool::begin_init(&io, BufferPool::TEST_ARENA_SIZE);
         buffer_pool
             .finalize_with_page_size(page_size as usize)
@@ -8171,7 +8200,7 @@ pub mod test {
             .unwrap();
         let failing = Arc::new(FailingFile {
             inner: file,
-            fail_next_write: AtomicBool::new(false),
+            writes_allowed: AtomicU32::new(u32::MAX),
             reads_allowed: AtomicU32::new(u32::MAX),
         });
         let shared = WalFileShared::new_shared(failing.clone()).unwrap();
@@ -8226,7 +8255,11 @@ pub mod test {
         }
     }
 
-    fn page_with_pattern(page_id: i64, seed: u8, buffer_pool: &Arc<BufferPool>) -> PageRef {
+    pub(in crate::storage) fn page_with_pattern(
+        page_id: i64,
+        seed: u8,
+        buffer_pool: &Arc<BufferPool>,
+    ) -> PageRef {
         let page = allocate_new_page(page_id, buffer_pool);
         for (idx, byte) in page
             .get_contents_mut()
@@ -8951,6 +8984,35 @@ pub mod test {
     #[should_panic(expected = "fewer bytes")]
     fn a_short_write_of_a_wal_frame_stops_the_process() {
         write_in_full(16)(Ok(9));
+    }
+
+    /// A spill appends one page and writes another over its frame. When the second write does not
+    /// start, the frame of the first is no frame of the WAL, though it landed.
+    #[test]
+    fn a_spill_whose_second_write_does_not_start_leaves_no_frame_of_its_first() {
+        let page_size = 512;
+        let (io, buffer_pool, wal, failing) = make_initialized_failing_wal(page_size);
+        let page = |id, seed| page_with_pattern(id, seed, &buffer_pool);
+        spill_test_pages(&io, &wal, page_size, vec![page(7, 0x10)]);
+
+        let appended = page(8, 0x20);
+        failing.allow_writes(1);
+        let pages = vec![appended.clone(), page(7, 0x30)];
+        let spill = wal.append_frames_vectored(pages, PageSize::new(page_size).unwrap());
+        assert!(spill.is_err(), "the write over the frame must not start");
+        assert_eq!(wal.get_max_frame(), 1);
+        assert_eq!(wal.find_frame(8, None).unwrap(), None);
+        assert!(!appended.has_wal_tag());
+        assert!(wal.is_dirty(), "a write landed, and is not synced");
+
+        // The transaction can go on from there.
+        let last = page(8, 0x40);
+        let bytes = last.get_contents().as_slice().to_vec();
+        spill_test_pages(&io, &wal, page_size, vec![last, page(7, 0x50)]);
+        commit_test_pages(&io, &wal, page_size, &[page(9, 0x60)]);
+        assert_eq!(wal.get_max_frame(), 3);
+        assert_eq!(test_frame_body(&io, &wal, 2), bytes);
+        assert_eq!(last_valid_commit_frame(&io, &wal, 3), Some(3));
     }
 
     /// The rewrite goes on from where it yielded, when the IO of each step finishes later.

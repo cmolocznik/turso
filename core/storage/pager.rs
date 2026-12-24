@@ -1562,6 +1562,15 @@ enum PageSource {
 }
 
 impl CommitInfo {
+    /// Stops the process if the commit's replicator took it: the replicator holds the commit, and
+    /// this database, whose WAL fsync failed with `err`, may not. `data_sync_retry` changes nothing
+    /// about that.
+    fn assert_not_replicated(&self, err: &LimboError) {
+        if self.replication.is_some() {
+            panic!("a commit its replicator took could not be synced to the WAL: {err:?}");
+        }
+    }
+
     fn reset(&mut self) {
         self.group = None;
         self.completion_group = None;
@@ -1571,10 +1580,9 @@ impl CommitInfo {
         // is the first code that checks `data_sync_retry` for the failure.
         if let Some(pending) = self.pending_sync.take() {
             if let Some(err) = pending.completion.get_error() {
-                assert_sync_error_may_retry(
-                    pending.data_sync_retry,
-                    &LimboError::CompletionError(err),
-                );
+                let err = LimboError::CompletionError(err);
+                self.assert_not_replicated(&err);
+                assert_sync_error_may_retry(pending.data_sync_retry, &err);
             }
         }
         self.state = CommitState::PrepareWal;
@@ -4972,7 +4980,9 @@ impl Pager {
                 Ok(())
             }
             Err(e) => {
-                self.io.cancel(&state.completions)?;
+                // Wait for the earlier batches instead of aborting them: an
+                // abort does not stop a write that started, and a batch that
+                // writes frames over is a group whose writes may still run.
                 self.io.drain_completions(&state.completions)?;
                 Err(e)
             }
@@ -5655,6 +5665,7 @@ impl Pager {
                             // UnixIO, WindowsIO and GenericIO return a failed fsync
                             // here instead of failing the completion.
                             let sync_c = wal.sync(self.get_sync_type()).inspect_err(|err| {
+                                self.commit_info.read().assert_not_replicated(err);
                                 assert_sync_error_may_retry(data_sync_retry, err)
                             })?;
                             self.commit_info.write().pending_sync = Some(PendingSync {
@@ -5673,18 +5684,12 @@ impl Pager {
                         // Check for fsync error as we might need to panic on data_sync_retry=off
                         let mut commit_info = self.commit_info.write();
                         if let Some(err) = sync_c.get_error() {
-                            if commit_info.replication.is_some() {
-                                panic!(
-                                    "a commit its replicator took could not be synced to the WAL: {err:?}"
-                                );
-                            }
+                            let err = LimboError::CompletionError(err);
+                            commit_info.assert_not_replicated(&err);
                             commit_info.pending_sync = None;
                             commit_info.prepared_frames.clear();
 
-                            assert_sync_error_may_retry(
-                                data_sync_retry,
-                                &LimboError::CompletionError(err),
-                            );
+                            assert_sync_error_may_retry(data_sync_retry, &err);
                             return Err(LimboError::CompletionError(CompletionError::IOError(
                                 std::io::ErrorKind::Other,
                                 "sync",
@@ -8260,6 +8265,54 @@ mod tests {
         let page_key = PageCacheKey::new(1);
         let page = cache.get(&page_key).unwrap();
         assert_eq!(page.unwrap().get().id(), 1);
+    }
+}
+
+#[cfg(all(test, feature = "io_memory_yield"))]
+mod cache_flush_tests {
+    use super::*;
+    use crate::io::{OpenFlags, IO};
+    use crate::storage::database::DatabaseFile;
+    use crate::storage::wal::test::{make_initialized_failing_wal_on, page_with_pattern};
+
+    /// A cache flush writes its pages in batches. When a later batch does not start, the flush
+    /// waits for the earlier ones, whose writes run on: one that writes frames over is a group,
+    /// which cannot be aborted while they do.
+    #[test]
+    fn a_flush_whose_later_batch_does_not_start_waits_for_the_ones_before() {
+        let page_size = PageSize::new(512).unwrap();
+        let io: Arc<dyn IO> = Arc::new(crate::io::MemoryYieldIO::new());
+        let (io, buffer_pool, wal, failing) = make_initialized_failing_wal_on(io, page_size.get());
+        let wal: Arc<dyn Wal> = Arc::new(wal);
+        let db_file = io.open_file("flush.db", OpenFlags::Create, true).unwrap();
+        let pager = Pager::new(
+            Arc::new(DatabaseFile::new(db_file)),
+            Some(wal.clone()),
+            io.clone(),
+            PageCache::new(16),
+            buffer_pool.clone(),
+            Arc::new(SharedPagerState::new(None)),
+        )
+        .unwrap();
+        let page = |id, seed| page_with_pattern(id, seed, &buffer_pool);
+        let first = wal
+            .append_frames_vectored(vec![page(7, 0x10)], page_size)
+            .unwrap();
+        io.wait_for_completion(first).unwrap();
+
+        let mut state = CollectingState {
+            dirty_ids: Vec::new(),
+            current_idx: 0,
+            collected_pages: vec![page(7, 0x20)],
+            completions: Vec::new(),
+        };
+        pager.flush_page_batch(&wal, page_size, &mut state).unwrap();
+        assert!(!state.completions[0].finished(), "it is on its way");
+        state.collected_pages = vec![page(8, 0x30)];
+        failing.fail_next_write();
+        let later = pager.flush_page_batch(&wal, page_size, &mut state);
+        assert!(later.is_err());
+        assert!(state.completions[0].succeeded());
     }
 }
 

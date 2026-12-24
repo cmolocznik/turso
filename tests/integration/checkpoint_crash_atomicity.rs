@@ -559,6 +559,62 @@ fn failed_wal_fsync_in_commit_panics(schema: &str) {
     }
 }
 
+/// Takes every commit at once.
+struct TakesCommits;
+
+impl turso_core::CommitReplicator for TakesCommits {
+    fn replicate(&self, _commit: turso_core::ReplicatedCommit) -> turso_core::Completion {
+        turso_core::Completion::new_yield()
+    }
+}
+
+/// A commit that its replicator took must be on this database's own disk too. If its WAL fsync
+/// fails the process stops, however the I/O backend reports the failure, and with
+/// `data_sync_retry` on as well: another try of the commit cannot take it back from the replicator.
+#[test]
+fn failed_wal_fsync_of_a_replicated_commit_panics_with_data_sync_retry_on() {
+    for failure in [
+        SyncFailure::Completion,
+        SyncFailure::Deferred,
+        SyncFailure::Returned,
+    ] {
+        let db_path_sim = format!("failed-wal-fsync-replicated-{failure:?}.db");
+        let io = Arc::new(UnreliableIo::new());
+        let db = Database::open_file_with_flags(
+            io.clone(),
+            &db_path_sim,
+            OpenFlags::default(),
+            DatabaseOpts::new(),
+            None,
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        db.set_commit_replicator(Arc::new(TakesCommits)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("PRAGMA synchronous=FULL").unwrap();
+        conn.execute("PRAGMA data_sync_retry=1").unwrap();
+        conn.execute("CREATE TABLE t(x)").unwrap();
+
+        io.fail_next_sync(&format!("{db_path_sim}-wal"), failure);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            conn.execute("INSERT INTO t VALUES (1)")
+        }));
+        let Err(panic) = result else {
+            panic!("{failure:?}: the commit did not panic: it returned {result:?}");
+        };
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .unwrap_or_default();
+        assert!(
+            message.contains("a commit its replicator took could not be synced"),
+            "{failure:?}: unexpected panic message: {message}"
+        );
+    }
+}
+
 /// An aborted WAL fsync, as after `IO::cancel`, reported no failure, so the
 /// commit returns an error and the connection keeps working even with
 /// `data_sync_retry` off.

@@ -79,10 +79,7 @@ pub struct DatabaseOpts {
     /// write the conversion and keep the current mode.
     enable_mvcc: bool,
     enable_experimental_mvcc_passive_checkpoint: bool,
-    /// Open an MVCC database from its file alone: its logical log is dropped,
-    /// not replayed, and the database holds what its last checkpoint wrote.
-    /// A database replicated through its log (`Database::set_log_replicator`)
-    /// opens this way, and the replication replays the rest.
+    /// See [`Self::with_mvcc_log_dropped_on_open`].
     drop_mvcc_log_on_open: bool,
     pub(crate) unsafe_testing: bool,
     enable_load_extension: bool,
@@ -139,7 +136,10 @@ impl DatabaseOpts {
         self
     }
 
-    /// See [`Self::drop_mvcc_log_on_open`].
+    /// Open an MVCC database from its file alone: its logical log is dropped,
+    /// not replayed, and the database holds what its last checkpoint wrote.
+    /// A database replicated through its log (`Database::set_log_replicator`)
+    /// opens this way, and the replication replays the rest.
     pub fn with_mvcc_log_dropped_on_open(mut self, drop: bool) -> Self {
         self.drop_mvcc_log_on_open = drop;
         self
@@ -4323,7 +4323,7 @@ impl Database {
     }
 
     /// Whether this database opened from its file alone, its MVCC logical log
-    /// dropped ([`DatabaseOpts::drop_mvcc_log_on_open`]).
+    /// dropped ([`DatabaseOpts::with_mvcc_log_dropped_on_open`]).
     pub fn mvcc_log_dropped_on_open(&self) -> bool {
         self.opts.drop_mvcc_log_on_open
     }
@@ -4458,7 +4458,7 @@ impl Database {
     ///
     /// If one is installed already; if the database was not opened with
     /// passive checkpoints and its logical log dropped on open
-    /// ([`DatabaseOpts::drop_mvcc_log_on_open`]); if it is not in MVCC mode, which
+    /// ([`DatabaseOpts::with_mvcc_log_dropped_on_open`]); if it is not in MVCC mode, which
     /// has no logical log; or if the build lacks `conn_raw_api`, without which
     /// a frame carries no portable metadata to name its tables.
     pub fn set_log_replicator(

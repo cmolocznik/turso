@@ -1274,7 +1274,7 @@ impl LogicalLog {
         // later portable frame never needs the header rewritten, but for a log
         // that rolls (see `Self::new_header`).
         let is_first_write = self.offset == 0;
-        let may_stay_v2 = self.ring.is_some() && !portable_changes_enabled;
+        let may_stay_v2 = self.may_be_v2(portable_changes_enabled);
         if is_first_write && self.header.is_none() {
             let header = self.new_header(portable_changes_enabled);
             self.running_crc = header.chain_seed();
@@ -1673,11 +1673,17 @@ impl LogicalLog {
     /// that carries portable changes upgrades it, as before. A log whose frames a log replicator
     /// takes rolls whatever its version is, so it starts as version 3.
     fn new_header(&self, portable_changes_enabled: bool) -> LogHeader {
-        if self.ring.is_some() && !portable_changes_enabled && !self.rolls_with_portable_changes {
+        if self.may_be_v2(portable_changes_enabled) {
             LogHeader::new_with_version(&self.io, LOG_VERSION_V2)
         } else {
             LogHeader::new(&self.io)
         }
+    }
+
+    /// Whether an empty log may have a version 2 header (see [`Self::new_header`]), when its first
+    /// frame carries portable changes or not.
+    fn may_be_v2(&self, portable_changes_enabled: bool) -> bool {
+        self.ring.is_some() && !portable_changes_enabled && !self.rolls_with_portable_changes
     }
 
     fn current_or_new_header(&self) -> Result<LogHeader> {
@@ -1758,7 +1764,7 @@ impl LogicalLog {
         // Regenerate salt so stale frames (from before truncation) cannot validate
         // against the new CRC chain.
         header.salt = self.io.generate_random_number() as u64;
-        if self.ring.is_none() {
+        if !self.may_be_v2(false) {
             header.version = LOG_VERSION;
         }
         if let Some(segment) = header.segment {
@@ -1868,7 +1874,7 @@ impl LogicalLog {
         self.pending_running_crc = None;
         self.running_crc = header.chain_seed();
         header.salt = self.io.generate_random_number() as u64;
-        if self.ring.is_none() {
+        if !self.may_be_v2(false) {
             header.version = LOG_VERSION;
         }
         if header.segment.is_some() {
@@ -7908,6 +7914,49 @@ mod tests {
         io.wait_for_completion(c).unwrap();
         assert_eq!(file_header_version(file, &io), LOG_VERSION);
         assert_eq!(log.header.as_ref().unwrap().version, LOG_VERSION);
+    }
+
+    /// A log that rolls has a version 2 header until a log replicator takes its frames. From then
+    /// on it rolls whatever its version is, and an empty one is version 3: at its first frame, at a
+    /// truncate and at a reset.
+    #[test]
+    fn a_rolling_log_that_a_replicator_takes_is_version_3_once_it_is_empty() {
+        init_tracing();
+        let rolling = |frame: bool| {
+            let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+            let file = open_test_file(&io, "replicated.db-log");
+            let base = "replicated.db-log".to_string();
+            let mut log =
+                LogicalLog::new_rolling(file, io.clone(), None, base, OpenFlags::Create).unwrap();
+            let c = if frame {
+                log.log_tx(test_tx(10, 1)).unwrap()
+            } else {
+                log.update_header().unwrap()
+            };
+            io.wait_for_completion(c).unwrap();
+            log.publish_finished_header_change();
+            assert_eq!(log.header.as_ref().unwrap().version, LOG_VERSION_V2);
+            log.roll_with_portable_changes();
+            (io, log)
+        };
+        let version = |log: &LogicalLog| log.header.as_ref().unwrap().version;
+
+        let (io, mut log) = rolling(false);
+        let c = log.log_tx(test_tx(10, 1)).unwrap();
+        io.wait_for_completion(c).unwrap();
+        assert_eq!(version(&log), LOG_VERSION, "the first frame");
+
+        let (io, mut log) = rolling(true);
+        let (c, _) = log.truncate(u64::MAX).unwrap();
+        io.wait_for_completion(c).unwrap();
+        log.publish_finished_header_change();
+        assert_eq!(version(&log), LOG_VERSION, "a truncate");
+
+        let (io, mut log) = rolling(true);
+        let c = log.reset_to_fresh_header().unwrap();
+        io.wait_for_completion(c).unwrap();
+        log.publish_finished_header_change();
+        assert_eq!(version(&log), LOG_VERSION, "a reset");
     }
 
     /// What this test checks: a non-portable append to a non-empty LML2 log

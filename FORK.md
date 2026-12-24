@@ -846,6 +846,20 @@ DROP after it, and the same in an attached database.
 `portable_changes_name_a_renamed_table_after_a_schema_change_beside_a_checkpoint` in
 `tests/integration/mvcc/database.rs`: the names by root page go along with the pages.
 
+### The written condition of the version GC did not know the drop under open snapshots
+2026-12-24, on branch `table-ids`, in the commit that adds this entry.
+`core/mvcc/database/mod.rs` (`gc_removed_only_dead_versions`).
+Why: since `d25ad92b24` (2026-11-12) a passive GC drops the last current version of a table row
+while snapshots are open, if each of them reads the row from the B-tree. Upstream's condition
+(`80fea41894`) allows that drop only when none is open, so a build with `--cfg anodized_panic`
+panicked on every one. Six integration tests did; the core's unit tests do not come there.
+What: the condition takes the bounds that the GC decides by, and allows such a drop only if the
+version committed at or below what every open transaction reads from the B-tree, and their read
+marks reach the frame that has it. No GC changed.
+Tests: `the_gc_condition_refuses_a_current_version_that_a_reader_needs` in
+`core/mvcc/database/tests.rs`, built with that flag, and `mvcc::database` of the integration tests
+with it.
+
 ## Additions
 
 ### Background checkpoint (`PRAGMA mvcc_background_checkpoint`)

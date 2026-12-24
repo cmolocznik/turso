@@ -635,6 +635,44 @@ fn mvcc_vacuum_gate_blocks_new_read_and_write_tx() {
     db.mvcc_store.release_vacuum_gate();
 }
 
+/// The condition of the GC lets the last current version go while a snapshot is open only if a
+/// passive GC knows that every reader has it in the B-tree.
+#[cfg(anodized_panic)]
+#[test]
+fn the_gc_condition_refuses_a_current_version_that_a_reader_needs() {
+    let frame = |frame| WalPos {
+        checkpoint_seq: 1,
+        frame,
+    };
+    let mut current = make_rv(ts(5), None);
+    let holds = |removed: &RowVersion, lwm, passive, mark, covered_through| {
+        gc_removed_only_dead_versions(
+            std::slice::from_ref(removed),
+            &[],
+            lwm,
+            passive,
+            mark,
+            covered_through,
+        )
+    };
+    assert!(
+        !holds(&current, 10, true, frame(100), 5),
+        "it is in no B-tree"
+    );
+    current.set_materialized_at(frame(100));
+    assert!(holds(&current, 10, true, frame(100), 5));
+    assert!(
+        !holds(&current, 10, true, frame(100), 4),
+        "a reader takes it from the chain"
+    );
+    assert!(
+        !holds(&current, 10, true, frame(99), 5),
+        "the B-tree of a reader lacks it"
+    );
+    assert!(!holds(&current, 10, false, frame(100), 5), "not passive");
+    assert!(holds(&current, u64::MAX, false, frame(100), 0), "idle");
+}
+
 #[test]
 fn mvcc_passive_gc_retains_until_reader_mark_reaches_materialization() {
     use crate::mvcc::database::WalPos;

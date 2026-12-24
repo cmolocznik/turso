@@ -10281,7 +10281,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// checkpoint ran, not that this row reached a B-tree leaf.
     #[spec(
         captures: versions.to_vec() as old_versions,
-        ensures: gc_removed_only_dead_versions(&old_versions, versions, lwm),
+        ensures: gc_removed_only_dead_versions(
+            &old_versions, versions, lwm, passive, min_reader_mark, covered_through,
+        ),
     )]
     fn gc_version_chain(
         versions: &mut RowVersionChain<A>,
@@ -12713,12 +12715,22 @@ fn version_chain_well_formed(versions: &[RowVersion]) -> bool {
 }
 
 /// Spec helper: true when garbage collection removed only versions that no
-/// transaction can see. `before` is the chain before GC, `after` is the chain
-/// after GC. A removed version has no `TxID` stamp, and it is aborted garbage
-/// (no begin and no end), or it ended at or below `lwm`, or it was the last
-/// current version of an idle store (`lwm == u64::MAX`).
+/// transaction reads from the chain. `before` is the chain before GC, `after` is
+/// the chain after GC. A removed version has no `TxID` stamp, and it is aborted
+/// garbage (no begin and no end), or it ended at or below `lwm`, or it was the
+/// last current version of an idle store (`lwm == u64::MAX`), or a passive GC
+/// removed the last current version that each open transaction reads from the
+/// B-tree: it committed at or below `covered_through`, and the read marks reach
+/// the frame that has it.
 #[cfg(anodized_panic)]
-fn gc_removed_only_dead_versions(before: &[RowVersion], after: &[RowVersion], lwm: u64) -> bool {
+fn gc_removed_only_dead_versions(
+    before: &[RowVersion],
+    after: &[RowVersion],
+    lwm: u64,
+    passive: bool,
+    min_reader_mark: WalPos,
+    covered_through: u64,
+) -> bool {
     before
         .iter()
         .filter(|old| !after.iter().any(|new| new.id == old.id))
@@ -12726,7 +12738,12 @@ fn gc_removed_only_dead_versions(before: &[RowVersion], after: &[RowVersion], lw
             (Some(TxTimestampOrID::TxID(_)), _) | (_, Some(TxTimestampOrID::TxID(_))) => false,
             (None, None) => true,
             (_, Some(TxTimestampOrID::Timestamp(end))) => end <= lwm,
-            (Some(TxTimestampOrID::Timestamp(_)), None) => lwm == u64::MAX && after.is_empty(),
+            (Some(TxTimestampOrID::Timestamp(begin)), None) => {
+                let in_btree = removed.materialized_at() != WalPos::ORIGIN
+                    && removed.materialized_at() <= min_reader_mark;
+                let is_read_there = passive && in_btree && begin <= covered_through;
+                after.is_empty() && (lwm == u64::MAX || is_read_there)
+            }
         })
 }
 
